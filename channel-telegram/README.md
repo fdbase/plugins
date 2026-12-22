@@ -1,0 +1,23 @@
+# Telegram Official Channel Plugin (`fdbase.channel-telegram`)
+
+Official out-of-process **Tier C Sidecar** channel plugin implementing **FDBase Extension Architecture v1.0** and **FDBase Channel Plugin Protocol v1.0** for the official Telegram Bot API.
+
+## Capabilities
+
+- **Card Tier**: Tier 2 Inline Buttons — renders `extsdk.AbstractCardIR` into Telegram `sendMessage` payloads with `reply_markup.inline_keyboard`.
+- **Callback Token Guard**: Telegram allows up to 64 bytes for `callback_data`, and FDBase enforces a stricter **`<= 32` bytes** `callback_token` invariant for cross-channel portability.
+- **Inbound Parsing**: Parses Telegram `callback_query` button taps and `message` updates into canonical FDBase `CardAction` / `InboundMessage` envelopes.
+- **Zero-Frontend Config**: Sensitive fields (`bot_token`, `webhook_secret_token`) are annotated with `"x-secret": true`.
+
+## Quick Start (Sidecar Runtime)
+
+```bash
+cd plugins
+go run ./cmd/fdbase-channel-plugin --provider telegram
+```
+
+## Conformance Verification
+
+```bash
+./server/bin/fdbase-conformance manifest plugins/channel-telegram/fdbase-extension.json
+```

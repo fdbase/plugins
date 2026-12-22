@@ -1,0 +1,104 @@
+{
+  "schemaVersion": "fdbase.ext/v1",
+  "id": "fdbase.channel-dingtalk",
+  "slug": "channel-dingtalk",
+  "version": "1.0.0",
+  "name": {
+    "en": "DingTalk Channel Plugin",
+    "zh-CN": "钉钉官方通道插件"
+  },
+  "description": {
+    "en": "Official out-of-process FDBase Channel Plugin for DingTalk Open Platform with ActionCard interactive approval cards, <=32B callback tokens, and HMAC webhook verification.",
+    "zh-CN": "FDBase 官方钉钉独立进程通道插件，对接钉钉开放平台，支持 ActionCard 交互审批卡片、<=32 字节回调 Token 与签名回包校验。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/channels/plugins/channel-dingtalk/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "app_key",
+      "app_secret"
+    ],
+    "properties": {
+      "app_key": {
+        "type": "string",
+        "title": "DingTalk AppKey / Client ID",
+        "description": "Official DingTalk enterprise application Client ID (AppKey)."
+      },
+      "app_secret": {
+        "type": "string",
+        "title": "DingTalk AppSecret / Client Secret",
+        "description": "Official DingTalk enterprise application Client Secret.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "robot_webhook_url": {
+        "type": "string",
+        "format": "uri",
+        "title": "Custom Robot Webhook URL",
+        "description": "Optional DingTalk custom robot webhook URL (https://oapi.dingtalk.com/robot/send)."
+      },
+      "robot_sign_secret": {
+        "type": "string",
+        "title": "Robot Signing Secret",
+        "description": "Optional SEC... HMAC-SHA256 signing secret for DingTalk robot webhook verification.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "pwa_base_url": {
+        "type": "string",
+        "format": "uri",
+        "title": "FDBase ActionCard Callback Base URL",
+        "description": "Base URL for ActionCard button links carrying <=32B callback tokens."
+      },
+      "dry_run": {
+        "type": "boolean",
+        "default": false,
+        "title": "Dry-Run Mode",
+        "description": "When true, renders DingTalk ActionCard payloads without performing outbound HTTP calls."
+      }
+    }
+  },
+  "contributes": {
+    "channels": [
+      {
+        "driver": "dingtalk",
+        "supportsCards": true,
+        "supportsButtons": true,
+        "maxCallbackTokenBytes": 32,
+        "unofficial": false
+      }
+    ]
+  },
+  "events": {
+    "subscribes": [
+      "approval.created",
+      "approval.decided",
+      "conv.message.created"
+    ],
+    "emits": [
+      "ext.channel-dingtalk.message.received",
+      "ext.channel-dingtalk.card.action"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "channel:send",
+      "channel:receive",
+      "approval:decide",
+      "conv:write"
+    ],
+    "egressDomains": [
+      "oapi.dingtalk.com",
+      "api.dingtalk.com"
+    ]
+  }
+}

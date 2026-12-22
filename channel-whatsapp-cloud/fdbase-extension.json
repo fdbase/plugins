@@ -1,0 +1,119 @@
+{
+  "schemaVersion": "fdbase.ext/v1",
+  "id": "fdbase.channel-whatsapp-cloud",
+  "slug": "channel-whatsapp-cloud",
+  "version": "1.0.0",
+  "name": {
+    "en": "WhatsApp Business Cloud Channel Plugin",
+    "zh-CN": "WhatsApp Business Cloud 官方通道插件"
+  },
+  "description": {
+    "en": "Official compliant out-of-process FDBase Channel Plugin for the Meta WhatsApp Business Cloud API. Uses official Graph API endpoints only (zero unofficial or reverse-engineered libraries), with Interactive Reply Buttons carrying <=32B callback tokens.",
+    "zh-CN": "FDBase 官方合规 WhatsApp Business Cloud 独立进程通道插件。仅对接 Meta 官方 Graph API（零非官方逆向库），支持 Interactive Reply Buttons 交互审批按钮与严格 <=32 字节回调 Token 守卫。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/channels/plugins/channel-whatsapp-cloud/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "access_token",
+      "app_secret",
+      "verify_token",
+      "phone_number_id"
+    ],
+    "properties": {
+      "access_token": {
+        "type": "string",
+        "title": "Meta Graph API Access Token",
+        "description": "Permanent System User bearer token authorized for whatsapp_business_messaging.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "app_secret": {
+        "type": "string",
+        "title": "Meta App Secret",
+        "description": "App secret used to verify X-Hub-Signature-256 HMAC signatures on incoming WhatsApp Cloud webhooks.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "verify_token": {
+        "type": "string",
+        "title": "Webhook Verify Token",
+        "description": "Shared secret used to complete Meta webhook hub.verify_token subscription challenges.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "phone_number_id": {
+        "type": "string",
+        "title": "WhatsApp Phone Number ID",
+        "description": "Official Meta WhatsApp Business Cloud Phone Number ID used in /{phone_number_id}/messages."
+      },
+      "api_base_url": {
+        "type": "string",
+        "format": "uri",
+        "default": "https://graph.facebook.com/v21.0",
+        "title": "Meta Graph API Base URL",
+        "description": "Official Meta WhatsApp Business Cloud Graph API endpoint."
+      },
+      "default_recipient": {
+        "type": "string",
+        "title": "Default Recipient (E.164)",
+        "description": "Fallback WhatsApp recipient phone number in E.164 digits when thread_key is omitted."
+      },
+      "pwa_base_url": {
+        "type": "string",
+        "format": "uri",
+        "title": "FDBase Mobile PWA Base URL",
+        "description": "Base URL appended in card footers for mobile approval fallback."
+      },
+      "dry_run": {
+        "type": "boolean",
+        "default": false,
+        "title": "Dry-Run Mode",
+        "description": "When true, renders WhatsApp Interactive Reply Button payloads without calling Meta Graph API."
+      }
+    }
+  },
+  "contributes": {
+    "channels": [
+      {
+        "driver": "whatsapp_cloud",
+        "supportsCards": true,
+        "supportsButtons": true,
+        "maxCallbackTokenBytes": 32,
+        "unofficial": false
+      }
+    ]
+  },
+  "events": {
+    "subscribes": [
+      "approval.created",
+      "approval.decided",
+      "conv.message.created"
+    ],
+    "emits": [
+      "ext.channel-whatsapp-cloud.message.received",
+      "ext.channel-whatsapp-cloud.card.action"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "channel:send",
+      "channel:receive",
+      "approval:decide",
+      "conv:write"
+    ],
+    "egressDomains": [
+      "graph.facebook.com"
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+FDBase (FDBase Reference Implementation · formerly bootstrapped as StellQore-OS)
+Copyright 2026 StellQore
+
+This product includes software developed for the FDBase / StellQore project.
+
+"FDBase", "FDBase", "StellQore", "StellQore-OS", and the StellQore star-core logo
+are trademarks of StellQore. The Apache License, Version 2.0 does not grant permission
+to use these trademarks or trade names except as required for reasonable and customary
+use in describing the origin of the Work and reproducing this NOTICE file.
+
+---
+
+Design System & Typography Attributions:
+
+- Tone UI (TN-BRAND-111 v12.0, https://tonenote.chendahuang.com) — MIT License.
+- MiSans VF (bundled locally via @luzixu/mi-sans) — Copyright Xiaomi Inc., Free Commercial Use (MiSans Font License).
+- Instrument Sans, Inter v4.1 (inter-ui), and IBM Plex Mono — SIL Open Font License 1.1.

@@ -1,0 +1,106 @@
+{
+  "schemaVersion": "fdbase.ext/v1",
+  "id": "fdbase.channel-telegram",
+  "slug": "channel-telegram",
+  "version": "1.0.0",
+  "name": {
+    "en": "Telegram Channel Plugin",
+    "zh-CN": "Telegram 官方通道插件"
+  },
+  "description": {
+    "en": "Official out-of-process FDBase Channel Plugin for Telegram Bot API supporting InlineKeyboard approval buttons with strict <=32B callback_data tokens and bidirectional webhook/long-polling parsing.",
+    "zh-CN": "FDBase 官方 Telegram 独立进程通道插件，基于官方 Bot API 支持 InlineKeyboard 交互审批按钮、严格 <=32 字节 callback_data 约束与双向消息解析。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/channels/plugins/channel-telegram/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "bot_token"
+    ],
+    "properties": {
+      "bot_token": {
+        "type": "string",
+        "title": "Telegram Bot Token",
+        "description": "Bot token issued by @BotFather for api.telegram.org requests.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "webhook_secret_token": {
+        "type": "string",
+        "title": "Telegram Webhook Secret Token",
+        "description": "Optional X-Telegram-Bot-Api-Secret-Token value used to verify inbound webhook updates.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "api_base_url": {
+        "type": "string",
+        "format": "uri",
+        "default": "https://api.telegram.org",
+        "title": "Telegram Bot API Base URL",
+        "description": "Official Telegram Bot API endpoint or self-hosted Local Bot API server."
+      },
+      "default_chat_id": {
+        "type": "string",
+        "title": "Default Chat ID",
+        "description": "Fallback Telegram chat_id when thread_key is omitted."
+      },
+      "parse_mode": {
+        "type": "string",
+        "enum": [
+          "Markdown",
+          "HTML"
+        ],
+        "default": "Markdown",
+        "title": "Message Parse Mode"
+      },
+      "dry_run": {
+        "type": "boolean",
+        "default": false,
+        "title": "Dry-Run Mode",
+        "description": "When true, renders InlineKeyboard payloads and returns deterministic receipts without calling Telegram API."
+      }
+    }
+  },
+  "contributes": {
+    "channels": [
+      {
+        "driver": "telegram",
+        "supportsCards": false,
+        "supportsButtons": true,
+        "maxCallbackTokenBytes": 32,
+        "unofficial": false
+      }
+    ]
+  },
+  "events": {
+    "subscribes": [
+      "approval.created",
+      "approval.decided",
+      "conv.message.created"
+    ],
+    "emits": [
+      "ext.channel-telegram.message.received",
+      "ext.channel-telegram.card.action"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "channel:send",
+      "channel:receive",
+      "approval:decide",
+      "conv:write"
+    ],
+    "egressDomains": [
+      "api.telegram.org"
+    ]
+  }
+}

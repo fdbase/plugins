@@ -1,0 +1,114 @@
+{
+  "schemaVersion": "fdbase.ext/v1",
+  "id": "fdbase.channel-wechat-clawbot",
+  "slug": "channel-wechat-clawbot",
+  "version": "1.0.0",
+  "name": {
+    "en": "WeChat ClawBot Official 1v1 Channel Plugin",
+    "zh-CN": "微信 ClawBot 官方 1v1 合规通道插件"
+  },
+  "description": {
+    "en": "Official compliant out-of-process FDBase Channel Plugin for WeChat ClawBot 1v1 messaging. Uses official ClawBot bot APIs only (zero reverse-engineering or unofficial hooks), with 3-tier card degradation (/批准 /驳回 reply commands + HMAC-signed mobile PWA approval links) and <=32B callback tokens.",
+    "zh-CN": "FDBase 官方合规微信 ClawBot 1v1 独立进程通道插件。仅对接官方 ClawBot 机器人接口（零逆向、零非官方 Hook），支持三级卡片优雅降级（/批准 /驳回 文本口令 + HMAC 签名移动端 PWA 审批直链）及 <=32 字节回调 Token 守卫。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/channels/plugins/channel-wechat-clawbot/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "clawbot_app_id",
+      "clawbot_api_token",
+      "pwa_sign_secret"
+    ],
+    "properties": {
+      "clawbot_app_id": {
+        "type": "string",
+        "title": "Official ClawBot App ID",
+        "description": "Authorized WeChat ClawBot 1v1 application identifier."
+      },
+      "clawbot_api_token": {
+        "type": "string",
+        "title": "ClawBot API Access Token",
+        "description": "Official ClawBot API bearer credential for 1v1 outbound delivery.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "webhook_signing_secret": {
+        "type": "string",
+        "title": "Webhook HMAC Signing Secret",
+        "description": "Shared secret used to authenticate official ClawBot inbound event callbacks.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "pwa_sign_secret": {
+        "type": "string",
+        "title": "Mobile PWA Link HMAC Secret",
+        "description": "Secret key used to sign time-limited Mobile PWA approval direct links in 1v1 fallback cards.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "pwa_base_url": {
+        "type": "string",
+        "format": "uri",
+        "default": "https://box.local",
+        "title": "FDBase Mobile PWA Base URL",
+        "description": "Public or LAN URL of the FDBase Mobile PWA approval screen."
+      },
+      "api_endpoint": {
+        "type": "string",
+        "format": "uri",
+        "title": "Official ClawBot API Endpoint",
+        "description": "Official WeChat ClawBot 1v1 message dispatch endpoint."
+      },
+      "dry_run": {
+        "type": "boolean",
+        "default": false,
+        "title": "Dry-Run Mode",
+        "description": "When true, renders 1v1 degraded approval messages without external HTTP dispatch."
+      }
+    }
+  },
+  "contributes": {
+    "channels": [
+      {
+        "driver": "wechat_clawbot",
+        "supportsCards": true,
+        "supportsButtons": false,
+        "maxCallbackTokenBytes": 32,
+        "unofficial": false
+      }
+    ]
+  },
+  "events": {
+    "subscribes": [
+      "approval.created",
+      "approval.decided",
+      "conv.message.created"
+    ],
+    "emits": [
+      "ext.channel-wechat-clawbot.message.received",
+      "ext.channel-wechat-clawbot.card.action"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "channel:send",
+      "channel:receive",
+      "approval:decide",
+      "conv:write"
+    ],
+    "egressDomains": [
+      "api.weixin.qq.com",
+      "qyapi.weixin.qq.com"
+    ]
+  }
+}
