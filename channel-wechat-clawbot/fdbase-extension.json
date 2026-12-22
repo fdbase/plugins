@@ -58,7 +58,7 @@
       "pwa_base_url": {
         "type": "string",
         "format": "uri",
-        "default": "https://box.local",
+        "default": "https://fdbase.local",
         "title": "FDBase Mobile PWA Base URL",
         "description": "Public or LAN URL of the FDBase Mobile PWA approval screen."
       },

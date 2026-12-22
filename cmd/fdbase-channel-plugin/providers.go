@@ -39,7 +39,7 @@ func newProviderAdapter(provider string) (ProviderAdapter, error) {
 	case "dingtalk":
 		return &dingtalkAdapter{}, nil
 	case "wechat_clawbot", "wechat-clawbot":
-		return &wechatClawBotAdapter{pwaBaseURL: "https://box.local"}, nil
+		return &wechatClawBotAdapter{pwaBaseURL: "https://fdbase.local"}, nil
 	case "discord":
 		return &discordAdapter{apiBaseURL: "https://discord.com/api/v10"}, nil
 	case "whatsapp_cloud", "whatsapp-cloud":
@@ -768,7 +768,7 @@ func (a *dingtalkAdapter) RenderCard(card *extsdk.AbstractCardIR, pwaBaseOverrid
 		pwaBase = strings.TrimSpace(pwaBaseOverride)
 	}
 	if pwaBase == "" {
-		pwaBase = "https://box.local"
+		pwaBase = "https://fdbase.local"
 	}
 
 	shortID := extractCardShortID(card)
