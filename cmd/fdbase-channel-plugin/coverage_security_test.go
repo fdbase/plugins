@@ -286,22 +286,25 @@ func TestAllSevenProviders_WebhookSignatureVerification(t *testing.T) {
 		}
 	})
 
-	// 7. Microsoft Teams: Authorization: HMAC <base64> and X-Teams-Signature: sha256=<hex>
+	// 7. Microsoft Teams: Authorization: HMAC <base64(HMAC-SHA256(base64Decode(secret), body))> and X-Teams-Signature: sha256=<hex>
 	t.Run("teams", func(t *testing.T) {
+		rawKey := []byte("teams-outgoing-webhook-secret-key")
+		b64Secret := base64.StdEncoding.EncodeToString(rawKey)
 		adp := &teamsAdapter{}
-		_ = adp.Init(map[string]any{"app_password": "teams-pw-sec"})
+		_ = adp.Init(map[string]any{"outgoing_webhook_secret": b64Secret})
 		body := []byte(`{"type":"message","id":"t1","from":{"id":"u1","name":"Bob"},"conversation":{"id":"c1"},"text":"hi teams"}`)
 		if _, err := adp.ParseWebhook(map[string]string{}, body); !errors.Is(err, errUnauthorizedWebhook) {
 			t.Fatalf("missing teams sig expected errUnauthorizedWebhook, got %v", err)
 		}
-		m := hmac.New(sha256.New, []byte("teams-pw-sec"))
-		m.Write(body)
-		digest := m.Sum(nil)
-		in1, err := adp.ParseWebhook(map[string]string{"Authorization": "HMAC " + base64.StdEncoding.EncodeToString(digest)}, body)
+		m1 := hmac.New(sha256.New, rawKey)
+		m1.Write(body)
+		in1, err := adp.ParseWebhook(map[string]string{"Authorization": "HMAC " + base64.StdEncoding.EncodeToString(m1.Sum(nil))}, body)
 		if err != nil || in1.Text != "hi teams" {
 			t.Fatalf("valid teams HMAC auth failed: (%+v, %v)", in1, err)
 		}
-		in2, err := adp.ParseWebhook(map[string]string{"X-Teams-Signature": "sha256=" + hex.EncodeToString(digest)}, body)
+		m2 := hmac.New(sha256.New, []byte(b64Secret))
+		m2.Write(body)
+		in2, err := adp.ParseWebhook(map[string]string{"X-Teams-Signature": "sha256=" + hex.EncodeToString(m2.Sum(nil))}, body)
 		if err != nil || in2.Text != "hi teams" {
 			t.Fatalf("valid teams X-Teams-Signature failed: (%+v, %v)", in2, err)
 		}
@@ -408,7 +411,6 @@ func TestAllSevenProviders_EdgeCasesErrorsAndFallbacks(t *testing.T) {
 			"access_token":            "tok",
 			"phone_number_id":         "123",
 			"service_url":             errSrv.URL,
-			"app_password":            "pw",
 			"default_channel":         "ch1",
 			"default_channel_id":      "ch1",
 			"default_chat_id":         "ch1",
@@ -685,7 +687,8 @@ func TestRuntimeEdgeCases_SessionFramingRPCCancelAndWebhooks(t *testing.T) {
 		Adapter:       "all",
 		WebhookListen: "127.0.0.1:0",
 		AdapterConfigs: map[string]map[string]any{
-			"slack": {"webhook_url": slowSrv.URL, "signing_secret": "sl-sec"},
+			"slack":    {"webhook_url": slowSrv.URL, "signing_secret": "sl-sec"},
+			"telegram": {"webhook_secret_token": "tg-sec"},
 		},
 		PingInterval: 5 * time.Second,
 		RPCTimeout:   2 * time.Second,
@@ -755,9 +758,10 @@ func TestRuntimeEdgeCases_SessionFramingRPCCancelAndWebhooks(t *testing.T) {
 	} else {
 		resp.Body.Close()
 	}
-	// 502 when control plane returns error on channel.inbound (via X-FDBase-Adapter header!)
+	// 502 when control plane returns error on channel.inbound (via X-FDBase-Adapter header with configured adapter secret!)
 	req502, _ := http.NewRequest(http.MethodPost, baseURL+"/webhook", strings.NewReader(`{"update_id":1,"message":{"message_id":1,"text":"hi","from":{"id":1,"username":"u"},"chat":{"id":2}}}`))
 	req502.Header.Set("X-FDBase-Adapter", "telegram")
+	req502.Header.Set("X-Telegram-Bot-Api-Secret-Token", "tg-sec")
 	if resp, err := http.DefaultClient.Do(req502); err != nil || resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("POST /webhook expected 502 on inbound RPC error, got (%v, %v)", resp, err)
 	} else {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -25,13 +26,19 @@ import (
 )
 
 const (
-	defaultPingInterval   = 25 * time.Second
-	defaultWriteTimeout   = 5 * time.Second
-	defaultRPCTimeout     = 15 * time.Second
-	defaultInitialBackoff = 500 * time.Millisecond
-	defaultMaxBackoff     = 30 * time.Second
-	defaultReadLimitBytes = 4 << 20 // 4 MiB
-	defaultSendQueueSize  = 128
+	defaultPingInterval       = 25 * time.Second
+	defaultWriteTimeout       = 5 * time.Second
+	defaultRPCTimeout         = 15 * time.Second
+	defaultInitialBackoff     = 500 * time.Millisecond
+	defaultMaxBackoff         = 30 * time.Second
+	defaultReadLimitBytes     = 16 << 20 // 16 MiB (aligned with server wire.DefaultMaxFrameBytes)
+	defaultWebhookMaxBody     = 4 << 20  // 4 MiB max inbound webhook HTTP body
+	defaultUDSReadTimeout     = 10 * time.Second
+	defaultUDSInlineThreshold = 128 * 1024
+	defaultSendQueueSize      = 128
+	defaultMaxConcurrentReqs  = 64
+	defaultDedupMaxEntries    = 4096
+	defaultDedupTTL           = DefaultReplayWindow * 2
 
 	// Terminal close codes signaling the plugin to stop reconnecting.
 	wsCloseAuthRevoked  websocket.StatusCode = 4401
@@ -50,9 +57,11 @@ type RuntimeConfig struct {
 	AuthMode       string // "" or "both" (default), "header" (X-FDBase-Plugin-Token), "bearer" (Authorization: Bearer)
 	Adapter        string
 	Slug           string
-	WebhookListen  string
-	WebhookSecret  string
-	AdapterConfigs map[string]map[string]any
+	WebhookListen         string
+	WebhookSecret         string
+	AllowInsecureWebhooks bool  // Explicit dev opt-in to accept webhooks when neither Mode B nor adapter secret is configured.
+	MaxWebhookBodyBytes   int64 // Optional override for max inbound webhook HTTP body bytes (defaults to 4 MiB).
+	AdapterConfigs        map[string]map[string]any
 	DryRun         bool
 	PingInterval   time.Duration
 	WriteTimeout   time.Duration
@@ -63,6 +72,11 @@ type RuntimeConfig struct {
 	Logger         *slog.Logger
 }
 
+type inFlightEntry struct {
+	seq    uint64
+	cancel context.CancelFunc
+}
+
 type wsSession struct {
 	conn      *websocket.Conn
 	rawConn   net.Conn
@@ -70,14 +84,16 @@ type wsSession struct {
 	udsReader *bufio.Reader
 	udsWriter *bufio.Writer
 	sendCh    chan RPCFrame
+	reqSem    chan struct{}
 	doneCh    chan struct{}
 	closeOnce sync.Once
 	reqSeq    atomic.Int64
 
-	pendingMu  sync.Mutex
-	pending    map[string]chan RPCFrame
-	inFlightMu sync.Mutex
-	inFlight   map[string]context.CancelFunc
+	pendingMu   sync.Mutex
+	pending     map[string]chan RPCFrame
+	inFlightMu  sync.Mutex
+	inFlight    map[string]inFlightEntry
+	inFlightSeq uint64
 }
 
 func newWSSession(conn *websocket.Conn, rawConn net.Conn) *wsSession {
@@ -85,9 +101,10 @@ func newWSSession(conn *websocket.Conn, rawConn net.Conn) *wsSession {
 		conn:     conn,
 		rawConn:  rawConn,
 		sendCh:   make(chan RPCFrame, defaultSendQueueSize),
+		reqSem:   make(chan struct{}, defaultMaxConcurrentReqs),
 		doneCh:   make(chan struct{}),
 		pending:  make(map[string]chan RPCFrame),
-		inFlight: make(map[string]context.CancelFunc),
+		inFlight: make(map[string]inFlightEntry),
 	}
 }
 
@@ -97,27 +114,77 @@ func newUDSSession(conn net.Conn) *wsSession {
 		udsReader: bufio.NewReaderSize(conn, 64*1024),
 		udsWriter: bufio.NewWriterSize(conn, 64*1024),
 		sendCh:    make(chan RPCFrame, defaultSendQueueSize),
+		reqSem:    make(chan struct{}, defaultMaxConcurrentReqs),
 		doneCh:    make(chan struct{}),
 		pending:   make(map[string]chan RPCFrame),
-		inFlight:  make(map[string]context.CancelFunc),
+		inFlight:  make(map[string]inFlightEntry),
 	}
 }
 
 func (s *wsSession) readFrame(ctx context.Context) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s.udsConn != nil {
+		defer func() { _ = s.udsConn.SetReadDeadline(time.Time{}) }()
+		if dl, ok := ctx.Deadline(); ok {
+			_ = s.udsConn.SetReadDeadline(dl)
+		} else {
+			_ = s.udsConn.SetReadDeadline(time.Time{})
+		}
+		if ctx.Done() != nil {
+			stopCancel := context.AfterFunc(ctx, func() {
+				_ = s.udsConn.SetReadDeadline(time.Now())
+			})
+			defer stopCancel()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+
 		var hdr [4]byte
 		if _, err := io.ReadFull(s.udsReader, hdr[:]); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, err
 		}
 		size := binary.BigEndian.Uint32(hdr[:])
 		if size == 0 || size > defaultReadLimitBytes {
 			return nil, fmt.Errorf("invalid uds frame size %d", size)
 		}
-		buf := make([]byte, size)
-		if _, err := io.ReadFull(s.udsReader, buf); err != nil {
+
+		bodyDeadline := time.Now().Add(defaultUDSReadTimeout)
+		if dl, ok := ctx.Deadline(); ok && dl.Before(bodyDeadline) {
+			bodyDeadline = dl
+		}
+		_ = s.udsConn.SetReadDeadline(bodyDeadline)
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return buf, nil
+
+		if size <= defaultUDSInlineThreshold {
+			buf := make([]byte, size)
+			if _, err := io.ReadFull(s.udsReader, buf); err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, err
+			}
+			return buf, nil
+		}
+		var buf bytes.Buffer
+		buf.Grow(defaultUDSInlineThreshold)
+		if _, err := io.CopyN(&buf, s.udsReader, int64(size)); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, err
+		}
+		return buf.Bytes(), nil
 	}
 	for {
 		msgType, data, err := s.conn.Read(ctx)
@@ -156,8 +223,10 @@ func (s *wsSession) close(code websocket.StatusCode, reason string) {
 		close(s.doneCh)
 
 		s.inFlightMu.Lock()
-		for k, cancelFn := range s.inFlight {
-			cancelFn()
+		for k, entry := range s.inFlight {
+			if entry.cancel != nil {
+				entry.cancel()
+			}
 			delete(s.inFlight, k)
 		}
 		s.inFlightMu.Unlock()
@@ -200,6 +269,20 @@ func (s *wsSession) enqueue(ctx context.Context, frame RPCFrame) error {
 		return ErrNotConnected
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+func (s *wsSession) tryEnqueue(frame RPCFrame) bool {
+	select {
+	case <-s.doneCh:
+		return false
+	default:
+	}
+	select {
+	case s.sendCh <- frame:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -299,6 +382,10 @@ type PluginRuntime struct {
 	webhookMu   sync.Mutex
 	webhookAddr string
 	webhookSrv  *http.Server
+
+	dedupMu    sync.Mutex
+	dedupSeen  map[string]time.Time
+	dedupOrder []string
 
 	readyMu sync.Mutex
 	readyCh chan struct{}
@@ -421,6 +508,7 @@ func NewPluginRuntime(cfg RuntimeConfig) (*PluginRuntime, error) {
 		httpClient:   httpClient,
 		logger:       logger,
 		startedAt:    time.Now().UTC(),
+		dedupSeen:    make(map[string]time.Time),
 		readyCh:      make(chan struct{}),
 	}, nil
 }
@@ -462,6 +550,57 @@ func buildWSEndpointForMode(serverURL, slug string, wireV2 bool) (string, error)
 
 // Slug returns the plugin slug registered on the control plane.
 func (r *PluginRuntime) Slug() string { return r.slug }
+
+// ManifestV2 builds the canonical fdbase.ext/v2 manifest sent in `plugin.register`
+// so live Cordis-bound wire v2 Hubs accept and mount this channel plugin cleanly.
+func (r *PluginRuntime) ManifestV2(transportName string) *extsdk.ManifestV2 {
+	tr := extsdk.TransportReverseWS
+	ep := r.wsEndpoint
+	if transportName == string(extsdk.TransportUnixSocket) || r.udsSocket != "" {
+		tr = extsdk.TransportUnixSocket
+		ep = strings.TrimSpace(r.udsSocket)
+		if ep != "" && !strings.HasPrefix(ep, "unix://") {
+			ep = "unix://" + ep
+		}
+	}
+	ver := strings.TrimSpace(Version)
+	if ver == "" {
+		ver = "0.3.0"
+	}
+	provides := []string{"ext.channel." + r.slug}
+	for _, adp := range r.adapterOrder {
+		tok := "ext.channel.adapter." + adp
+		if tok != provides[0] {
+			provides = append(provides, tok)
+		}
+	}
+	m := &extsdk.ManifestV2{
+		SchemaVersion: extsdk.SchemaVersionV2,
+		ID:            "fdbase." + r.slug,
+		Slug:          r.slug,
+		Version:       ver,
+		Name: map[string]string{
+			"en":    "FDBase Channel Plugin (" + r.slug + ")",
+			"zh-CN": "FDBase 渠道插件 (" + r.slug + ")",
+		},
+		License: "Apache-2.0",
+		Runtime: extsdk.RuntimeSpec{
+			Tier:        extsdk.TierSidecar,
+			Transport:   tr,
+			Endpoint:    ep,
+			Healthcheck: "/healthz",
+		},
+		Provides: provides,
+		Permissions: extsdk.Permissions{
+			RequiredRole: extsdk.RoleMember,
+		},
+	}
+	if m.Validate() != nil {
+		// Ensure non-semver dev build strings (e.g. "dev") never break runtime mounting.
+		m.Version = "0.3.0"
+	}
+	return m
+}
 
 // WSEndpoint returns the resolved Reverse WebSocket URL.
 func (r *PluginRuntime) WSEndpoint() string { return r.wsEndpoint }
@@ -668,13 +807,13 @@ func (r *PluginRuntime) runSession(ctx context.Context) (registered bool, termin
 			}
 			var frame RPCFrame
 			if uErr := json.Unmarshal(data, &frame); uErr != nil {
-				_ = sess.enqueue(sessCtx, RPCFrame{
+				_ = sess.tryEnqueue(RPCFrame{
 					JSONRPC: JSONRPCVersion,
 					Error:   &RPCError{Code: rpcCodeParseError, Message: "parse error: " + uErr.Error()},
 				})
 				continue
 			}
-			r.handleFrame(sessCtx, sess, frame)
+			r.handleFrame(sessCtx, sess, &wg, frame)
 		}
 	}()
 
@@ -688,6 +827,7 @@ func (r *PluginRuntime) runSession(ctx context.Context) (registered bool, termin
 		Capabilities:        r.capabilities,
 		Adapters:            append([]string(nil), r.adapterOrder...),
 		AdapterCapabilities: r.adapterCaps,
+		Manifest:            r.ManifestV2(transportName),
 		Metadata:            map[string]string{"adapters": strings.Join(r.adapterOrder, ",")},
 	}
 
@@ -836,7 +976,7 @@ func (r *PluginRuntime) clearActiveSession(sess *wsSession) {
 	r.readyMu.Unlock()
 }
 
-func (r *PluginRuntime) handleFrame(ctx context.Context, sess *wsSession, frame RPCFrame) {
+func (r *PluginRuntime) handleFrame(ctx context.Context, sess *wsSession, wg *sync.WaitGroup, frame RPCFrame) {
 	hasMethod := strings.TrimSpace(frame.Method) != ""
 	hasID := len(frame.ID) > 0 && strings.TrimSpace(string(frame.ID)) != "null"
 
@@ -866,28 +1006,65 @@ func (r *PluginRuntime) handleFrame(ctx context.Context, sess *wsSession, frame 
 		if err := json.Unmarshal(frame.Params, &cp); err == nil {
 			if key := canonicalRPCID(cp.ID); key != "" {
 				sess.inFlightMu.Lock()
-				cancelFn := sess.inFlight[key]
+				entry, ok := sess.inFlight[key]
 				sess.inFlightMu.Unlock()
-				if cancelFn != nil {
-					cancelFn()
+				if ok && entry.cancel != nil {
+					entry.cancel()
 				}
 			}
 		}
 		return
 	}
 
-	// Control-plane -> plugin JSON-RPC request.
-	go func() {
-		reqCtx, reqCancel := context.WithCancel(ctx)
-		idKey := ""
+	// Bounded concurrency semaphore + synchronous inFlight registration to prevent
+	// goroutine leaks, duplicate-ID clobbering, and rpc.cancel races.
+	select {
+	case sess.reqSem <- struct{}{}:
+	default:
 		if hasID {
-			idKey = canonicalRPCID(frame.ID)
-			sess.inFlightMu.Lock()
-			sess.inFlight[idKey] = reqCancel
+			_ = sess.tryEnqueue(RPCFrame{
+				JSONRPC: JSONRPCVersion,
+				ID:      frame.ID,
+				Error:   &RPCError{Code: rpcCodeInternalError, Message: "too many concurrent requests"},
+			})
+		}
+		return
+	}
+
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	idKey := ""
+	var entry inFlightEntry
+	if hasID {
+		idKey = canonicalRPCID(frame.ID)
+		sess.inFlightMu.Lock()
+		if _, dup := sess.inFlight[idKey]; dup {
 			sess.inFlightMu.Unlock()
+			reqCancel()
+			<-sess.reqSem
+			_ = sess.tryEnqueue(RPCFrame{
+				JSONRPC: JSONRPCVersion,
+				ID:      frame.ID,
+				Error:   &RPCError{Code: rpcCodeInvalidRequest, Message: fmt.Sprintf("duplicate in-flight request id %s", strings.TrimSpace(string(frame.ID)))},
+			})
+			return
+		}
+		sess.inFlightSeq++
+		entry = inFlightEntry{seq: sess.inFlightSeq, cancel: reqCancel}
+		sess.inFlight[idKey] = entry
+		sess.inFlightMu.Unlock()
+	}
+
+	// Control-plane -> plugin JSON-RPC request tracked in session WaitGroup.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer func() { <-sess.reqSem }()
+		if hasID {
 			defer func() {
 				sess.inFlightMu.Lock()
-				delete(sess.inFlight, idKey)
+				if cur, ok := sess.inFlight[idKey]; ok && cur.seq == entry.seq {
+					delete(sess.inFlight, idKey)
+				}
 				sess.inFlightMu.Unlock()
 				reqCancel()
 			}()
@@ -1080,14 +1257,96 @@ func (r *PluginRuntime) stopWebhookServer() {
 	}
 }
 
+func (r *PluginRuntime) reserveDeliveryID(id string, now time.Time) bool {
+	if id == "" {
+		return true
+	}
+	r.dedupMu.Lock()
+	defer r.dedupMu.Unlock()
+
+	if r.dedupSeen == nil {
+		r.dedupSeen = make(map[string]time.Time)
+	}
+	// Evict expired entries from the front of the insertion queue.
+	for len(r.dedupOrder) > 0 {
+		oldest := r.dedupOrder[0]
+		exp, ok := r.dedupSeen[oldest]
+		if !ok || now.After(exp) {
+			delete(r.dedupSeen, oldest)
+			r.dedupOrder = r.dedupOrder[1:]
+			continue
+		}
+		break
+	}
+	if exp, exists := r.dedupSeen[id]; exists && now.Before(exp) {
+		return false
+	}
+	// Enforce hard entry cap.
+	for len(r.dedupSeen) >= defaultDedupMaxEntries && len(r.dedupOrder) > 0 {
+		oldest := r.dedupOrder[0]
+		delete(r.dedupSeen, oldest)
+		r.dedupOrder = r.dedupOrder[1:]
+	}
+	r.dedupSeen[id] = now.Add(defaultDedupTTL)
+	r.dedupOrder = append(r.dedupOrder, id)
+	return true
+}
+
+func (r *PluginRuntime) releaseDeliveryID(id string) {
+	if id == "" {
+		return
+	}
+	r.dedupMu.Lock()
+	delete(r.dedupSeen, id)
+	r.dedupMu.Unlock()
+}
+
+func (r *PluginRuntime) maxWebhookBodyBytes() int64 {
+	if r.cfg.MaxWebhookBodyBytes > 0 {
+		return r.cfg.MaxWebhookBodyBytes
+	}
+	return defaultWebhookMaxBody
+}
+
 func (r *PluginRuntime) handleWebhookHTTP(w http.ResponseWriter, req *http.Request) {
+	hint := strings.TrimPrefix(req.URL.Path, "/webhook")
+	hint = strings.Trim(hint, "/")
+	if hint == "" {
+		hint = req.Header.Get("X-FDBase-Adapter")
+	}
+
+	// Handle provider HTTP GET webhook verification handshakes (e.g. Meta WhatsApp Cloud hub.verify_token).
+	if req.Method == http.MethodGet {
+		if adp, err := r.resolveAdapter(hint); err == nil {
+			if ch, ok := adp.(WebhookChallengeHandler); ok {
+				if status, contentType, respBody, handled := ch.VerifyChallenge(req); handled {
+					if contentType != "" {
+						w.Header().Set("Content-Type", contentType)
+					}
+					w.WriteHeader(status)
+					_, _ = w.Write(respBody)
+					return
+				}
+			}
+		}
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
 	if req.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(req.Body, defaultReadLimitBytes))
+	maxBody := r.maxWebhookBodyBytes()
+	req.Body = http.MaxBytesReader(w, req.Body, maxBody)
+	body, err := io.ReadAll(req.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, fmt.Sprintf("webhook payload exceeds max bytes (%d)", maxBody), http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "failed to read request body", http.StatusBadRequest)
 		return
 	}
@@ -1109,14 +1368,16 @@ func (r *PluginRuntime) handleWebhookHTTP(w http.ResponseWriter, req *http.Reque
 		modeBVerified = true
 	}
 
-	hint := strings.TrimPrefix(req.URL.Path, "/webhook")
-	hint = strings.Trim(hint, "/")
-	if hint == "" {
-		hint = req.Header.Get("X-FDBase-Adapter")
-	}
 	adp, err := r.resolveAdapter(hint)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	// Fail closed when neither Mode B secret nor adapter-native webhook secret is configured
+	// (prevents --adapter all from accepting unauthenticated webhooks for unconfigured providers).
+	if !modeBVerified && !adp.HasWebhookSecret() && !r.cfg.AllowInsecureWebhooks {
+		http.Error(w, "unauthorized webhook: no webhook secret configured for adapter "+adp.AdapterKey(), http.StatusUnauthorized)
 		return
 	}
 
@@ -1135,8 +1396,26 @@ func (r *PluginRuntime) handleWebhookHTTP(w http.ResponseWriter, req *http.Reque
 		flatHeaders[internalModeBVerifiedKey] = "1"
 	}
 
-	inbound, err := adp.ParseWebhook(flatHeaders, body)
+	var inbounds []InboundParams
+	if bp, ok := adp.(BatchWebhookParser); ok {
+		inbounds, err = bp.ParseWebhookBatch(flatHeaders, body)
+	} else {
+		var single *InboundParams
+		single, err = adp.ParseWebhook(flatHeaders, body)
+		if err == nil && single != nil {
+			inbounds = []InboundParams{*single}
+		}
+	}
 	if err != nil {
+		var challenge *webhookChallengeError
+		if errors.As(err, &challenge) {
+			if challenge.ContentType != "" {
+				w.Header().Set("Content-Type", challenge.ContentType)
+			}
+			w.WriteHeader(challenge.StatusCode)
+			_, _ = w.Write(challenge.Body)
+			return
+		}
 		status := http.StatusBadRequest
 		if errors.Is(err, errUnauthorizedWebhook) {
 			status = http.StatusUnauthorized
@@ -1145,20 +1424,50 @@ func (r *PluginRuntime) handleWebhookHTTP(w http.ResponseWriter, req *http.Reque
 		return
 	}
 
-	ackRaw, err := r.SendInbound(req.Context(), *inbound)
-	if err != nil {
-		status := http.StatusBadGateway
-		if errors.Is(err, ErrNotConnected) {
-			status = http.StatusServiceUnavailable
-		}
-		http.Error(w, "forward channel.inbound failed: "+err.Error(), status)
+	// Deduplicate verified deliveries carrying X-FDBase-Delivery-Id using a bounded TTL cache.
+	deliveryID := strings.TrimSpace(req.Header.Get(HeaderFDBaseDeliveryID))
+	if deliveryID != "" && !r.reserveDeliveryID(deliveryID, time.Now().UTC()) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":          true,
+			"duplicate":   true,
+			"delivery_id": deliveryID,
+		})
 		return
 	}
 
+	var (
+		firstAck json.RawMessage
+		results  = make([]json.RawMessage, 0, len(inbounds))
+	)
+	for i, item := range inbounds {
+		ackRaw, sendErr := r.SendInbound(req.Context(), item)
+		if sendErr != nil {
+			if i == 0 {
+				r.releaseDeliveryID(deliveryID)
+			}
+			status := http.StatusBadGateway
+			if errors.Is(sendErr, ErrNotConnected) {
+				status = http.StatusServiceUnavailable
+			}
+			http.Error(w, "forward channel.inbound failed: "+sendErr.Error(), status)
+			return
+		}
+		if i == 0 {
+			firstAck = ackRaw
+		}
+		results = append(results, json.RawMessage(ackRaw))
+	}
+
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	respObj := map[string]any{
 		"ok":         true,
-		"channel_id": inbound.ChannelID,
-		"result":     json.RawMessage(ackRaw),
-	})
+		"channel_id": inbounds[0].ChannelID,
+		"count":      len(inbounds),
+		"result":     json.RawMessage(firstAck),
+	}
+	if len(results) > 1 {
+		respObj["results"] = results
+	}
+	_ = json.NewEncoder(w).Encode(respObj)
 }
