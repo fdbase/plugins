@@ -1127,7 +1127,11 @@ func (r *PluginRuntime) handleWebhookHTTP(w http.ResponseWriter, req *http.Reque
 
 	inbound, err := adp.ParseWebhook(flatHeaders, body)
 	if err != nil {
-		http.Error(w, "invalid webhook payload: "+err.Error(), http.StatusBadRequest)
+		status := http.StatusBadRequest
+		if errors.Is(err, errUnauthorizedWebhook) {
+			status = http.StatusUnauthorized
+		}
+		http.Error(w, "invalid webhook payload: "+err.Error(), status)
 		return
 	}
 
