@@ -471,6 +471,7 @@ func TestReverseWS_AllSevenAdapters_FullRoundTrip(t *testing.T) {
 					"app_id":                  "00000000-1111-2222-3333-444444444444",
 					"app_password":            "teams-bot-client-secret",
 					"tenant_id":               "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+					"token_url":               mockURL + "/oauth2/v2.0/token",
 					"service_url":             mockURL,
 					"default_conversation_id": "19:sales-ops@thread.tacv2",
 					"pwa_base_url":            "https://box.example.com",
@@ -671,6 +672,11 @@ func TestReverseWS_AllSevenAdapters_FullRoundTrip(t *testing.T) {
 			)
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				b, _ := io.ReadAll(r.Body)
+				if strings.HasSuffix(r.URL.Path, "/oauth2/v2.0/token") {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"token_type":"Bearer","expires_in":3600,"access_token":"mock-entra-access-token"}`))
+					return
+				}
 				upstreamMu.Lock()
 				upstreamHits++
 				upstreamBody = b

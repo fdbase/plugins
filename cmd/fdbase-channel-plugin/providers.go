@@ -27,6 +27,30 @@ import (
 // errUnauthorizedWebhook indicates a failed provider-native webhook signature verification.
 var errUnauthorizedWebhook = errors.New("unauthorized provider webhook signature")
 
+// webhookChallengeError signals a verified provider handshake response (e.g. Slack url_verification, Discord PING)
+// that handleWebhookHTTP should answer directly without forwarding as channel.inbound.
+type webhookChallengeError struct {
+	StatusCode  int
+	ContentType string
+	Body        []byte
+}
+
+func (e *webhookChallengeError) Error() string {
+	return "provider webhook verification challenge"
+}
+
+// WebhookChallengeHandler is optionally implemented by adapters that support HTTP GET webhook verification
+// handshakes (e.g. Meta WhatsApp Cloud hub.verify_token).
+type WebhookChallengeHandler interface {
+	VerifyChallenge(r *http.Request) (status int, contentType string, body []byte, handled bool)
+}
+
+// BatchWebhookParser is optionally implemented by adapters whose webhook payloads can carry multiple
+// inbound messages in a single delivery (e.g. Meta WhatsApp Cloud entry/changes/messages batches).
+type BatchWebhookParser interface {
+	ParseWebhookBatch(headers map[string]string, body []byte) ([]InboundParams, error)
+}
+
 // internalModeBVerifiedKey is an internal-only map key (containing a NUL byte, impossible in
 // HTTP headers) set exclusively by handleWebhookHTTP AFTER Mode B HMAC verification succeeds.
 const internalModeBVerifiedKey = "\x00fdbase-mode-b-verified"
@@ -82,6 +106,7 @@ type ProviderAdapter interface {
 	Driver() string
 	Capabilities() []string
 	Init(cfg map[string]any) error
+	HasWebhookSecret() bool
 	RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error)
 	Send(ctx context.Context, client *http.Client, params OutboundParams) (*OutboundResult, error)
 	ParseWebhook(headers map[string]string, body []byte) (*InboundParams, error)
@@ -213,6 +238,12 @@ func (a *slackAdapter) Init(cfg map[string]any) error {
 	a.pwaBaseURL = stringFromConfig(cfg, "pwa_base_url")
 	a.dryRun = boolFromConfig(cfg, "dry_run")
 	return nil
+}
+
+func (a *slackAdapter) HasWebhookSecret() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.signingSecret != ""
 }
 
 func (a *slackAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error) {
@@ -400,10 +431,21 @@ func (a *slackAdapter) Send(ctx context.Context, client *http.Client, params Out
 	}
 	extID := fmt.Sprintf("slack:%d", now.UnixNano())
 	var parsed struct {
-		TS string `json:"ts"`
+		OK    *bool  `json:"ok"`
+		Error string `json:"error"`
+		TS    string `json:"ts"`
 	}
-	if json.Unmarshal(respBody, &parsed) == nil && parsed.TS != "" {
-		extID = parsed.TS
+	if json.Unmarshal(respBody, &parsed) == nil {
+		if parsed.OK != nil && !*parsed.OK {
+			errMsg := strings.TrimSpace(parsed.Error)
+			if errMsg == "" {
+				errMsg = "unknown error"
+			}
+			return nil, fmt.Errorf("slack api error: %s", errMsg)
+		}
+		if parsed.TS != "" {
+			extID = parsed.TS
+		}
 	}
 	return &OutboundResult{
 		OK:                true,
@@ -450,8 +492,9 @@ func (a *slackAdapter) ParseWebhook(headers map[string]string, body []byte) (*In
 	}
 
 	var envelope struct {
-		Type    string `json:"type"`
-		EventID string `json:"event_id"`
+		Type      string `json:"type"`
+		Challenge string `json:"challenge"`
+		EventID   string `json:"event_id"`
 		User    struct {
 			ID       string `json:"id"`
 			Username string `json:"username"`
@@ -481,6 +524,18 @@ func (a *slackAdapter) ParseWebhook(headers map[string]string, body []byte) (*In
 	}
 
 	switch envelope.Type {
+	case "url_verification":
+		chal := strings.TrimSpace(envelope.Challenge)
+		if chal == "" {
+			return nil, errors.New("slack url_verification missing challenge")
+		}
+		chalBody, _ := json.Marshal(map[string]string{"challenge": chal})
+		return nil, &webhookChallengeError{
+			StatusCode:  http.StatusOK,
+			ContentType: "application/json",
+			Body:        chalBody,
+		}
+
 	case "block_actions":
 		if len(envelope.Actions) == 0 {
 			return nil, errors.New("slack block_actions missing actions")
@@ -557,6 +612,12 @@ func (a *telegramAdapter) Init(cfg map[string]any) error {
 	}
 	a.dryRun = boolFromConfig(cfg, "dry_run")
 	return nil
+}
+
+func (a *telegramAdapter) HasWebhookSecret() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.webhookSecret != ""
 }
 
 func (a *telegramAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error) {
@@ -676,13 +737,20 @@ func (a *telegramAdapter) Send(ctx context.Context, client *http.Client, params 
 	}
 	extID := fmt.Sprintf("tg:%d", now.UnixNano())
 	var resp struct {
-		OK     bool `json:"ok"`
-		Result struct {
+		OK          *bool  `json:"ok"`
+		ErrorCode   int    `json:"error_code"`
+		Description string `json:"description"`
+		Result      struct {
 			MessageID int64 `json:"message_id"`
 		} `json:"result"`
 	}
-	if json.Unmarshal(respBody, &resp) == nil && resp.Result.MessageID != 0 {
-		extID = strconv.FormatInt(resp.Result.MessageID, 10)
+	if json.Unmarshal(respBody, &resp) == nil {
+		if resp.OK != nil && !*resp.OK {
+			return nil, fmt.Errorf("telegram api error %d: %s", resp.ErrorCode, strings.TrimSpace(resp.Description))
+		}
+		if resp.Result.MessageID != 0 {
+			extID = strconv.FormatInt(resp.Result.MessageID, 10)
+		}
 	}
 	return &OutboundResult{
 		OK:                true,
@@ -809,6 +877,12 @@ func (a *dingtalkAdapter) Init(cfg map[string]any) error {
 	a.pwaBaseURL = stringFromConfig(cfg, "pwa_base_url")
 	a.dryRun = boolFromConfig(cfg, "dry_run")
 	return nil
+}
+
+func (a *dingtalkAdapter) HasWebhookSecret() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.robotSignSecret != "" || a.appSecret != ""
 }
 
 func (a *dingtalkAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error) {
@@ -942,9 +1016,16 @@ func (a *dingtalkAdapter) Send(ctx context.Context, client *http.Client, params 
 		targetURL = fmt.Sprintf("%s%stimestamp=%s&sign=%s", targetURL, sep, tsMillis, sign)
 	}
 
-	status, _, err := postJSON(ctx, client, targetURL, "", payload)
+	status, respBody, err := postJSON(ctx, client, targetURL, "", payload)
 	if err != nil {
 		return nil, err
+	}
+	var dtResp struct {
+		ErrCode int    `json:"errcode"`
+		ErrMsg  string `json:"errmsg"`
+	}
+	if json.Unmarshal(respBody, &dtResp) == nil && dtResp.ErrCode != 0 {
+		return nil, fmt.Errorf("dingtalk api error %d: %s", dtResp.ErrCode, strings.TrimSpace(dtResp.ErrMsg))
 	}
 	return &OutboundResult{
 		OK:                true,
@@ -1080,6 +1161,12 @@ func (a *wechatClawBotAdapter) Init(cfg map[string]any) error {
 	a.apiEndpoint = stringFromConfig(cfg, "api_endpoint", "webhook_url")
 	a.dryRun = boolFromConfig(cfg, "dry_run")
 	return nil
+}
+
+func (a *wechatClawBotAdapter) HasWebhookSecret() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.webhookSecret != ""
 }
 
 func (a *wechatClawBotAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error) {
@@ -1318,6 +1405,12 @@ func (a *discordAdapter) Init(cfg map[string]any) error {
 	return nil
 }
 
+func (a *discordAdapter) HasWebhookSecret() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.publicKey != ""
+}
+
 func (a *discordAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error) {
 	if err := card.Validate(); err != nil {
 		return nil, err
@@ -1518,6 +1611,13 @@ func (a *discordAdapter) ParseWebhook(headers map[string]string, body []byte) (*
 		if err1 != nil || len(pubBytes) != ed25519.PublicKeySize || err2 != nil || len(sigBytes) != ed25519.SignatureSize || ts == "" {
 			return nil, fmt.Errorf("%w: missing or malformed Discord Ed25519 signature headers", errUnauthorizedWebhook)
 		}
+		tsUnix, err := strconv.ParseInt(ts, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid Discord X-Signature-Timestamp", errUnauthorizedWebhook)
+		}
+		if math.Abs(float64(time.Now().UTC().Unix()-tsUnix)) > DefaultReplayWindow.Seconds() {
+			return nil, fmt.Errorf("%w: Discord X-Signature-Timestamp outside replay window", errUnauthorizedWebhook)
+		}
 		msg := make([]byte, len(ts)+len(body))
 		copy(msg, ts)
 		copy(msg[len(ts):], body)
@@ -1564,6 +1664,14 @@ func (a *discordAdapter) ParseWebhook(headers map[string]string, body []byte) (*
 	}
 	if err := json.Unmarshal(trimmed, &envelope); err != nil {
 		return nil, fmt.Errorf("parse discord webhook JSON: %w", err)
+	}
+
+	if envelope.Type == 1 {
+		return nil, &webhookChallengeError{
+			StatusCode:  http.StatusOK,
+			ContentType: "application/json",
+			Body:        []byte(`{"type":1}`),
+		}
 	}
 
 	if envelope.Type == 3 {
@@ -1668,6 +1776,32 @@ func (a *whatsappCloudAdapter) Init(cfg map[string]any) error {
 	a.pwaBaseURL = stringFromConfig(cfg, "pwa_base_url")
 	a.dryRun = boolFromConfig(cfg, "dry_run")
 	return nil
+}
+
+func (a *whatsappCloudAdapter) HasWebhookSecret() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.appSecret != ""
+}
+
+func (a *whatsappCloudAdapter) VerifyChallenge(r *http.Request) (int, string, []byte, bool) {
+	if r == nil || r.Method != http.MethodGet {
+		return 0, "", nil, false
+	}
+	q := r.URL.Query()
+	mode := strings.TrimSpace(q.Get("hub.mode"))
+	token := strings.TrimSpace(q.Get("hub.verify_token"))
+	challenge := q.Get("hub.challenge")
+	if mode == "" && token == "" && challenge == "" {
+		return 0, "", nil, false
+	}
+	a.mu.RLock()
+	expected := a.verifyToken
+	a.mu.RUnlock()
+	if mode != "subscribe" || expected == "" || subtle.ConstantTimeCompare([]byte(expected), []byte(token)) != 1 {
+		return http.StatusForbidden, "text/plain; charset=utf-8", []byte("forbidden"), true
+	}
+	return http.StatusOK, "text/plain; charset=utf-8", []byte(challenge), true
 }
 
 func (a *whatsappCloudAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error) {
@@ -1824,6 +1958,14 @@ func (a *whatsappCloudAdapter) Send(ctx context.Context, client *http.Client, pa
 }
 
 func (a *whatsappCloudAdapter) ParseWebhook(headers map[string]string, body []byte) (*InboundParams, error) {
+	items, err := a.ParseWebhookBatch(headers, body)
+	if err != nil {
+		return nil, err
+	}
+	return &items[0], nil
+}
+
+func (a *whatsappCloudAdapter) ParseWebhookBatch(headers map[string]string, body []byte) ([]InboundParams, error) {
 	a.mu.RLock()
 	appSecret := a.appSecret
 	a.mu.RUnlock()
@@ -1886,56 +2028,59 @@ func (a *whatsappCloudAdapter) ParseWebhook(headers map[string]string, body []by
 		return nil, fmt.Errorf("parse whatsapp-cloud webhook JSON: %w", err)
 	}
 
+	var items []InboundParams
 	for _, entry := range webhook.Entry {
 		for _, ch := range entry.Changes {
-			if len(ch.Value.Messages) == 0 {
-				continue
-			}
-			msg := ch.Value.Messages[0]
-			contactName := ""
-			for _, c := range ch.Value.Contacts {
-				if c.WaID == msg.From || contactName == "" {
-					contactName = c.Profile.Name
-					if c.WaID == msg.From {
-						break
+			for _, msg := range ch.Value.Messages {
+				contactName := ""
+				for _, c := range ch.Value.Contacts {
+					if c.WaID == msg.From || contactName == "" {
+						contactName = c.Profile.Name
+						if c.WaID == msg.From {
+							break
+						}
 					}
 				}
-			}
 
-			if msg.Type == "interactive" && msg.Interactive != nil {
-				var replyID string
-				if msg.Interactive.ButtonReply != nil {
-					replyID = strings.TrimSpace(msg.Interactive.ButtonReply.ID)
-				} else if msg.Interactive.ListReply != nil {
-					replyID = strings.TrimSpace(msg.Interactive.ListReply.ID)
+				if msg.Type == "interactive" && msg.Interactive != nil {
+					var replyID string
+					if msg.Interactive.ButtonReply != nil {
+						replyID = strings.TrimSpace(msg.Interactive.ButtonReply.ID)
+					} else if msg.Interactive.ListReply != nil {
+						replyID = strings.TrimSpace(msg.Interactive.ListReply.ID)
+					}
+					if err := validateCallbackToken(replyID); err != nil {
+						return nil, err
+					}
+					items = append(items, InboundParams{
+						ChannelID:        a.AdapterKey(),
+						ExternalThreadID: msg.From,
+						ExternalUserID:   "whatsapp_cloud:" + msg.From,
+						SenderName:       contactName,
+						Text:             replyID,
+						RawEvent:         buildRawEvent("card_action", a.AdapterKey(), replyID, "", "", msg.ID, trimmed),
+					})
+					continue
 				}
-				if err := validateCallbackToken(replyID); err != nil {
-					return nil, err
-				}
-				return &InboundParams{
-					ChannelID:        a.AdapterKey(),
-					ExternalThreadID: msg.From,
-					ExternalUserID:   "whatsapp_cloud:" + msg.From,
-					SenderName:       contactName,
-					Text:             replyID,
-					RawEvent:         buildRawEvent("card_action", a.AdapterKey(), replyID, "", "", msg.ID, trimmed),
-				}, nil
-			}
 
-			if msg.Type == "text" && msg.Text != nil && strings.TrimSpace(msg.Text.Body) != "" {
-				return &InboundParams{
-					ChannelID:        a.AdapterKey(),
-					ExternalThreadID: msg.From,
-					ExternalUserID:   "whatsapp_cloud:" + msg.From,
-					SenderName:       contactName,
-					Text:             strings.TrimSpace(msg.Text.Body),
-					RawEvent:         buildRawEvent("inbound_message", a.AdapterKey(), "", "", "", msg.ID, trimmed),
-				}, nil
+				if msg.Type == "text" && msg.Text != nil && strings.TrimSpace(msg.Text.Body) != "" {
+					items = append(items, InboundParams{
+						ChannelID:        a.AdapterKey(),
+						ExternalThreadID: msg.From,
+						ExternalUserID:   "whatsapp_cloud:" + msg.From,
+						SenderName:       contactName,
+						Text:             strings.TrimSpace(msg.Text.Body),
+						RawEvent:         buildRawEvent("inbound_message", a.AdapterKey(), "", "", "", msg.ID, trimmed),
+					})
+				}
 			}
 		}
 	}
 
-	return nil, errors.New("whatsapp-cloud webhook contains neither interactive reply nor text message")
+	if len(items) == 0 {
+		return nil, errors.New("whatsapp-cloud webhook contains neither interactive reply nor text message")
+	}
+	return items, nil
 }
 
 // ============================================================================
@@ -1947,11 +2092,18 @@ type teamsAdapter struct {
 	appID                 string
 	appPassword           string
 	tenantID              string
+	tokenURL              string
+	accessToken           string
+	outgoingWebhookSecret string
 	webhookURL            string
 	serviceURL            string
 	defaultConversationID string
 	pwaBaseURL            string
 	dryRun                bool
+
+	tokenMu           sync.Mutex
+	cachedToken       string
+	cachedTokenExpiry time.Time
 }
 
 func (a *teamsAdapter) AdapterKey() string { return "teams" }
@@ -1967,6 +2119,9 @@ func (a *teamsAdapter) Init(cfg map[string]any) error {
 	a.appID = stringFromConfig(cfg, "app_id")
 	a.appPassword = stringFromConfig(cfg, "app_password")
 	a.tenantID = stringFromConfig(cfg, "tenant_id")
+	a.tokenURL = stringFromConfig(cfg, "token_url")
+	a.accessToken = stringFromConfig(cfg, "access_token")
+	a.outgoingWebhookSecret = stringFromConfig(cfg, "outgoing_webhook_secret", "webhook_secret")
 	a.webhookURL = stringFromConfig(cfg, "webhook_url")
 	if svc := stringFromConfig(cfg, "service_url"); svc != "" {
 		a.serviceURL = svc
@@ -1977,7 +2132,77 @@ func (a *teamsAdapter) Init(cfg map[string]any) error {
 	a.defaultConversationID = stringFromConfig(cfg, "default_conversation_id")
 	a.pwaBaseURL = stringFromConfig(cfg, "pwa_base_url")
 	a.dryRun = boolFromConfig(cfg, "dry_run")
+
+	a.tokenMu.Lock()
+	a.cachedToken = ""
+	a.cachedTokenExpiry = time.Time{}
+	a.tokenMu.Unlock()
 	return nil
+}
+
+func (a *teamsAdapter) HasWebhookSecret() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.outgoingWebhookSecret != ""
+}
+
+func (a *teamsAdapter) fetchBotFrameworkToken(ctx context.Context, client *http.Client, appID, appPassword, tenantID, tokenURL string) (string, error) {
+	a.tokenMu.Lock()
+	defer a.tokenMu.Unlock()
+	now := time.Now().UTC()
+	if a.cachedToken != "" && now.Before(a.cachedTokenExpiry) {
+		return a.cachedToken, nil
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	endpoint := strings.TrimSpace(tokenURL)
+	if endpoint == "" {
+		tenant := strings.TrimSpace(tenantID)
+		if tenant == "" {
+			tenant = "botframework.com"
+		}
+		endpoint = fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/token", url.PathEscape(tenant))
+	}
+	form := url.Values{
+		"grant_type":    {"client_credentials"},
+		"client_id":     {appID},
+		"client_secret": {appPassword},
+		"scope":         {"https://api.botframework.com/.default"},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", fmt.Errorf("teams oauth2 build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("teams oauth2 token exchange: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", fmt.Errorf("teams oauth2 read response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("teams oauth2 token endpoint returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var tokResp struct {
+		AccessToken string `json:"access_token"`
+		ExpiresIn   int64  `json:"expires_in"`
+	}
+	if err := json.Unmarshal(body, &tokResp); err != nil || strings.TrimSpace(tokResp.AccessToken) == "" {
+		return "", fmt.Errorf("teams oauth2 response missing access_token")
+	}
+	ttl := time.Duration(tokResp.ExpiresIn) * time.Second
+	if ttl > 60*time.Second {
+		ttl -= 60 * time.Second
+	} else if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	a.cachedToken = strings.TrimSpace(tokResp.AccessToken)
+	a.cachedTokenExpiry = now.Add(ttl)
+	return a.cachedToken, nil
 }
 
 func (a *teamsAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error) {
@@ -2102,7 +2327,11 @@ func (a *teamsAdapter) Send(ctx context.Context, client *http.Client, params Out
 	a.mu.RLock()
 	webhookURL := a.webhookURL
 	serviceURL := a.serviceURL
+	appID := a.appID
 	appPassword := a.appPassword
+	tenantID := a.tenantID
+	tokenURL := a.tokenURL
+	accessToken := a.accessToken
 	defaultConv := a.defaultConversationID
 	cfgDryRun := a.dryRun
 	a.mu.RUnlock()
@@ -2154,8 +2383,19 @@ func (a *teamsAdapter) Send(ctx context.Context, client *http.Client, params Out
 		if serviceURL == "" || convID == "" {
 			return nil, errors.New("teams send requires webhook_url or service_url + target conversation (or dry_run)")
 		}
+		switch {
+		case accessToken != "":
+			token = accessToken
+		case appID != "" && appPassword != "":
+			var err error
+			token, err = a.fetchBotFrameworkToken(ctx, client, appID, appPassword, tenantID, tokenURL)
+			if err != nil {
+				return nil, err
+			}
+		default:
+			return nil, errors.New("teams send requires webhook_url, access_token, or app_id + app_password for Entra OAuth2 token exchange (or dry_run)")
+		}
 		endpoint = strings.TrimRight(serviceURL, "/") + "/v3/conversations/" + url.PathEscape(convID) + "/activities"
-		token = appPassword
 	}
 
 	payload, err := json.Marshal(bodyMap)
@@ -2185,19 +2425,27 @@ func (a *teamsAdapter) Send(ctx context.Context, client *http.Client, params Out
 
 func (a *teamsAdapter) ParseWebhook(headers map[string]string, body []byte) (*InboundParams, error) {
 	a.mu.RLock()
-	secret := a.appPassword
+	webhookSecret := a.outgoingWebhookSecret
+	hasAppPassword := a.appPassword != ""
 	a.mu.RUnlock()
-	if shouldVerifyProviderSig(headers, secret, "Authorization", "X-Teams-Signature") {
+	if webhookSecret == "" && hasAppPassword && (headers == nil || headers[internalModeBVerifiedKey] != "1") {
+		return nil, fmt.Errorf("%w: teams inbound webhook requires outgoing_webhook_secret/webhook_secret (not raw app_password) or Mode B HMAC", errUnauthorizedWebhook)
+	}
+	if shouldVerifyProviderSig(headers, webhookSecret, "Authorization", "X-Teams-Signature") {
 		authHdr := headerCI(headers, "Authorization")
 		teamsSig := headerCI(headers, "X-Teams-Signature")
 		verified := false
 		if len(authHdr) > 5 && strings.EqualFold(authHdr[:5], "HMAC ") {
-			mac := hmac.New(sha256.New, []byte(secret))
-			mac.Write(body)
-			expected := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-			verified = subtle.ConstantTimeCompare([]byte(expected), []byte(strings.TrimSpace(authHdr[5:]))) == 1
+			// Microsoft Teams Outgoing Webhooks base64-encode the shared secret; decode it to obtain the raw HMAC-SHA256 key bytes.
+			keyBytes, decErr := base64.StdEncoding.DecodeString(webhookSecret)
+			if decErr == nil && len(keyBytes) > 0 {
+				mac := hmac.New(sha256.New, keyBytes)
+				mac.Write(body)
+				expected := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+				verified = subtle.ConstantTimeCompare([]byte(expected), []byte(strings.TrimSpace(authHdr[5:]))) == 1
+			}
 		} else if strings.HasPrefix(teamsSig, "sha256=") {
-			mac := hmac.New(sha256.New, []byte(secret))
+			mac := hmac.New(sha256.New, []byte(webhookSecret))
 			mac.Write(body)
 			expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 			verified = subtle.ConstantTimeCompare([]byte(expected), []byte(teamsSig)) == 1

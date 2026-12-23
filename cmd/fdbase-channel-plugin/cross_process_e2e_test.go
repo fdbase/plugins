@@ -372,6 +372,11 @@ func TestCrossProcess_RealBinary_AuthModes_4401_AllAdapters_Reconnect_AndSIGTERM
 		)
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.ReadAll(r.Body)
+			if strings.HasSuffix(r.URL.Path, "/oauth2/token") {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"token_type":"Bearer","expires_in":3600,"access_token":"mock-entra-tok"}`))
+				return
+			}
 			prefix := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")[0]
 			upstreamMu.Lock()
 			upstreamHits[prefix]++
@@ -385,7 +390,7 @@ func TestCrossProcess_RealBinary_AuthModes_4401_AllAdapters_Reconnect_AndSIGTERM
 			"dingtalk":       {"robot_webhook_url": upstream.URL + "/dingtalk/send", "robot_sign_secret": "SEC_test"},
 			"discord":        {"bot_token": "disc_tok", "api_base_url": upstream.URL + "/discord", "default_channel_id": "12345"},
 			"slack":          {"bot_token": "xoxb-tok", "api_base_url": upstream.URL + "/slack", "default_channel": "C01"},
-			"teams":          {"app_password": "pw", "service_url": upstream.URL + "/teams", "default_conversation_id": "19:conv"},
+			"teams":          {"app_id": "app-e2e", "app_password": "pw", "token_url": upstream.URL + "/oauth2/token", "service_url": upstream.URL + "/teams", "default_conversation_id": "19:conv"},
 			"telegram":       {"bot_token": "123:ABC", "api_base_url": upstream.URL + "/telegram", "default_chat_id": "-1001"},
 			"wechat-clawbot": {"clawbot_api_token": "cb-tok", "api_endpoint": upstream.URL + "/wechat-clawbot/send"},
 			"whatsapp-cloud": {"access_token": "wa-tok", "phone_number_id": "109876", "api_base_url": upstream.URL + "/whatsapp-cloud", "default_recipient": "8613800138000"},

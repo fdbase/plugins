@@ -92,6 +92,8 @@ type RegisterParams struct {
 	Capabilities        []string            `json:"capabilities"`
 	Adapters            []string            `json:"adapters"`
 	AdapterCapabilities map[string][]string `json:"adapter_capabilities,omitempty"`
+	Manifest            *extsdk.ManifestV2  `json:"manifest,omitempty"`
+	LegacyManifest      *extsdk.Manifest    `json:"legacy_manifest,omitempty"`
 	Metadata            map[string]string   `json:"metadata,omitempty"`
 }
 
