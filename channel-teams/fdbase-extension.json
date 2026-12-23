@@ -2,20 +2,20 @@
   "schemaVersion": "fdbase.ext/v1",
   "id": "fdbase.channel-teams",
   "slug": "channel-teams",
-  "version": "1.0.0",
+  "version": "0.3.0",
   "name": {
     "en": "Microsoft Teams Channel Plugin",
     "zh-CN": "Microsoft Teams 官方通道插件"
   },
   "description": {
-    "en": "Official out-of-process FDBase Channel Plugin for Microsoft Teams Bot Framework with Adaptive Cards 1.5 interactive approvals, <=32B Action.Submit callback tokens, and Reverse WebSocket / stdio sidecar transport.",
-    "zh-CN": "FDBase 官方 Microsoft Teams 独立进程通道插件，基于官方 Bot Framework 与 Adaptive Cards 1.5 交互审批卡片，支持 <=32 字节 Action.Submit 回调 Token 与 Reverse WebSocket / stdio Sidecar 双向通信。"
+    "en": "Official out-of-process FDBase Channel Plugin for Microsoft Teams Bot Framework with Adaptive Cards 1.5 interactive approvals, <=32B Action.Submit callback tokens, and JSON-RPC 2.0 Reverse WebSocket transport.",
+    "zh-CN": "FDBase 官方 Microsoft Teams 独立进程通道插件，基于官方 Bot Framework 与 Adaptive Cards 1.5 交互审批卡片，支持 <=32 字节 Action.Submit 回调 Token 与 JSON-RPC 2.0 Reverse WebSocket 双向通道。"
   },
   "license": "Apache-2.0",
   "runtime": {
     "tier": "sidecar",
     "transport": "reverse_ws",
-    "endpoint": "ws://127.0.0.1:8080/api/v1/channels/plugins/channel-teams/ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/channels/channel-teams/ws",
     "healthcheck": "/healthz"
   },
   "configSchema": {

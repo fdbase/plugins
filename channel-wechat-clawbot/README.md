@@ -16,11 +16,11 @@ Official compliant out-of-process **Tier C Sidecar** channel plugin implementing
 - **Inbound Parsing**: Parses 1v1 text replies (`/批准 <shortID> [note]`, `/驳回 <shortID> [note]`, `/approve`, `/reject`) into `CardAction` events, and normal 1v1 messages into `InboundMessage` events.
 - **Zero-Frontend Config**: Sensitive fields (`clawbot_api_token`, `webhook_signing_secret`, `pwa_sign_secret`) are annotated with `"x-secret": true`.
 
-## Quick Start (Sidecar Runtime)
+## Quick Start (Reverse WebSocket Runtime)
 
 ```bash
 cd plugins
-go run ./cmd/fdbase-channel-plugin --provider wechat_clawbot
+go run ./cmd/fdbase-channel-plugin --server-url http://127.0.0.1:8080 --token "$FDBASE_PLUGIN_TOKEN" --adapter wechat-clawbot
 ```
 
 ## Conformance Verification

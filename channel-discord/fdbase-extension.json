@@ -2,20 +2,20 @@
   "schemaVersion": "fdbase.ext/v1",
   "id": "fdbase.channel-discord",
   "slug": "channel-discord",
-  "version": "1.0.0",
+  "version": "0.3.0",
   "name": {
     "en": "Discord Channel Plugin",
     "zh-CN": "Discord 官方通道插件"
   },
   "description": {
-    "en": "Official out-of-process FDBase Channel Plugin for Discord Bot API and Interactions Webhooks with Embed + ActionRow Button approval cards, <=32B custom_id callback tokens, and Reverse WebSocket / stdio sidecar transport.",
-    "zh-CN": "FDBase 官方 Discord 独立进程通道插件，对接官方 Bot API 与 Interactions Webhook，支持 Embed + ActionRow 交互审批按钮、<=32 字节 custom_id 回调 Token 与 Reverse WebSocket / stdio Sidecar 双向通信。"
+    "en": "Official out-of-process FDBase Channel Plugin for Discord Bot API and Interactions Webhooks with Embed + ActionRow Button approval cards, <=32B custom_id callback tokens, and JSON-RPC 2.0 Reverse WebSocket transport.",
+    "zh-CN": "FDBase 官方 Discord 独立进程通道插件，对接官方 Bot API 与 Interactions Webhook，支持 Embed + ActionRow 交互审批按钮、<=32 字节 custom_id 回调 Token 与 JSON-RPC 2.0 Reverse WebSocket 双向通道。"
   },
   "license": "Apache-2.0",
   "runtime": {
     "tier": "sidecar",
     "transport": "reverse_ws",
-    "endpoint": "ws://127.0.0.1:8080/api/v1/channels/plugins/channel-discord/ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/channels/channel-discord/ws",
     "healthcheck": "/healthz"
   },
   "configSchema": {

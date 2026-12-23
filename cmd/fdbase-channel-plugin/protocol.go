@@ -3,11 +3,12 @@ package main
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,12 +17,29 @@ import (
 	"github.com/realchendahuang/fdbase/server/pkg/extsdk"
 )
 
-const (
-	// Version is the semantic version of the official fdbase-channel-plugin sidecar binary.
-	Version = "1.0.0"
+// Version is the semantic version of fdbase-channel-plugin; override via -ldflags "-X main.Version=0.3.0".
+var Version = "0.3.0"
 
-	// ProtocolVersion identifies FDBase Channel Plugin Protocol v1.0.
-	ProtocolVersion = "fdbase.channel/v1"
+const (
+	// JSONRPCVersion is the wire protocol version for Reverse WebSocket communication.
+	JSONRPCVersion = "2.0"
+
+	// Locked Reverse WebSocket JSON-RPC 2.0 methods (plugin <-> control plane).
+	MethodChannelRegister = "channel.register"
+	MethodChannelInbound  = "channel.inbound"
+	MethodChannelPing     = "channel.ping"
+	MethodChannelOutbound = "channel.outbound"
+	MethodChannelHealth   = "channel.health"
+
+	// Plugin Reverse WS auth headers accepted by GET /api/v1/ext/channels/{slug}/ws.
+	HeaderPluginToken = "X-FDBase-Plugin-Token"
+
+	// Mode B HMAC Webhook headers.
+	HeaderFDBaseSignature  = "X-FDBase-Signature"
+	HeaderFDBaseTimestamp  = "X-FDBase-Timestamp"
+	HeaderFDBaseDeliveryID = "X-FDBase-Delivery-Id"
+	ModeBSignaturePrefix   = "sha256="
+	DefaultReplayWindow    = 300 * time.Second
 
 	// JSON-RPC 2.0 standard error codes.
 	rpcCodeParseError     = -32700
@@ -30,19 +48,11 @@ const (
 	rpcCodeInvalidParams  = -32602
 	rpcCodeInternalError  = -32603
 
-	// Card degradation tiers aligned with server/internal/ext/bridge/card_degrade.go.
+	// Card degradation tiers.
 	tierNativeCard       = "native_card"
 	tierInlineButtons    = "inline_buttons"
 	tierPlaintextCommand = "plaintext_command"
 )
-
-// RPCRequest models a JSON-RPC 2.0 request frame read from stdin.
-type RPCRequest struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
-}
 
 // RPCError models a JSON-RPC 2.0 error object.
 type RPCError struct {
@@ -51,153 +61,153 @@ type RPCError struct {
 	Data    any    `json:"data,omitempty"`
 }
 
-// RPCResponse models a JSON-RPC 2.0 response frame written to stdout.
-type RPCResponse struct {
+func (e *RPCError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return fmt.Sprintf("jsonrpc error %d: %s", e.Code, e.Message)
+}
+
+// RPCFrame models a bidirectional JSON-RPC 2.0 frame exchanged over Reverse WebSocket.
+type RPCFrame struct {
 	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id"`
-	Result  any             `json:"result,omitempty"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
 	Error   *RPCError       `json:"error,omitempty"`
 }
 
-// ProviderCapabilities declares Channel Plugin Protocol v1.0 rendering & token invariants.
-type ProviderCapabilities struct {
-	Tier                  string `json:"tier"`
-	Dialect               string `json:"dialect"`
-	SupportsCards         bool   `json:"supports_cards"`
-	SupportsButtons       bool   `json:"supports_buttons"`
-	SupportsUpdate        bool   `json:"supports_update"`
-	MaxCallbackTokenBytes int    `json:"max_callback_token_bytes"`
-	Unofficial            bool   `json:"unofficial"`
+// RegisterParams is sent by the plugin to control plane via `channel.register`.
+type RegisterParams struct {
+	Slug         string   `json:"slug"`
+	Version      string   `json:"version"`
+	Capabilities []string `json:"capabilities"`
+	Adapters     []string `json:"adapters"`
 }
 
-// InitParams configures the sidecar provider adapter via `channel.init`.
-type InitParams struct {
-	Provider string         `json:"provider,omitempty"`
-	Config   map[string]any `json:"config,omitempty"`
+// InboundAttachment carries an optional attachment on `channel.inbound`.
+type InboundAttachment struct {
+	FileName      string `json:"file_name,omitempty"`
+	MimeType      string `json:"mime_type,omitempty"`
+	ContentURL    string `json:"content_url,omitempty"`
+	ContentBase64 string `json:"content_base64,omitempty"`
+	SizeBytes     int64  `json:"size_bytes,omitempty"`
 }
 
-// InitResult acknowledges `channel.init` with protocol version and provider capabilities.
-type InitResult struct {
-	OK              bool                 `json:"ok"`
-	Provider        string               `json:"provider"`
-	ProtocolVersion string               `json:"protocol_version"`
-	Version         string               `json:"version"`
-	Capabilities    ProviderCapabilities `json:"capabilities"`
+// InboundParams is sent by the plugin to control plane via `channel.inbound`.
+type InboundParams struct {
+	ChannelID        string              `json:"channel_id"`
+	ExternalThreadID string              `json:"external_thread_id"`
+	ExternalUserID   string              `json:"external_user_id"`
+	SenderName       string              `json:"sender_name,omitempty"`
+	Text             string              `json:"text"`
+	Attachments      []InboundAttachment `json:"attachments,omitempty"`
+	RawEvent         json.RawMessage     `json:"raw_event,omitempty"`
 }
 
-// HealthResult reports runtime health via `channel.health`.
-type HealthResult struct {
-	extsdk.HealthStatus
-	Provider        string `json:"provider"`
-	Version         string `json:"version"`
-	ProtocolVersion string `json:"protocol_version"`
-	Initialized     bool   `json:"initialized"`
-	UptimeMS        int64  `json:"uptime_ms"`
+// PingParams is sent by the plugin to control plane via `channel.ping`.
+type PingParams struct {
+	TS int64 `json:"ts"`
 }
 
-// RenderCardParams carries an extsdk.AbstractCardIR for `channel.render_card`.
-type RenderCardParams struct {
+// PongResult is returned by control plane for `channel.ping`.
+type PongResult struct {
+	Pong bool  `json:"pong"`
+	TS   int64 `json:"ts"`
+}
+
+// OutboundParams is dispatched by control plane to the plugin via `channel.outbound`.
+type OutboundParams struct {
+	DeliveryID string                 `json:"delivery_id,omitempty"`
+	ChannelID  string                 `json:"channel_id,omitempty"`
+	Target     string                 `json:"target,omitempty"`
+	Text       string                 `json:"text,omitempty"`
 	Card       *extsdk.AbstractCardIR `json:"card,omitempty"`
-	ThreadKey  string                 `json:"thread_key,omitempty"`
-	PWABaseURL string                 `json:"pwa_base_url,omitempty"`
+	ReplyTo    string                 `json:"reply_to,omitempty"`
+	DryRun     *bool                  `json:"dry_run,omitempty"`
 }
 
-// RenderCardResult carries the platform-native rendered card payload and fallback metadata.
+// OutboundResult is returned by the plugin for `channel.outbound`.
+type OutboundResult struct {
+	OK                bool              `json:"ok"`
+	ExternalMessageID string            `json:"external_message_id"`
+	DeliveryID        string            `json:"delivery_id,omitempty"`
+	Adapter           string            `json:"adapter,omitempty"`
+	DryRun            bool              `json:"dry_run,omitempty"`
+	HTTPStatus        int               `json:"http_status,omitempty"`
+	Rendered          *RenderCardResult `json:"rendered,omitempty"`
+}
+
+// HealthResult is returned by the plugin for `channel.health` and `/healthz`.
+type HealthResult struct {
+	OK        bool     `json:"ok"`
+	Slug      string   `json:"slug"`
+	Version   string   `json:"version"`
+	Adapters  []string `json:"adapters,omitempty"`
+	Connected bool     `json:"connected,omitempty"`
+	UptimeMS  int64    `json:"uptime_ms,omitempty"`
+}
+
+// RenderCardResult carries the platform-native rendered card payload.
 type RenderCardResult struct {
-	Provider              string          `json:"provider"`
+	Adapter               string          `json:"adapter"`
 	Tier                  string          `json:"tier"`
 	Dialect               string          `json:"dialect"`
 	CardID                string          `json:"card_id"`
-	ShortID               string          `json:"short_id,omitempty"`
 	MaxCallbackTokenBytes int             `json:"max_callback_token_bytes"`
 	NativePayload         json.RawMessage `json:"native_payload"`
 	Text                  string          `json:"text"`
-	Commands              []string        `json:"commands,omitempty"`
-	SignedPWAURL          string          `json:"signed_pwa_url,omitempty"`
+	FallbackURL           string          `json:"fallback_url,omitempty"`
 }
 
-// SendParams carries an outbound message or card dispatch request via `channel.send`.
-type SendParams struct {
-	ThreadKey string                 `json:"thread_key,omitempty"`
-	Card      *extsdk.AbstractCardIR `json:"card,omitempty"`
-	Text      string                 `json:"text,omitempty"`
-	DryRun    *bool                  `json:"dry_run,omitempty"`
+// SignModeBWebhook computes the Mode B HMAC-SHA256 signature header ("sha256=<hex>")
+// over "<timestamp>.<body>".
+func SignModeBWebhook(secret, timestamp string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(timestamp))
+	mac.Write([]byte("."))
+	mac.Write(body)
+	return ModeBSignaturePrefix + hex.EncodeToString(mac.Sum(nil))
 }
 
-// SendResult reports outbound delivery receipt for `channel.send`.
-type SendResult struct {
-	OK                bool              `json:"ok"`
-	Provider          string            `json:"provider"`
-	ThreadKey         string            `json:"thread_key,omitempty"`
-	ExternalMessageID string            `json:"external_message_id"`
-	DryRun            bool              `json:"dry_run"`
-	HTTPStatus        int               `json:"http_status,omitempty"`
-	Rendered          *RenderCardResult `json:"rendered,omitempty"`
-	SentAt            time.Time         `json:"sent_at"`
-}
-
-// ParseWebhookParams carries an inbound webhook or callback payload for `channel.parse_webhook`.
-type ParseWebhookParams struct {
-	Headers map[string]string `json:"headers,omitempty"`
-	Body    json.RawMessage   `json:"body,omitempty"`
-	RawBody string            `json:"raw_body,omitempty"`
-}
-
-// ParsedCardAction normalizes an interactive card click or plaintext approval command.
-type ParsedCardAction struct {
-	DeliveryID        string    `json:"delivery_id,omitempty"`
-	CardID            string    `json:"card_id,omitempty"`
-	ActionID          string    `json:"action_id,omitempty"`
-	CallbackToken     string    `json:"callback_token"`
-	ActorHandle       string    `json:"actor_handle"`
-	ActorName         string    `json:"actor_name,omitempty"`
-	ExternalThreadKey string    `json:"external_thread_key,omitempty"`
-	ExternalMessageID string    `json:"external_message_id,omitempty"`
-	Decision          string    `json:"decision,omitempty"` // "approved" | "rejected"
-	ShortID           string    `json:"short_id,omitempty"`
-	Note              string    `json:"note,omitempty"`
-	OccurredAt        time.Time `json:"occurred_at"`
-}
-
-// ParseWebhookResult carries the normalized InboundMessage or ParsedCardAction.
-type ParseWebhookResult struct {
-	EventType      string                 `json:"event_type"` // "inbound_message" | "card_action"
-	Provider       string                 `json:"provider"`
-	InboundMessage *extsdk.InboundMessage `json:"inbound_message,omitempty"`
-	CardAction     *ParsedCardAction      `json:"card_action,omitempty"`
-}
-
-// ShutdownParams carries optional shutdown metadata for `channel.shutdown`.
-type ShutdownParams struct {
-	Reason string `json:"reason,omitempty"`
-}
-
-// ShutdownResult acknowledges graceful shutdown via `channel.shutdown`.
-type ShutdownResult struct {
-	OK       bool   `json:"ok"`
-	Provider string `json:"provider"`
-	State    string `json:"state"`
-	Reason   string `json:"reason,omitempty"`
-}
-
-// validateCardAndTokens enforces extsdk.AbstractCardIR.Validate() and the <=32B callback_token limit.
-func validateCardAndTokens(card *extsdk.AbstractCardIR) error {
-	if card == nil {
-		return errors.New("card is required")
+// VerifyModeBWebhook validates X-FDBase-Timestamp (within ±window) and X-FDBase-Signature ("sha256=<hex>").
+func VerifyModeBWebhook(secret, timestampHeader, sigHeader string, body []byte, now time.Time, window time.Duration) error {
+	if strings.TrimSpace(secret) == "" {
+		return errors.New("mode B webhook secret is empty")
 	}
-	if err := card.Validate(); err != nil {
-		return err
+	tsStr := strings.TrimSpace(timestampHeader)
+	if tsStr == "" {
+		return errors.New("missing X-FDBase-Timestamp header")
 	}
-	for i, act := range card.Actions {
-		if len(act.CallbackToken) == 0 || len(act.CallbackToken) > extsdk.MaxCallbackTokenBytes {
-			return fmt.Errorf("card action[%d] %q callback_token length %d exceeds %d-byte protocol limit",
-				i, act.ID, len(act.CallbackToken), extsdk.MaxCallbackTokenBytes)
-		}
+	tsUnix, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid X-FDBase-Timestamp header: %w", err)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if window <= 0 {
+		window = DefaultReplayWindow
+	}
+	if math.Abs(float64(now.UTC().Unix()-tsUnix)) > window.Seconds() {
+		return errors.New("X-FDBase-Timestamp outside allowed replay window")
+	}
+	sig := strings.TrimSpace(sigHeader)
+	if sig == "" {
+		return errors.New("missing X-FDBase-Signature header")
+	}
+	if !strings.HasPrefix(sig, ModeBSignaturePrefix) {
+		return errors.New("X-FDBase-Signature must have sha256= prefix")
+	}
+	expected := SignModeBWebhook(secret, tsStr, body)
+	if subtle.ConstantTimeCompare([]byte(expected), []byte(sig)) != 1 {
+		return errors.New("invalid X-FDBase-Signature HMAC digest")
 	}
 	return nil
 }
 
-// validateCallbackToken enforces the Channel Protocol v1.0 <=32B callback_token invariant on inbound callbacks.
+// validateCallbackToken enforces the extsdk <=32B callback_token invariant on inbound callbacks.
 func validateCallbackToken(token string) error {
 	if len(token) == 0 || len(token) > extsdk.MaxCallbackTokenBytes {
 		return fmt.Errorf("callback_token length %d must be between 1 and %d bytes", len(token), extsdk.MaxCallbackTokenBytes)
@@ -205,42 +215,16 @@ func validateCallbackToken(token string) error {
 	return nil
 }
 
-func extractCardShortID(card *extsdk.AbstractCardIR) string {
-	for _, act := range card.Actions {
-		tok := strings.TrimSpace(act.CallbackToken)
-		if idx := strings.LastIndex(tok, ":"); idx >= 0 && idx < len(tok)-1 {
-			return tok[idx+1:]
-		}
+func resolveFallbackURL(card *extsdk.AbstractCardIR, pwaBaseURL string) string {
+	raw := strings.TrimSpace(card.FallbackURL)
+	base := strings.TrimRight(strings.TrimSpace(pwaBaseURL), "/")
+	if raw == "" && base != "" && strings.TrimSpace(card.CardID) != "" {
+		return base + "/approvals/" + strings.TrimPrefix(strings.TrimSpace(card.CardID), "apv_")
 	}
-	return strings.TrimPrefix(strings.TrimSpace(card.CardID), "apv_")
-}
-
-func buildStructuredText(card *extsdk.AbstractCardIR) string {
-	var b strings.Builder
-	b.WriteString(card.Title)
-	if strings.TrimSpace(card.Summary) != "" {
-		b.WriteString("\n")
-		b.WriteString(strings.TrimSpace(card.Summary))
+	if strings.HasPrefix(raw, "/") && base != "" {
+		return base + raw
 	}
-	for _, sec := range card.Sections {
-		if strings.TrimSpace(sec.Heading) != "" {
-			b.WriteString("\n\n")
-			b.WriteString(strings.TrimSpace(sec.Heading))
-		}
-		if strings.TrimSpace(sec.Markdown) != "" && strings.TrimSpace(sec.Markdown) != strings.TrimSpace(card.Summary) {
-			b.WriteString("\n")
-			b.WriteString(strings.TrimSpace(sec.Markdown))
-		}
-		if len(sec.Fields) > 0 {
-			for _, k := range sortedKeys(sec.Fields) {
-				b.WriteString("\n- ")
-				b.WriteString(k)
-				b.WriteString(": ")
-				b.WriteString(sec.Fields[k])
-			}
-		}
-	}
-	return b.String()
+	return raw
 }
 
 func sortedKeys(m map[string]string) []string {
@@ -250,102 +234,6 @@ func sortedKeys(m map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
-}
-
-// signPWALink matches server/internal/ext/bridge/card_degrade.go SignPWALink exactly.
-func signPWALink(secret, rawURL, id string, now time.Time, ttl time.Duration) string {
-	rawURL = strings.TrimSpace(rawURL)
-	if rawURL == "" {
-		return ""
-	}
-	if strings.TrimSpace(secret) == "" {
-		return rawURL
-	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	if ttl <= 0 {
-		ttl = 24 * time.Hour
-	}
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return rawURL
-	}
-	exp := strconv.FormatInt(now.UTC().Add(ttl).Unix(), 10)
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte("fdbase:pwa-approval:v1:"))
-	mac.Write([]byte(id))
-	mac.Write([]byte(":"))
-	mac.Write([]byte(exp))
-	sig := hex.EncodeToString(mac.Sum(nil)[:16])
-
-	q := parsed.Query()
-	if id != "" {
-		q.Set("aid", id)
-	}
-	q.Set("exp", exp)
-	q.Set("sig", sig)
-	parsed.RawQuery = q.Encode()
-	return parsed.String()
-}
-
-func resolvePWAURL(card *extsdk.AbstractCardIR, shortID, pwaBaseURL, signSecret string) string {
-	rawURL := strings.TrimSpace(card.FallbackURL)
-	base := strings.TrimRight(strings.TrimSpace(pwaBaseURL), "/")
-	if rawURL == "" && base != "" && shortID != "" {
-		rawURL = base + "/approvals/" + shortID
-	} else if strings.HasPrefix(rawURL, "/") && base != "" {
-		rawURL = base + rawURL
-	}
-	if rawURL == "" {
-		return ""
-	}
-	if strings.TrimSpace(signSecret) != "" {
-		return signPWALink(signSecret, rawURL, shortID, time.Now().UTC(), 24*time.Hour)
-	}
-	return rawURL
-}
-
-// parsePlaintextCommand matches server/internal/ext/bridge/card_degrade.go ParsePlaintextCommand.
-func parsePlaintextCommand(text string) (decision, shortID, note string, ok bool) {
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
-		return "", "", "", false
-	}
-	fields := strings.Fields(trimmed)
-	if len(fields) < 2 {
-		return "", "", "", false
-	}
-	switch strings.ToLower(fields[0]) {
-	case "/批准", "/同意", "/approve", "/ok":
-		decision = "approved"
-	case "/驳回", "/拒绝", "/reject", "/deny":
-		decision = "rejected"
-	default:
-		return "", "", "", false
-	}
-	shortID = strings.TrimPrefix(strings.TrimSpace(fields[1]), "apv_")
-	if shortID == "" {
-		return "", "", "", false
-	}
-	if len(fields) > 2 {
-		note = strings.TrimSpace(strings.Join(fields[2:], " "))
-	}
-	return decision, shortID, note, true
-}
-
-func parseCallbackTokenMeta(token string) (decision, shortID string) {
-	parts := strings.Split(strings.TrimSpace(token), ":")
-	if len(parts) == 3 && parts[0] == "apv" {
-		switch parts[1] {
-		case "ok", "approve", "approved":
-			decision = "approved"
-		case "no", "reject", "rejected":
-			decision = "rejected"
-		}
-		shortID = parts[2]
-	}
-	return decision, shortID
 }
 
 func stringFromConfig(cfg map[string]any, keys ...string) string {
@@ -396,4 +284,28 @@ func stripTeamsAtMentions(s string) string {
 		s = s[:start] + s[start+end+len("</at>"):]
 	}
 	return strings.TrimSpace(s)
+}
+
+func buildRawEvent(eventType, adapter, callbackToken, cardID, actionID, deliveryID string, original []byte) json.RawMessage {
+	meta := map[string]any{
+		"event_type": eventType,
+		"adapter":    adapter,
+	}
+	if callbackToken != "" {
+		meta["callback_token"] = callbackToken
+	}
+	if cardID != "" {
+		meta["card_id"] = cardID
+	}
+	if actionID != "" {
+		meta["action_id"] = actionID
+	}
+	if deliveryID != "" {
+		meta["delivery_id"] = deliveryID
+	}
+	if json.Valid(original) {
+		meta["payload"] = json.RawMessage(original)
+	}
+	b, _ := json.Marshal(meta)
+	return b
 }

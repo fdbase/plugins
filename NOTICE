@@ -25,3 +25,13 @@ Third-Party Apache-2.0 Component Attributions (Rust Edge Engine):
 - hound (https://github.com/ruuda/hound) — Apache License 2.0.
 - rustls & rustls-platform-verifier (https://github.com/rustls/rustls) — Apache License 2.0 / MIT / ISC.
 - reqwest, keyring, process-wrap, mdns-sd, blake3, notify-debouncer-full, aes-gcm, sha2, x509-parser, zeroize — Apache License 2.0 / MIT (dual-licensed).
+
+---
+
+Third-Party Apache-2.0 Component Attributions (Go Control Plane):
+
+- AWS SDK for Go v2 (`github.com/aws/aws-sdk-go-v2`, `service/s3`, `credentials`, `smithy-go`) — Apache License 2.0.
+- Model Context Protocol Go SDK (`github.com/modelcontextprotocol/go-sdk`) — MIT / Apache License 2.0.
+- Google JSON Schema Go (`github.com/google/jsonschema-go`) — Apache License 2.0.
+- Coder ACP Go SDK (`github.com/coder/acp-go-sdk`) — Apache License 2.0.
+- YAML v3 for Go (`go.yaml.in/yaml/v3`) — MIT / Apache License 2.0.

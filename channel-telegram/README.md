@@ -9,11 +9,11 @@ Official out-of-process **Tier C Sidecar** channel plugin implementing **FDBase 
 - **Inbound Parsing**: Parses Telegram `callback_query` button taps and `message` updates into canonical FDBase `CardAction` / `InboundMessage` envelopes.
 - **Zero-Frontend Config**: Sensitive fields (`bot_token`, `webhook_secret_token`) are annotated with `"x-secret": true`.
 
-## Quick Start (Sidecar Runtime)
+## Quick Start (Reverse WebSocket Runtime)
 
 ```bash
 cd plugins
-go run ./cmd/fdbase-channel-plugin --provider telegram
+go run ./cmd/fdbase-channel-plugin --server-url http://127.0.0.1:8080 --token "$FDBASE_PLUGIN_TOKEN" --adapter telegram
 ```
 
 ## Conformance Verification

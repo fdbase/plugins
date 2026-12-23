@@ -2,20 +2,20 @@
   "schemaVersion": "fdbase.ext/v1",
   "id": "fdbase.channel-slack",
   "slug": "channel-slack",
-  "version": "1.0.0",
+  "version": "0.3.0",
   "name": {
     "en": "Slack Channel Plugin",
     "zh-CN": "Slack 官方通道插件"
   },
   "description": {
-    "en": "Official out-of-process FDBase Channel Plugin for Slack workspaces with Block Kit interactive approval cards, <=32B callback tokens, and Reverse WebSocket / stdio sidecar transport.",
-    "zh-CN": "FDBase 官方 Slack 独立进程通道插件，支持 Block Kit 交互审批卡片、<=32 字节回调 Token 与 Reverse WebSocket / stdio Sidecar 双向通信。"
+    "en": "Official out-of-process FDBase Channel Plugin for Slack workspaces with Block Kit interactive approval cards, <=32B callback tokens, and JSON-RPC 2.0 Reverse WebSocket transport.",
+    "zh-CN": "FDBase 官方 Slack 独立进程通道插件，支持 Block Kit 交互审批卡片、<=32 字节回调 Token 与 JSON-RPC 2.0 Reverse WebSocket 双向通道。"
   },
   "license": "Apache-2.0",
   "runtime": {
     "tier": "sidecar",
     "transport": "reverse_ws",
-    "endpoint": "ws://127.0.0.1:8080/api/v1/channels/plugins/channel-slack/ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/channels/channel-slack/ws",
     "healthcheck": "/healthz"
   },
   "configSchema": {

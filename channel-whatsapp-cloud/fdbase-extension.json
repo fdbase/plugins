@@ -2,20 +2,20 @@
   "schemaVersion": "fdbase.ext/v1",
   "id": "fdbase.channel-whatsapp-cloud",
   "slug": "channel-whatsapp-cloud",
-  "version": "1.0.0",
+  "version": "0.3.0",
   "name": {
     "en": "WhatsApp Business Cloud Channel Plugin",
     "zh-CN": "WhatsApp Business Cloud 官方通道插件"
   },
   "description": {
-    "en": "Official compliant out-of-process FDBase Channel Plugin for the Meta WhatsApp Business Cloud API. Uses official Graph API endpoints only (zero unofficial or reverse-engineered libraries), with Interactive Reply Buttons carrying <=32B callback tokens.",
-    "zh-CN": "FDBase 官方合规 WhatsApp Business Cloud 独立进程通道插件。仅对接 Meta 官方 Graph API（零非官方逆向库），支持 Interactive Reply Buttons 交互审批按钮与严格 <=32 字节回调 Token 守卫。"
+    "en": "Official compliant out-of-process FDBase Channel Plugin for the Meta WhatsApp Business Cloud API. Uses official Graph API endpoints only (zero unofficial or reverse-engineered libraries), with Interactive Reply Buttons carrying <=32B callback tokens and JSON-RPC 2.0 Reverse WebSocket transport.",
+    "zh-CN": "FDBase 官方合规 WhatsApp Business Cloud 独立进程通道插件。仅对接 Meta 官方 Graph API（零非官方逆向库），支持 Interactive Reply Buttons 交互审批按钮、严格 <=32 字节回调 Token 守卫与 JSON-RPC 2.0 Reverse WebSocket 双向通道。"
   },
   "license": "Apache-2.0",
   "runtime": {
     "tier": "sidecar",
     "transport": "reverse_ws",
-    "endpoint": "ws://127.0.0.1:8080/api/v1/channels/plugins/channel-whatsapp-cloud/ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/channels/channel-whatsapp-cloud/ws",
     "healthcheck": "/healthz"
   },
   "configSchema": {

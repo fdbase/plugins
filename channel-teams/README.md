@@ -9,11 +9,11 @@ Official out-of-process **Tier C Sidecar** channel plugin implementing **FDBase 
 - **Inbound Parsing**: Parses Teams `Action.Submit` / `adaptiveCard/action` invoke payloads into canonical FDBase `CardAction` envelopes and Teams text messages into `InboundMessage` envelopes.
 - **Zero-Frontend Config**: Sensitive credential (`app_password`) is annotated with `"x-secret": true` for automatic AES-256-GCM encryption in FDBase.
 
-## Quick Start (Sidecar Runtime)
+## Quick Start (Reverse WebSocket Runtime)
 
 ```bash
 cd plugins
-go run ./cmd/fdbase-channel-plugin --provider teams
+go run ./cmd/fdbase-channel-plugin --server-url http://127.0.0.1:8080 --token "$FDBASE_PLUGIN_TOKEN" --adapter teams
 ```
 
 ## Conformance Verification

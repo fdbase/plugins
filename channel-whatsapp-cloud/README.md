@@ -14,11 +14,11 @@ Official compliant out-of-process **Tier C Sidecar** channel plugin implementing
 - **Inbound Parsing**: Parses official `whatsapp_business_account` webhook envelopes (`interactive.button_reply` / `interactive.list_reply` -> `CardAction`; `text` messages -> `InboundMessage`).
 - **Zero-Frontend Config**: All sensitive credentials (`access_token`, `app_secret`, `verify_token`) are annotated with `"x-secret": true`.
 
-## Quick Start (Sidecar Runtime)
+## Quick Start (Reverse WebSocket Runtime)
 
 ```bash
 cd plugins
-go run ./cmd/fdbase-channel-plugin --provider whatsapp_cloud
+go run ./cmd/fdbase-channel-plugin --server-url http://127.0.0.1:8080 --token "$FDBASE_PLUGIN_TOKEN" --adapter whatsapp-cloud
 ```
 
 ## Conformance Verification

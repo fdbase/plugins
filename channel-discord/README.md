@@ -9,11 +9,11 @@ Official out-of-process **Tier C Sidecar** channel plugin implementing **FDBase 
 - **Inbound Parsing**: Parses Discord `MESSAGE_COMPONENT` (Interaction `type: 3`) button clicks into canonical FDBase `CardAction` envelopes and `MESSAGE_CREATE` / channel text events into `InboundMessage` envelopes.
 - **Zero-Frontend Config**: Sensitive credentials (`bot_token`, `public_key`) are annotated with `"x-secret": true` for automatic AES-256-GCM encryption in FDBase.
 
-## Quick Start (Sidecar Runtime)
+## Quick Start (Reverse WebSocket Runtime)
 
 ```bash
 cd plugins
-go run ./cmd/fdbase-channel-plugin --provider discord
+go run ./cmd/fdbase-channel-plugin --server-url http://127.0.0.1:8080 --token "$FDBASE_PLUGIN_TOKEN" --adapter discord
 ```
 
 ## Conformance Verification
