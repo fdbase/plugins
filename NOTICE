@@ -15,3 +15,13 @@ Design System & Typography Attributions:
 - Tone UI (TN-BRAND-111 v12.0, https://tonenote.chendahuang.com) — MIT License.
 - MiSans VF (bundled locally via @luzixu/mi-sans) — Copyright Xiaomi Inc., Free Commercial Use (MiSans Font License).
 - Instrument Sans, Inter v4.1 (inter-ui), and IBM Plex Mono — SIL Open Font License 1.1.
+
+---
+
+Third-Party Apache-2.0 Component Attributions (Rust Edge Engine):
+
+- cpal (https://github.com/rustaudio/cpal) — Apache License 2.0.
+- flacenc (https://github.com/yotarok/flacenc-rs) — Apache License 2.0.
+- hound (https://github.com/ruuda/hound) — Apache License 2.0.
+- rustls & rustls-platform-verifier (https://github.com/rustls/rustls) — Apache License 2.0 / MIT / ISC.
+- reqwest, keyring, process-wrap, mdns-sd, blake3, notify-debouncer-full, aes-gcm, sha2, x509-parser, zeroize — Apache License 2.0 / MIT (dual-licensed).
