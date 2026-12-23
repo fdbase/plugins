@@ -27,6 +27,10 @@ import (
 // errUnauthorizedWebhook indicates a failed provider-native webhook signature verification.
 var errUnauthorizedWebhook = errors.New("unauthorized provider webhook signature")
 
+// internalModeBVerifiedKey is an internal-only map key (containing a NUL byte, impossible in
+// HTTP headers) set exclusively by handleWebhookHTTP AFTER Mode B HMAC verification succeeds.
+const internalModeBVerifiedKey = "\x00fdbase-mode-b-verified"
+
 func headerCI(headers map[string]string, name string) string {
 	if len(headers) == 0 {
 		return ""
@@ -51,9 +55,9 @@ func shouldVerifyProviderSig(headers map[string]string, secret string, nativeHea
 			return true
 		}
 	}
-	// If request was already authenticated via Mode B HMAC (X-FDBase-Signature) and carries
-	// no provider-native signature header, skip redundant provider verification.
-	if headerCI(headers, HeaderFDBaseSignature) != "" {
+	// Only skip provider-native verification when handleWebhookHTTP cryptographically
+	// verified Mode B HMAC and explicitly stamped the unspoofable internal marker.
+	if headers != nil && headers[internalModeBVerifiedKey] == "1" {
 		return false
 	}
 	return true

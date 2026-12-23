@@ -306,6 +306,33 @@ func TestAllSevenProviders_WebhookSignatureVerification(t *testing.T) {
 			t.Fatalf("valid teams X-Teams-Signature failed: (%+v, %v)", in2, err)
 		}
 	})
+
+	// Also verify forged X-FDBase-Signature cannot bypass ParseWebhook across ALL 7 adapters!
+	t.Run("forged_mode_b_header_rejected_all_7_adapters", func(t *testing.T) {
+		pub, _, _ := ed25519.GenerateKey(rand.Reader)
+		cfgs := map[string]map[string]any{
+			"slack":          {"signing_secret": "s1"},
+			"telegram":       {"webhook_secret_token": "s2"},
+			"dingtalk":       {"robot_sign_secret": "s3"},
+			"wechat-clawbot": {"webhook_signing_secret": "s4"},
+			"discord":        {"public_key": hex.EncodeToString(pub)},
+			"whatsapp-cloud": {"app_secret": "s6"},
+			"teams":          {"app_password": "s7"},
+		}
+		forgedHeaders := map[string]string{
+			HeaderFDBaseSignature: "sha256=forged_bypass_attempt",
+		}
+		for _, key := range allAdapterKeys {
+			adp, err := newProviderAdapter(key)
+			if err != nil {
+				t.Fatalf("newProviderAdapter(%s): %v", key, err)
+			}
+			_ = adp.Init(cfgs[key])
+			if _, err := adp.ParseWebhook(forgedHeaders, []byte(`{}`)); !errors.Is(err, errUnauthorizedWebhook) {
+				t.Fatalf("%s: forged X-FDBase-Signature bypassed verification! got err=%v", key, err)
+			}
+		}
+	})
 }
 
 func TestAllSevenProviders_EdgeCasesErrorsAndFallbacks(t *testing.T) {
@@ -716,6 +743,15 @@ func TestRuntimeEdgeCases_SessionFramingRPCCancelAndWebhooks(t *testing.T) {
 	// 401 unauthorized provider signature (no Mode B, slack signing_secret configured!)
 	if resp, err := http.Post(baseURL+"/webhook/slack", "application/json", strings.NewReader(`{"type":"event_callback"}`)); err != nil || resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("POST unsigned slack webhook expected 401, got (%v, %v)", resp, err)
+	} else {
+		resp.Body.Close()
+	}
+	// Regression: forged X-FDBase-Signature header when WebhookSecret=="" MUST NOT bypass provider signature check (401)!
+	forgedReq, _ := http.NewRequest(http.MethodPost, baseURL+"/webhook/slack", strings.NewReader(`{"type":"event_callback","event_id":"e1","event":{"type":"message","user":"U1","channel":"C1","text":"forged"}}`))
+	forgedReq.Header.Set("Content-Type", "application/json")
+	forgedReq.Header.Set(HeaderFDBaseSignature, "sha256=forged")
+	if resp, err := http.DefaultClient.Do(forgedReq); err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("POST forged X-FDBase-Signature without WebhookSecret expected 401, got (%v, %v)", resp, err)
 	} else {
 		resp.Body.Close()
 	}
