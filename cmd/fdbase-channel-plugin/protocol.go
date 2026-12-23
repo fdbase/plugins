@@ -22,9 +22,13 @@ var Version = "0.3.0"
 
 const (
 	// JSONRPCVersion is the wire protocol version for Reverse WebSocket communication.
-	JSONRPCVersion = "2.0"
+	JSONRPCVersion      = "2.0"
+	WireProtocolVersion = "fdbase.wire/v2"
 
-	// Locked Reverse WebSocket JSON-RPC 2.0 methods (plugin <-> control plane).
+	// Canonical ext/wire v2 methods + backward-compatible channel.* methods.
+	MethodPluginRegister  = "plugin.register"
+	MethodPluginHealth    = "plugin.health"
+	MethodRPCCancel       = "rpc.cancel"
 	MethodChannelRegister = "channel.register"
 	MethodChannelInbound  = "channel.inbound"
 	MethodChannelPing     = "channel.ping"
@@ -41,12 +45,13 @@ const (
 	ModeBSignaturePrefix   = "sha256="
 	DefaultReplayWindow    = 300 * time.Second
 
-	// JSON-RPC 2.0 standard error codes.
+	// JSON-RPC 2.0 standard error codes + wire v2 cancellation code.
 	rpcCodeParseError     = -32700
 	rpcCodeInvalidRequest = -32600
 	rpcCodeMethodNotFound = -32601
 	rpcCodeInvalidParams  = -32602
 	rpcCodeInternalError  = -32603
+	rpcCodeCanceled       = -32800
 
 	// Card degradation tiers.
 	tierNativeCard       = "native_card"
@@ -78,12 +83,31 @@ type RPCFrame struct {
 	Error   *RPCError       `json:"error,omitempty"`
 }
 
-// RegisterParams is sent by the plugin to control plane via `channel.register`.
+// RegisterParams is sent by the plugin via `plugin.register` (wire v2) or `channel.register` (legacy).
 type RegisterParams struct {
-	Slug         string   `json:"slug"`
-	Version      string   `json:"version"`
-	Capabilities []string `json:"capabilities"`
-	Adapters     []string `json:"adapters"`
+	PluginSlug          string              `json:"plugin_slug,omitempty"`
+	Slug                string              `json:"slug"`
+	Version             string              `json:"version"`
+	Transport           string              `json:"transport,omitempty"`
+	Capabilities        []string            `json:"capabilities"`
+	Adapters            []string            `json:"adapters"`
+	AdapterCapabilities map[string][]string `json:"adapter_capabilities,omitempty"`
+	Metadata            map[string]string   `json:"metadata,omitempty"`
+}
+
+// PluginHealthReport is sent by the plugin for `plugin.health` heartbeats on wire v2.
+type PluginHealthReport struct {
+	PluginSlug string            `json:"plugin_slug,omitempty"`
+	Healthy    *bool             `json:"healthy,omitempty"`
+	State      string            `json:"state,omitempty"`
+	Message    string            `json:"message,omitempty"`
+	Details    map[string]string `json:"details,omitempty"`
+}
+
+// CancelParams is received via `rpc.cancel` notifications to abort in-flight RPCs.
+type CancelParams struct {
+	ID     json.RawMessage `json:"id"`
+	Reason string          `json:"reason,omitempty"`
 }
 
 // InboundAttachment carries an optional attachment on `channel.inbound`.

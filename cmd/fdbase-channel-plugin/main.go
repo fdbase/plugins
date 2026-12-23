@@ -61,6 +61,8 @@ func loadAdapterConfigs(spec string) (map[string]map[string]any, error) {
 func main() {
 	var (
 		serverURL     string
+		udsSocket     string
+		protocol      string
 		token         string
 		authMode      string
 		adapter       string
@@ -74,6 +76,8 @@ func main() {
 	)
 
 	flag.StringVar(&serverURL, "server-url", envOrDefault("FDBASE_SERVER_URL", "http://127.0.0.1:8080"), "FDBase control plane URL (env: FDBASE_SERVER_URL)")
+	flag.StringVar(&udsSocket, "uds-socket", envOrDefault("FDBASE_WIRE_UDS_SOCKET", ""), "Optional Unix Domain Socket path for local ext/wire v2 transport (env: FDBASE_WIRE_UDS_SOCKET)")
+	flag.StringVar(&protocol, "protocol", envOrDefault("FDBASE_PLUGIN_PROTOCOL", "auto"), "Wire protocol mode: auto | wire_v2 | legacy (env: FDBASE_PLUGIN_PROTOCOL)")
 	flag.StringVar(&token, "token", envOrDefault("FDBASE_PLUGIN_TOKEN", ""), "FDBase plugin auth token (env: FDBASE_PLUGIN_TOKEN)")
 	flag.StringVar(&authMode, "auth-mode", envOrDefault("FDBASE_PLUGIN_AUTH_MODE", "both"), "WS auth header mode: both | header | bearer (env: FDBASE_PLUGIN_AUTH_MODE)")
 	flag.StringVar(&adapter, "adapter", envOrDefault("FDBASE_PLUGIN_ADAPTER", ""), "Channel adapter: dingtalk | discord | slack | teams | telegram | wechat-clawbot | whatsapp-cloud | all")
@@ -100,6 +104,8 @@ func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	rt, err := NewPluginRuntime(RuntimeConfig{
 		ServerURL:      serverURL,
+		UDSSocket:      udsSocket,
+		Protocol:       protocol,
 		Token:          token,
 		AuthMode:       authMode,
 		Adapter:        adapter,

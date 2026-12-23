@@ -86,7 +86,7 @@
     "channels": [
       {
         "driver": "whatsapp_cloud",
-        "supportsCards": true,
+        "supportsCards": false,
         "supportsButtons": true,
         "maxCallbackTokenBytes": 32,
         "unofficial": false

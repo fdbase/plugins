@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +20,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/realchendahuang/fdbase/server/pkg/extsdk"
 )
 
 const (
@@ -37,9 +41,11 @@ const (
 // ErrNotConnected is returned when channel.inbound is called while Reverse WS is offline.
 var ErrNotConnected = errors.New("reverse websocket session is not connected")
 
-// RuntimeConfig configures the Reverse WebSocket channel plugin runtime.
+// RuntimeConfig configures the channel plugin runtime (Reverse WS or UDS, wire v2 or legacy).
 type RuntimeConfig struct {
 	ServerURL      string
+	UDSSocket      string // Optional Unix Domain Socket path for local ext/wire v2 transport.
+	Protocol       string // "" or "auto" (default), "wire_v2" (fdbase.wire/v2), "legacy" (channel.*)
 	Token          string
 	AuthMode       string // "" or "both" (default), "header" (X-FDBase-Plugin-Token), "bearer" (Authorization: Bearer)
 	Adapter        string
@@ -60,28 +66,101 @@ type RuntimeConfig struct {
 type wsSession struct {
 	conn      *websocket.Conn
 	rawConn   net.Conn
+	udsConn   net.Conn
+	udsReader *bufio.Reader
+	udsWriter *bufio.Writer
 	sendCh    chan RPCFrame
 	doneCh    chan struct{}
 	closeOnce sync.Once
 	reqSeq    atomic.Int64
 
-	pendingMu sync.Mutex
-	pending   map[string]chan RPCFrame
+	pendingMu  sync.Mutex
+	pending    map[string]chan RPCFrame
+	inFlightMu sync.Mutex
+	inFlight   map[string]context.CancelFunc
 }
 
 func newWSSession(conn *websocket.Conn, rawConn net.Conn) *wsSession {
 	return &wsSession{
-		conn:    conn,
-		rawConn: rawConn,
-		sendCh:  make(chan RPCFrame, defaultSendQueueSize),
-		doneCh:  make(chan struct{}),
-		pending: make(map[string]chan RPCFrame),
+		conn:     conn,
+		rawConn:  rawConn,
+		sendCh:   make(chan RPCFrame, defaultSendQueueSize),
+		doneCh:   make(chan struct{}),
+		pending:  make(map[string]chan RPCFrame),
+		inFlight: make(map[string]context.CancelFunc),
 	}
+}
+
+func newUDSSession(conn net.Conn) *wsSession {
+	return &wsSession{
+		udsConn:   conn,
+		udsReader: bufio.NewReaderSize(conn, 64*1024),
+		udsWriter: bufio.NewWriterSize(conn, 64*1024),
+		sendCh:    make(chan RPCFrame, defaultSendQueueSize),
+		doneCh:    make(chan struct{}),
+		pending:   make(map[string]chan RPCFrame),
+		inFlight:  make(map[string]context.CancelFunc),
+	}
+}
+
+func (s *wsSession) readFrame(ctx context.Context) ([]byte, error) {
+	if s.udsConn != nil {
+		var hdr [4]byte
+		if _, err := io.ReadFull(s.udsReader, hdr[:]); err != nil {
+			return nil, err
+		}
+		size := binary.BigEndian.Uint32(hdr[:])
+		if size == 0 || size > defaultReadLimitBytes {
+			return nil, fmt.Errorf("invalid uds frame size %d", size)
+		}
+		buf := make([]byte, size)
+		if _, err := io.ReadFull(s.udsReader, buf); err != nil {
+			return nil, err
+		}
+		return buf, nil
+	}
+	for {
+		msgType, data, err := s.conn.Read(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if msgType != websocket.MessageText && msgType != websocket.MessageBinary {
+			continue
+		}
+		return data, nil
+	}
+}
+
+func (s *wsSession) writeFrame(ctx context.Context, raw []byte) error {
+	if s.udsConn != nil {
+		if deadline, ok := ctx.Deadline(); ok {
+			_ = s.udsConn.SetWriteDeadline(deadline)
+		} else {
+			_ = s.udsConn.SetWriteDeadline(time.Time{})
+		}
+		var hdr [4]byte
+		binary.BigEndian.PutUint32(hdr[:], uint32(len(raw)))
+		if _, err := s.udsWriter.Write(hdr[:]); err != nil {
+			return err
+		}
+		if _, err := s.udsWriter.Write(raw); err != nil {
+			return err
+		}
+		return s.udsWriter.Flush()
+	}
+	return s.conn.Write(ctx, websocket.MessageText, raw)
 }
 
 func (s *wsSession) close(code websocket.StatusCode, reason string) {
 	s.closeOnce.Do(func() {
 		close(s.doneCh)
+
+		s.inFlightMu.Lock()
+		for k, cancelFn := range s.inFlight {
+			cancelFn()
+			delete(s.inFlight, k)
+		}
+		s.inFlightMu.Unlock()
 
 		s.pendingMu.Lock()
 		for k, ch := range s.pending {
@@ -90,6 +169,11 @@ func (s *wsSession) close(code websocket.StatusCode, reason string) {
 		}
 		s.pendingMu.Unlock()
 
+		if s.udsConn != nil {
+			_ = s.udsConn.Close()
+			return
+		}
+
 		// Bound the RFC 6455 close handshake via the underlying net.Conn deadline so
 		// coder/websocket's internal 5s waitCloseHandshake() can never stall shutdown,
 		// then guarantee immediate teardown with CloseNow().
@@ -97,7 +181,7 @@ func (s *wsSession) close(code websocket.StatusCode, reason string) {
 			_ = s.rawConn.SetDeadline(time.Now().Add(150 * time.Millisecond))
 			_ = s.conn.Close(code, reason)
 			_ = s.conn.CloseNow()
-		} else {
+		} else if s.conn != nil {
 			_ = s.conn.CloseNow()
 		}
 	})
@@ -198,8 +282,11 @@ type PluginRuntime struct {
 	cfg          RuntimeConfig
 	slug         string
 	wsEndpoint   string
+	udsSocket    string
+	useWireV2    bool
 	adapters     map[string]ProviderAdapter
 	adapterOrder []string
+	adapterCaps  map[string][]string
 	capabilities []string
 	httpClient   *http.Client
 	logger       *slog.Logger
@@ -219,8 +306,9 @@ type PluginRuntime struct {
 
 // NewPluginRuntime validates cfg and initializes the requested official IM adapter(s).
 func NewPluginRuntime(cfg RuntimeConfig) (*PluginRuntime, error) {
-	if strings.TrimSpace(cfg.ServerURL) == "" {
-		return nil, errors.New("--server-url (or FDBASE_SERVER_URL) is required")
+	udsSocket := strings.TrimSpace(cfg.UDSSocket)
+	if udsSocket == "" && strings.TrimSpace(cfg.ServerURL) == "" {
+		return nil, errors.New("--server-url (or FDBASE_SERVER_URL) or --uds-socket is required")
 	}
 	adapterSpec := normalizeAdapterKey(cfg.Adapter)
 	if adapterSpec == "" {
@@ -235,6 +323,7 @@ func NewPluginRuntime(cfg RuntimeConfig) (*PluginRuntime, error) {
 	}
 
 	adapters := make(map[string]ProviderAdapter, len(keys))
+	adapterCaps := make(map[string][]string, len(keys))
 	capSet := make(map[string]bool)
 	for _, key := range keys {
 		adp, err := newProviderAdapter(key)
@@ -260,7 +349,9 @@ func NewPluginRuntime(cfg RuntimeConfig) (*PluginRuntime, error) {
 			return nil, fmt.Errorf("init adapter %q: %w", key, err)
 		}
 		adapters[adp.AdapterKey()] = adp
-		for _, c := range adp.Capabilities() {
+		adpCaps := append([]string(nil), adp.Capabilities()...)
+		adapterCaps[adp.AdapterKey()] = adpCaps
+		for _, c := range adpCaps {
 			capSet[c] = true
 		}
 	}
@@ -274,9 +365,17 @@ func NewPluginRuntime(cfg RuntimeConfig) (*PluginRuntime, error) {
 		}
 	}
 
-	wsEndpoint, err := buildWSEndpoint(cfg.ServerURL, slug)
-	if err != nil {
-		return nil, err
+	protoMode := strings.ToLower(strings.TrimSpace(cfg.Protocol))
+	useWireV2 := protoMode == "wire_v2" || protoMode == "v2" || udsSocket != "" ||
+		strings.Contains(strings.ToLower(cfg.ServerURL), "/api/v1/ext/wire/ws")
+
+	var wsEndpoint string
+	if udsSocket == "" {
+		var err error
+		wsEndpoint, err = buildWSEndpointForMode(cfg.ServerURL, slug, useWireV2)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	caps := make([]string, 0, len(capSet))
@@ -313,8 +412,11 @@ func NewPluginRuntime(cfg RuntimeConfig) (*PluginRuntime, error) {
 		cfg:          cfg,
 		slug:         slug,
 		wsEndpoint:   wsEndpoint,
+		udsSocket:    udsSocket,
+		useWireV2:    useWireV2,
 		adapters:     adapters,
 		adapterOrder: keys,
+		adapterCaps:  adapterCaps,
 		capabilities: caps,
 		httpClient:   httpClient,
 		logger:       logger,
@@ -324,6 +426,10 @@ func NewPluginRuntime(cfg RuntimeConfig) (*PluginRuntime, error) {
 }
 
 func buildWSEndpoint(serverURL, slug string) (string, error) {
+	return buildWSEndpointForMode(serverURL, slug, false)
+}
+
+func buildWSEndpointForMode(serverURL, slug string, wireV2 bool) (string, error) {
 	raw := strings.TrimSpace(serverURL)
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
@@ -340,7 +446,16 @@ func buildWSEndpoint(serverURL, slug string) (string, error) {
 	}
 	cleanPath := strings.TrimRight(u.Path, "/")
 	if !strings.HasSuffix(cleanPath, "/ws") {
-		u.Path = cleanPath + "/api/v1/ext/channels/" + url.PathEscape(slug) + "/ws"
+		if wireV2 {
+			u.Path = cleanPath + "/api/v1/ext/wire/ws"
+			q := u.Query()
+			if q.Get("slug") == "" {
+				q.Set("slug", slug)
+			}
+			u.RawQuery = q.Encode()
+		} else {
+			u.Path = cleanPath + "/api/v1/ext/channels/" + url.PathEscape(slug) + "/ws"
+		}
 	}
 	return u.String(), nil
 }
@@ -444,54 +559,71 @@ func (r *PluginRuntime) Run(ctx context.Context) error {
 }
 
 func (r *PluginRuntime) runSession(ctx context.Context) (registered bool, terminal bool, err error) {
-	headers := make(http.Header)
-	if tok := strings.TrimSpace(r.cfg.Token); tok != "" {
-		switch strings.ToLower(strings.TrimSpace(r.cfg.AuthMode)) {
-		case "header", "x-fdbase-plugin-token":
-			headers.Set(HeaderPluginToken, tok)
-		case "bearer", "authorization":
-			headers.Set("Authorization", "Bearer "+tok)
-		default:
-			headers.Set(HeaderPluginToken, tok)
-			headers.Set("Authorization", "Bearer "+tok)
-		}
-	}
-
 	var (
-		rawConnMu sync.Mutex
-		rawConn   net.Conn
+		sess          *wsSession
+		transportName = string(extsdk.TransportReverseWS)
 	)
-	baseDialer := &net.Dialer{Timeout: r.cfg.RPCTimeout}
-	wsTransport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
-			c, dErr := baseDialer.DialContext(dctx, network, addr)
-			if dErr == nil {
-				rawConnMu.Lock()
-				rawConn = c
-				rawConnMu.Unlock()
+
+	if r.udsSocket != "" {
+		transportName = string(extsdk.TransportUnixSocket)
+		dialCtx, dialCancel := context.WithTimeout(ctx, r.cfg.RPCTimeout)
+		var d net.Dialer
+		uconn, uErr := d.DialContext(dialCtx, "unix", r.udsSocket)
+		dialCancel()
+		if uErr != nil {
+			return false, false, fmt.Errorf("dial uds %s: %w", r.udsSocket, uErr)
+		}
+		sess = newUDSSession(uconn)
+	} else {
+		headers := make(http.Header)
+		if tok := strings.TrimSpace(r.cfg.Token); tok != "" {
+			switch strings.ToLower(strings.TrimSpace(r.cfg.AuthMode)) {
+			case "header", "x-fdbase-plugin-token":
+				headers.Set(HeaderPluginToken, tok)
+			case "bearer", "authorization":
+				headers.Set("Authorization", "Bearer "+tok)
+			default:
+				headers.Set(HeaderPluginToken, tok)
+				headers.Set("Authorization", "Bearer "+tok)
 			}
-			return c, dErr
-		},
+		}
+
+		var (
+			rawConnMu sync.Mutex
+			rawConn   net.Conn
+		)
+		baseDialer := &net.Dialer{Timeout: r.cfg.RPCTimeout}
+		wsTransport := &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+				c, dErr := baseDialer.DialContext(dctx, network, addr)
+				if dErr == nil {
+					rawConnMu.Lock()
+					rawConn = c
+					rawConnMu.Unlock()
+				}
+				return c, dErr
+			},
+		}
+		defer wsTransport.CloseIdleConnections()
+
+		dialCtx, dialCancel := context.WithTimeout(ctx, r.cfg.RPCTimeout)
+		conn, _, dErr := websocket.Dial(dialCtx, r.wsEndpoint, &websocket.DialOptions{
+			HTTPClient: &http.Client{Transport: wsTransport},
+			HTTPHeader: headers,
+		})
+		dialCancel()
+		if dErr != nil {
+			return false, false, fmt.Errorf("dial %s: %w", r.wsEndpoint, dErr)
+		}
+		conn.SetReadLimit(defaultReadLimitBytes)
+
+		rawConnMu.Lock()
+		dialedRawConn := rawConn
+		rawConnMu.Unlock()
+		sess = newWSSession(conn, dialedRawConn)
 	}
-	defer wsTransport.CloseIdleConnections()
 
-	dialCtx, dialCancel := context.WithTimeout(ctx, r.cfg.RPCTimeout)
-	conn, _, err := websocket.Dial(dialCtx, r.wsEndpoint, &websocket.DialOptions{
-		HTTPClient: &http.Client{Transport: wsTransport},
-		HTTPHeader: headers,
-	})
-	dialCancel()
-	if err != nil {
-		return false, false, fmt.Errorf("dial %s: %w", r.wsEndpoint, err)
-	}
-	conn.SetReadLimit(defaultReadLimitBytes)
-
-	rawConnMu.Lock()
-	dialedRawConn := rawConn
-	rawConnMu.Unlock()
-
-	sess := newWSSession(conn, dialedRawConn)
 	sessCtx, sessCancel := context.WithCancel(ctx)
 	defer sessCancel()
 
@@ -514,7 +646,7 @@ func (r *PluginRuntime) runSession(ctx context.Context) (registered bool, termin
 					continue
 				}
 				wctx, wcancel := context.WithTimeout(sessCtx, r.cfg.WriteTimeout)
-				wErr := conn.Write(wctx, websocket.MessageText, raw)
+				wErr := sess.writeFrame(wctx, raw)
 				wcancel()
 				if wErr != nil {
 					return
@@ -529,13 +661,10 @@ func (r *PluginRuntime) runSession(ctx context.Context) (registered bool, termin
 		defer wg.Done()
 		defer sessCancel()
 		for {
-			msgType, data, rErr := conn.Read(sessCtx)
+			data, rErr := sess.readFrame(sessCtx)
 			if rErr != nil {
 				readErrCh <- rErr
 				return
-			}
-			if msgType != websocket.MessageText && msgType != websocket.MessageBinary {
-				continue
 			}
 			var frame RPCFrame
 			if uErr := json.Unmarshal(data, &frame); uErr != nil {
@@ -549,29 +678,51 @@ func (r *PluginRuntime) runSession(ctx context.Context) (registered bool, termin
 		}
 	}()
 
-	// Handshake: channel.register
+	// Handshake: `plugin.register` in wire v2 mode, or `channel.register` in legacy/auto mode
+	// (with automatic fallback if a legacy host rejects `plugin.register` with -32601).
+	regParams := RegisterParams{
+		PluginSlug:          r.slug,
+		Slug:                r.slug,
+		Version:             Version,
+		Transport:           transportName,
+		Capabilities:        r.capabilities,
+		Adapters:            append([]string(nil), r.adapterOrder...),
+		AdapterCapabilities: r.adapterCaps,
+		Metadata:            map[string]string{"adapters": strings.Join(r.adapterOrder, ",")},
+	}
+
+	activeWireV2 := r.useWireV2
+	regMethod := MethodChannelRegister
+	if activeWireV2 {
+		regMethod = MethodPluginRegister
+	}
+
 	regCtx, regCancel := context.WithTimeout(sessCtx, r.cfg.RPCTimeout)
-	_, regErr := sess.call(regCtx, MethodChannelRegister, RegisterParams{
-		Slug:         r.slug,
-		Version:      Version,
-		Capabilities: r.capabilities,
-		Adapters:     append([]string(nil), r.adapterOrder...),
-	})
+	_, regErr := sess.call(regCtx, regMethod, regParams)
 	regCancel()
+	if regErr != nil && activeWireV2 && r.udsSocket == "" {
+		var rpcErr *RPCError
+		if errors.As(regErr, &rpcErr) && rpcErr.Code == rpcCodeMethodNotFound {
+			activeWireV2 = false
+			fbCtx, fbCancel := context.WithTimeout(sessCtx, r.cfg.RPCTimeout)
+			_, regErr = sess.call(fbCtx, MethodChannelRegister, regParams)
+			fbCancel()
+		}
+	}
 	if regErr != nil {
 		sessCancel()
-		sess.close(websocket.StatusInternalError, "channel.register failed")
+		sess.close(websocket.StatusInternalError, regMethod+" failed")
 		wg.Wait()
-		return false, false, fmt.Errorf("channel.register failed: %w", regErr)
+		return false, false, fmt.Errorf("%s failed: %w", regMethod, regErr)
 	}
 
 	registered = true
 	r.setActiveSession(sess)
 	defer r.clearActiveSession(sess)
-	r.logger.Info("channel plugin registered over reverse ws",
-		"slug", r.slug, "version", Version, "adapters", r.adapterOrder)
+	r.logger.Info("channel plugin registered",
+		"slug", r.slug, "version", Version, "wire_v2", activeWireV2, "transport", transportName, "adapters", r.adapterOrder)
 
-	// Heartbeat goroutine: periodic channel.ping
+	// Heartbeat goroutine: `plugin.health` in wire v2 mode, `channel.ping` in legacy mode.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -585,6 +736,32 @@ func (r *PluginRuntime) runSession(ctx context.Context) (registered bool, termin
 				return
 			case <-ticker.C:
 				pctx, pcancel := context.WithTimeout(sessCtx, r.cfg.RPCTimeout)
+				if activeWireV2 {
+					healthy := true
+					resRaw, pErr := sess.call(pctx, MethodPluginHealth, PluginHealthReport{
+						PluginSlug: r.slug,
+						Healthy:    &healthy,
+						State:      "ready",
+						Details:    map[string]string{"adapters": strings.Join(r.adapterOrder, ",")},
+					})
+					pcancel()
+					if pErr != nil {
+						r.logger.Warn("plugin.health heartbeat failed; recycling session", "slug", r.slug, "err", pErr)
+						sessCancel()
+						return
+					}
+					var ack struct {
+						OK bool `json:"ok"`
+					}
+					if err := json.Unmarshal(resRaw, &ack); err != nil || !ack.OK {
+						r.logger.Warn("invalid plugin.health ack; recycling session", "slug", r.slug)
+						sessCancel()
+						return
+					}
+					r.pingCount.Add(1)
+					continue
+				}
+
 				ts := time.Now().UTC().Unix()
 				resRaw, pErr := sess.call(pctx, MethodChannelPing, PingParams{TS: ts})
 				pcancel()
@@ -620,7 +797,7 @@ func (r *PluginRuntime) runSession(ctx context.Context) (registered bool, termin
 	case readErr = <-readErrCh:
 	default:
 	}
-	if readErr != nil {
+	if readErr != nil && r.udsSocket == "" {
 		status := websocket.CloseStatus(readErr)
 		if status == wsCloseAuthRevoked || status == wsClosePluginBanned {
 			return registered, true, fmt.Errorf("control plane rejected plugin (close %d): %w", status, readErr)
@@ -683,8 +860,41 @@ func (r *PluginRuntime) handleFrame(ctx context.Context, sess *wsSession, frame 
 		return
 	}
 
+	// Wire v2 cancellation notification: cancel matching in-flight request context immediately.
+	if frame.Method == MethodRPCCancel {
+		var cp CancelParams
+		if err := json.Unmarshal(frame.Params, &cp); err == nil {
+			if key := canonicalRPCID(cp.ID); key != "" {
+				sess.inFlightMu.Lock()
+				cancelFn := sess.inFlight[key]
+				sess.inFlightMu.Unlock()
+				if cancelFn != nil {
+					cancelFn()
+				}
+			}
+		}
+		return
+	}
+
 	// Control-plane -> plugin JSON-RPC request.
 	go func() {
+		reqCtx, reqCancel := context.WithCancel(ctx)
+		idKey := ""
+		if hasID {
+			idKey = canonicalRPCID(frame.ID)
+			sess.inFlightMu.Lock()
+			sess.inFlight[idKey] = reqCancel
+			sess.inFlightMu.Unlock()
+			defer func() {
+				sess.inFlightMu.Lock()
+				delete(sess.inFlight, idKey)
+				sess.inFlightMu.Unlock()
+				reqCancel()
+			}()
+		} else {
+			defer reqCancel()
+		}
+
 		var result any
 		var rpcErr *RPCError
 
@@ -693,18 +903,37 @@ func (r *PluginRuntime) handleFrame(ctx context.Context, sess *wsSession, frame 
 		} else {
 			switch frame.Method {
 			case MethodChannelHealth:
-				result = r.Health()
+				h := r.Health()
+				h.Connected = true
+				result = h
+
+			case MethodPluginHealth:
+				h := r.Health()
+				result = extsdk.HealthStatus{
+					Healthy:   h.OK,
+					State:     "ready",
+					Message:   "channel plugin ready",
+					CheckedAt: time.Now().UTC(),
+					Details: map[string]string{
+						"slug":     h.Slug,
+						"version":  h.Version,
+						"adapters": strings.Join(h.Adapters, ","),
+					},
+				}
 
 			case MethodChannelOutbound:
 				var params OutboundParams
 				if err := json.Unmarshal(frame.Params, &params); err != nil {
 					rpcErr = &RPCError{Code: rpcCodeInvalidParams, Message: "invalid channel.outbound params: " + err.Error()}
 				} else {
-					res, err := r.dispatchOutbound(ctx, params)
+					res, err := r.dispatchOutbound(reqCtx, params)
 					if err != nil {
 						code := rpcCodeInternalError
-						if errors.Is(err, errInvalidOutbound) {
+						switch {
+						case errors.Is(err, errInvalidOutbound):
 							code = rpcCodeInvalidParams
+						case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+							code = rpcCodeCanceled
 						}
 						rpcErr = &RPCError{Code: code, Message: err.Error()}
 					} else {

@@ -80,7 +80,7 @@
     "channels": [
       {
         "driver": "wechat_clawbot",
-        "supportsCards": true,
+        "supportsCards": false,
         "supportsButtons": false,
         "maxCallbackTokenBytes": 32,
         "unofficial": false
