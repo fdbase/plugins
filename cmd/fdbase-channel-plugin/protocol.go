@@ -145,8 +145,9 @@ type HealthResult struct {
 	Slug      string   `json:"slug"`
 	Version   string   `json:"version"`
 	Adapters  []string `json:"adapters,omitempty"`
-	Connected bool     `json:"connected,omitempty"`
+	Connected bool     `json:"connected"`
 	UptimeMS  int64    `json:"uptime_ms,omitempty"`
+	PingCount int64    `json:"ping_count,omitempty"`
 }
 
 // RenderCardResult carries the platform-native rendered card payload.

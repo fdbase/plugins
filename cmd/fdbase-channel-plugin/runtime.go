@@ -41,6 +41,7 @@ var ErrNotConnected = errors.New("reverse websocket session is not connected")
 type RuntimeConfig struct {
 	ServerURL      string
 	Token          string
+	AuthMode       string // "" or "both" (default), "header" (X-FDBase-Plugin-Token), "bearer" (Authorization: Bearer)
 	Adapter        string
 	Slug           string
 	WebhookListen  string
@@ -203,6 +204,7 @@ type PluginRuntime struct {
 	httpClient   *http.Client
 	logger       *slog.Logger
 	startedAt    time.Time
+	pingCount    atomic.Int64
 
 	sessMu  sync.RWMutex
 	session *wsSession
@@ -368,6 +370,7 @@ func (r *PluginRuntime) Health() HealthResult {
 		Adapters:  append([]string(nil), r.adapterOrder...),
 		Connected: connected,
 		UptimeMS:  time.Since(r.startedAt).Milliseconds(),
+		PingCount: r.pingCount.Load(),
 	}
 }
 
@@ -443,8 +446,15 @@ func (r *PluginRuntime) Run(ctx context.Context) error {
 func (r *PluginRuntime) runSession(ctx context.Context) (registered bool, terminal bool, err error) {
 	headers := make(http.Header)
 	if tok := strings.TrimSpace(r.cfg.Token); tok != "" {
-		headers.Set(HeaderPluginToken, tok)
-		headers.Set("Authorization", "Bearer "+tok)
+		switch strings.ToLower(strings.TrimSpace(r.cfg.AuthMode)) {
+		case "header", "x-fdbase-plugin-token":
+			headers.Set(HeaderPluginToken, tok)
+		case "bearer", "authorization":
+			headers.Set("Authorization", "Bearer "+tok)
+		default:
+			headers.Set(HeaderPluginToken, tok)
+			headers.Set("Authorization", "Bearer "+tok)
+		}
 	}
 
 	var (
@@ -589,6 +599,7 @@ func (r *PluginRuntime) runSession(ctx context.Context) (registered bool, termin
 					sessCancel()
 					return
 				}
+				r.pingCount.Add(1)
 			}
 		}
 	}()
@@ -831,7 +842,8 @@ func (r *PluginRuntime) stopWebhookServer() {
 	r.webhookSrv = nil
 	r.webhookMu.Unlock()
 	if srv != nil {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		srv.SetKeepAlivesEnabled(false)
+		shutCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer cancel()
 		if err := srv.Shutdown(shutCtx); err != nil {
 			_ = srv.Close()

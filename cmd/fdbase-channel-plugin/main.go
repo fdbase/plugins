@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 func envOrDefault(key, fallback string) string {
@@ -61,22 +62,26 @@ func main() {
 	var (
 		serverURL     string
 		token         string
+		authMode      string
 		adapter       string
 		slug          string
 		webhookListen string
 		webhookSecret string
 		configPath    string
+		pingInterval  time.Duration
 		dryRun        bool
 		showVersion   bool
 	)
 
 	flag.StringVar(&serverURL, "server-url", envOrDefault("FDBASE_SERVER_URL", "http://127.0.0.1:8080"), "FDBase control plane URL (env: FDBASE_SERVER_URL)")
 	flag.StringVar(&token, "token", envOrDefault("FDBASE_PLUGIN_TOKEN", ""), "FDBase plugin auth token (env: FDBASE_PLUGIN_TOKEN)")
+	flag.StringVar(&authMode, "auth-mode", envOrDefault("FDBASE_PLUGIN_AUTH_MODE", "both"), "WS auth header mode: both | header | bearer (env: FDBASE_PLUGIN_AUTH_MODE)")
 	flag.StringVar(&adapter, "adapter", envOrDefault("FDBASE_PLUGIN_ADAPTER", ""), "Channel adapter: dingtalk | discord | slack | teams | telegram | wechat-clawbot | whatsapp-cloud | all")
 	flag.StringVar(&slug, "slug", envOrDefault("FDBASE_PLUGIN_SLUG", ""), "Optional plugin slug override (defaults to channel-<adapter> or channel-all)")
 	flag.StringVar(&webhookListen, "webhook-listen", envOrDefault("FDBASE_WEBHOOK_LISTEN", ""), "Optional HTTP listen address for external IM webhooks & /healthz (e.g. 127.0.0.1:8095)")
 	flag.StringVar(&webhookSecret, "webhook-secret", envOrDefault("FDBASE_WEBHOOK_SECRET", ""), "Optional Mode B HMAC secret for X-FDBase-Signature verification")
 	flag.StringVar(&configPath, "config", envOrDefault("FDBASE_PLUGIN_CONFIG", ""), "Optional path to JSON adapter config file or inline JSON")
+	flag.DurationVar(&pingInterval, "ping-interval", defaultPingInterval, "Reverse WS channel.ping heartbeat interval")
 	flag.BoolVar(&dryRun, "dry-run", envBool("FDBASE_PLUGIN_DRY_RUN"), "Enable dry-run mode without upstream IM HTTP requests")
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
 	flag.Parse()
@@ -96,12 +101,14 @@ func main() {
 	rt, err := NewPluginRuntime(RuntimeConfig{
 		ServerURL:      serverURL,
 		Token:          token,
+		AuthMode:       authMode,
 		Adapter:        adapter,
 		Slug:           slug,
 		WebhookListen:  webhookListen,
 		WebhookSecret:  webhookSecret,
 		AdapterConfigs: adapterConfigs,
 		DryRun:         dryRun,
+		PingInterval:   pingInterval,
 		Logger:         logger,
 	})
 	if err != nil {
