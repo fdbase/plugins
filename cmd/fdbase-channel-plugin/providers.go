@@ -3,13 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -19,6 +23,45 @@ import (
 
 	"github.com/realchendahuang/fdbase/server/pkg/extsdk"
 )
+
+// errUnauthorizedWebhook indicates a failed provider-native webhook signature verification.
+var errUnauthorizedWebhook = errors.New("unauthorized provider webhook signature")
+
+// internalModeBVerifiedKey is an internal-only map key (containing a NUL byte, impossible in
+// HTTP headers) set exclusively by handleWebhookHTTP AFTER Mode B HMAC verification succeeds.
+const internalModeBVerifiedKey = "\x00fdbase-mode-b-verified"
+
+func headerCI(headers map[string]string, name string) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	if v, ok := headers[name]; ok {
+		return strings.TrimSpace(v)
+	}
+	for k, v := range headers {
+		if strings.EqualFold(k, name) {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func shouldVerifyProviderSig(headers map[string]string, secret string, nativeHeaders ...string) bool {
+	if strings.TrimSpace(secret) == "" {
+		return false
+	}
+	for _, h := range nativeHeaders {
+		if headerCI(headers, h) != "" {
+			return true
+		}
+	}
+	// Only skip provider-native verification when handleWebhookHTTP cryptographically
+	// verified Mode B HMAC and explicitly stamped the unspoofable internal marker.
+	if headers != nil && headers[internalModeBVerifiedKey] == "1" {
+		return false
+	}
+	return true
+}
 
 // allAdapterKeys lists all 7 official IM channel adapters in canonical CLI order.
 var allAdapterKeys = []string{
@@ -372,7 +415,29 @@ func (a *slackAdapter) Send(ctx context.Context, client *http.Client, params Out
 	}, nil
 }
 
-func (a *slackAdapter) ParseWebhook(_ map[string]string, body []byte) (*InboundParams, error) {
+func (a *slackAdapter) ParseWebhook(headers map[string]string, body []byte) (*InboundParams, error) {
+	a.mu.RLock()
+	signingSecret := a.signingSecret
+	a.mu.RUnlock()
+	if shouldVerifyProviderSig(headers, signingSecret, "X-Slack-Signature", "X-Slack-Request-Timestamp") {
+		tsStr := headerCI(headers, "X-Slack-Request-Timestamp")
+		sig := headerCI(headers, "X-Slack-Signature")
+		tsUnix, err := strconv.ParseInt(tsStr, 10, 64)
+		if err != nil || sig == "" {
+			return nil, fmt.Errorf("%w: missing or invalid X-Slack-Request-Timestamp/X-Slack-Signature", errUnauthorizedWebhook)
+		}
+		if math.Abs(float64(time.Now().UTC().Unix()-tsUnix)) > DefaultReplayWindow.Seconds() {
+			return nil, fmt.Errorf("%w: X-Slack-Request-Timestamp outside replay window", errUnauthorizedWebhook)
+		}
+		mac := hmac.New(sha256.New, []byte(signingSecret))
+		mac.Write([]byte("v0:" + tsStr + ":"))
+		mac.Write(body)
+		expected := "v0=" + hex.EncodeToString(mac.Sum(nil))
+		if subtle.ConstantTimeCompare([]byte(expected), []byte(sig)) != 1 {
+			return nil, fmt.Errorf("%w: invalid X-Slack-Signature", errUnauthorizedWebhook)
+		}
+	}
+
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
 		return nil, errors.New("empty slack webhook body")
@@ -629,7 +694,17 @@ func (a *telegramAdapter) Send(ctx context.Context, client *http.Client, params 
 	}, nil
 }
 
-func (a *telegramAdapter) ParseWebhook(_ map[string]string, body []byte) (*InboundParams, error) {
+func (a *telegramAdapter) ParseWebhook(headers map[string]string, body []byte) (*InboundParams, error) {
+	a.mu.RLock()
+	secret := a.webhookSecret
+	a.mu.RUnlock()
+	if shouldVerifyProviderSig(headers, secret, "X-Telegram-Bot-Api-Secret-Token") {
+		got := headerCI(headers, "X-Telegram-Bot-Api-Secret-Token")
+		if got == "" || subtle.ConstantTimeCompare([]byte(secret), []byte(got)) != 1 {
+			return nil, fmt.Errorf("%w: invalid X-Telegram-Bot-Api-Secret-Token", errUnauthorizedWebhook)
+		}
+	}
+
 	var update struct {
 		UpdateID      int64 `json:"update_id"`
 		CallbackQuery *struct {
@@ -881,7 +956,31 @@ func (a *dingtalkAdapter) Send(ctx context.Context, client *http.Client, params 
 	}, nil
 }
 
-func (a *dingtalkAdapter) ParseWebhook(_ map[string]string, body []byte) (*InboundParams, error) {
+func (a *dingtalkAdapter) ParseWebhook(headers map[string]string, body []byte) (*InboundParams, error) {
+	a.mu.RLock()
+	secret := a.robotSignSecret
+	if secret == "" {
+		secret = a.appSecret
+	}
+	a.mu.RUnlock()
+	if shouldVerifyProviderSig(headers, secret, "sign", "timestamp") {
+		tsStr := headerCI(headers, "timestamp")
+		sig := headerCI(headers, "sign")
+		tsMillis, err := strconv.ParseInt(tsStr, 10, 64)
+		if err != nil || sig == "" {
+			return nil, fmt.Errorf("%w: missing or invalid dingtalk timestamp/sign headers", errUnauthorizedWebhook)
+		}
+		if math.Abs(float64(time.Now().UTC().UnixMilli()-tsMillis)) > (time.Hour).Seconds()*1000 {
+			return nil, fmt.Errorf("%w: dingtalk timestamp outside allowed window", errUnauthorizedWebhook)
+		}
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write([]byte(tsStr + "\n" + secret))
+		expected := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+		if subtle.ConstantTimeCompare([]byte(expected), []byte(sig)) != 1 {
+			return nil, fmt.Errorf("%w: invalid dingtalk sign header", errUnauthorizedWebhook)
+		}
+	}
+
 	var raw struct {
 		MsgType        string `json:"msgtype"`
 		MsgID          string `json:"msgId"`
@@ -1100,7 +1199,23 @@ func (a *wechatClawBotAdapter) Send(ctx context.Context, client *http.Client, pa
 	}, nil
 }
 
-func (a *wechatClawBotAdapter) ParseWebhook(_ map[string]string, body []byte) (*InboundParams, error) {
+func (a *wechatClawBotAdapter) ParseWebhook(headers map[string]string, body []byte) (*InboundParams, error) {
+	a.mu.RLock()
+	secret := a.webhookSecret
+	a.mu.RUnlock()
+	if shouldVerifyProviderSig(headers, secret, "X-ClawBot-Signature", "X-ClawBot-Timestamp") {
+		if err := VerifyModeBWebhook(
+			secret,
+			headerCI(headers, "X-ClawBot-Timestamp"),
+			headerCI(headers, "X-ClawBot-Signature"),
+			body,
+			time.Now().UTC(),
+			DefaultReplayWindow,
+		); err != nil {
+			return nil, fmt.Errorf("%w: %v", errUnauthorizedWebhook, err)
+		}
+	}
+
 	var raw struct {
 		MsgType       string `json:"msgtype"`
 		MsgID         string `json:"msg_id"`
@@ -1391,7 +1506,26 @@ func (a *discordAdapter) Send(ctx context.Context, client *http.Client, params O
 	}, nil
 }
 
-func (a *discordAdapter) ParseWebhook(_ map[string]string, body []byte) (*InboundParams, error) {
+func (a *discordAdapter) ParseWebhook(headers map[string]string, body []byte) (*InboundParams, error) {
+	a.mu.RLock()
+	pubHex := a.publicKey
+	a.mu.RUnlock()
+	if shouldVerifyProviderSig(headers, pubHex, "X-Signature-Ed25519", "X-Signature-Timestamp") {
+		sigHex := headerCI(headers, "X-Signature-Ed25519")
+		ts := headerCI(headers, "X-Signature-Timestamp")
+		pubBytes, err1 := hex.DecodeString(pubHex)
+		sigBytes, err2 := hex.DecodeString(sigHex)
+		if err1 != nil || len(pubBytes) != ed25519.PublicKeySize || err2 != nil || len(sigBytes) != ed25519.SignatureSize || ts == "" {
+			return nil, fmt.Errorf("%w: missing or malformed Discord Ed25519 signature headers", errUnauthorizedWebhook)
+		}
+		msg := make([]byte, len(ts)+len(body))
+		copy(msg, ts)
+		copy(msg[len(ts):], body)
+		if !ed25519.Verify(ed25519.PublicKey(pubBytes), msg, sigBytes) {
+			return nil, fmt.Errorf("%w: invalid Discord Ed25519 signature", errUnauthorizedWebhook)
+		}
+	}
+
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
 		return nil, errors.New("empty discord webhook body")
@@ -1689,7 +1823,23 @@ func (a *whatsappCloudAdapter) Send(ctx context.Context, client *http.Client, pa
 	}, nil
 }
 
-func (a *whatsappCloudAdapter) ParseWebhook(_ map[string]string, body []byte) (*InboundParams, error) {
+func (a *whatsappCloudAdapter) ParseWebhook(headers map[string]string, body []byte) (*InboundParams, error) {
+	a.mu.RLock()
+	appSecret := a.appSecret
+	a.mu.RUnlock()
+	if shouldVerifyProviderSig(headers, appSecret, "X-Hub-Signature-256") {
+		sig := headerCI(headers, "X-Hub-Signature-256")
+		if !strings.HasPrefix(sig, "sha256=") {
+			return nil, fmt.Errorf("%w: missing or invalid X-Hub-Signature-256", errUnauthorizedWebhook)
+		}
+		mac := hmac.New(sha256.New, []byte(appSecret))
+		mac.Write(body)
+		expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		if subtle.ConstantTimeCompare([]byte(expected), []byte(sig)) != 1 {
+			return nil, fmt.Errorf("%w: invalid X-Hub-Signature-256", errUnauthorizedWebhook)
+		}
+	}
+
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
 		return nil, errors.New("empty whatsapp-cloud webhook body")
@@ -2033,7 +2183,30 @@ func (a *teamsAdapter) Send(ctx context.Context, client *http.Client, params Out
 	}, nil
 }
 
-func (a *teamsAdapter) ParseWebhook(_ map[string]string, body []byte) (*InboundParams, error) {
+func (a *teamsAdapter) ParseWebhook(headers map[string]string, body []byte) (*InboundParams, error) {
+	a.mu.RLock()
+	secret := a.appPassword
+	a.mu.RUnlock()
+	if shouldVerifyProviderSig(headers, secret, "Authorization", "X-Teams-Signature") {
+		authHdr := headerCI(headers, "Authorization")
+		teamsSig := headerCI(headers, "X-Teams-Signature")
+		verified := false
+		if len(authHdr) > 5 && strings.EqualFold(authHdr[:5], "HMAC ") {
+			mac := hmac.New(sha256.New, []byte(secret))
+			mac.Write(body)
+			expected := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+			verified = subtle.ConstantTimeCompare([]byte(expected), []byte(strings.TrimSpace(authHdr[5:]))) == 1
+		} else if strings.HasPrefix(teamsSig, "sha256=") {
+			mac := hmac.New(sha256.New, []byte(secret))
+			mac.Write(body)
+			expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+			verified = subtle.ConstantTimeCompare([]byte(expected), []byte(teamsSig)) == 1
+		}
+		if !verified {
+			return nil, fmt.Errorf("%w: invalid Teams HMAC signature", errUnauthorizedWebhook)
+		}
+	}
+
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
 		return nil, errors.New("empty teams activity body")

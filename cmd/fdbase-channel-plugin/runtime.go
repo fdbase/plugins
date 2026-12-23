@@ -1093,6 +1093,7 @@ func (r *PluginRuntime) handleWebhookHTTP(w http.ResponseWriter, req *http.Reque
 	}
 
 	// Optional Mode B HMAC signature verification.
+	modeBVerified := false
 	if strings.TrimSpace(r.cfg.WebhookSecret) != "" {
 		if err := VerifyModeBWebhook(
 			r.cfg.WebhookSecret,
@@ -1105,6 +1106,7 @@ func (r *PluginRuntime) handleWebhookHTTP(w http.ResponseWriter, req *http.Reque
 			http.Error(w, "unauthorized webhook: "+err.Error(), http.StatusUnauthorized)
 			return
 		}
+		modeBVerified = true
 	}
 
 	hint := strings.TrimPrefix(req.URL.Path, "/webhook")
@@ -1118,16 +1120,28 @@ func (r *PluginRuntime) handleWebhookHTTP(w http.ResponseWriter, req *http.Reque
 		return
 	}
 
-	flatHeaders := make(map[string]string, len(req.Header))
+	flatHeaders := make(map[string]string, len(req.Header)+1)
 	for k, vals := range req.Header {
-		if len(vals) > 0 {
-			flatHeaders[k] = vals[0]
+		if len(vals) == 0 || strings.ContainsRune(k, '\x00') {
+			continue
 		}
+		// Never forward unverified X-FDBase-Signature to adapters.
+		if !modeBVerified && strings.EqualFold(k, HeaderFDBaseSignature) {
+			continue
+		}
+		flatHeaders[k] = vals[0]
+	}
+	if modeBVerified {
+		flatHeaders[internalModeBVerifiedKey] = "1"
 	}
 
 	inbound, err := adp.ParseWebhook(flatHeaders, body)
 	if err != nil {
-		http.Error(w, "invalid webhook payload: "+err.Error(), http.StatusBadRequest)
+		status := http.StatusBadRequest
+		if errors.Is(err, errUnauthorizedWebhook) {
+			status = http.StatusUnauthorized
+		}
+		http.Error(w, "invalid webhook payload: "+err.Error(), status)
 		return
 	}
 
