@@ -2,7 +2,7 @@
   "schemaVersion": "fdbase.ext/v2",
   "id": "fdbase.ext-conn-feishu-docs",
   "slug": "ext-conn-feishu-docs",
-  "version": "1.0.0",
+  "version": "0.8.0",
   "name": {
     "en": "Feishu Docs & Wiki Connector",
     "zh-CN": "飞书云文档与知识库连接器"

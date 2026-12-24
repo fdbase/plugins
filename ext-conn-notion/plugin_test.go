@@ -1,16 +1,46 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
 )
+
+func TestNotionConnector_ManifestCompliance(t *testing.T) {
+	conn, err := NewConnector(Config{})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	m := conn.ManifestV2()
+	if err := extsdk.ValidateConnectorManifest(m); err != nil {
+		t.Fatalf("ValidateConnectorManifest: %v", err)
+	}
+	if m.Version != "0.8.0" {
+		t.Fatalf("expected version 0.8.0, got %q", m.Version)
+	}
+	if m.License != "Apache-2.0" {
+		t.Fatalf("expected Apache-2.0 license, got %q", m.License)
+	}
+	if m.Name["en"] == "" || m.Name["zh-CN"] == "" || m.Description["en"] == "" || m.Description["zh-CN"] == "" {
+		t.Fatalf("expected complete bilingual en/zh-CN i18n")
+	}
+	for _, dom := range m.Permissions.EgressDomains {
+		if strings.Contains(dom, "*") {
+			t.Fatalf("notion egressDomain %q must not use broad wildcards", dom)
+		}
+	}
+}
 
 func TestNotionConnector_RecursiveBlocks_Pagination_Tombstones_And_Health(t *testing.T) {
 	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -20,6 +50,7 @@ func TestNotionConnector_RecursiveBlocks_Pagination_Tombstones_And_Health(t *tes
 		}
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/users/me":
+			w.Header().Set("X-RateLimit-Remaining", "85")
 			_ = json.NewEncoder(w).Encode(map[string]any{"object": "user", "id": "bot_1"})
 
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/search":
@@ -28,7 +59,7 @@ func TestNotionConnector_RecursiveBlocks_Pagination_Tombstones_And_Health(t *tes
 					{
 						"id":               "page_101",
 						"object":           "page",
-						"url":              "https://www.notion.so/page_101",
+						"url":              "https://www.notion.so/page_101?token=secret_leak&p=1",
 						"last_edited_time": "2026-12-20T09:00:00Z",
 						"shared_emails":    []string{"alice@acme.io"},
 						"properties": map[string]any{
@@ -53,7 +84,8 @@ func TestNotionConnector_RecursiveBlocks_Pagination_Tombstones_And_Health(t *tes
 				"results": []map[string]any{
 					{"id": "blk_h1", "type": "heading_1", "heading_1": map[string]any{"rich_text": []map[string]any{{"plain_text": "Overview"}}}},
 					{"id": "blk_parent", "type": "bulleted_list_item", "has_children": true, "bulleted_list_item": map[string]any{"rich_text": []map[string]any{{"plain_text": "Core Pillars"}}}},
-					{"id": "blk_file", "type": "file", "file": map[string]any{"name": "diagram.png", "external": map[string]any{"url": "https://api.notion.com/files/diagram.png"}}},
+					{"id": "blk_file", "type": "file", "file": map[string]any{"name": "../../diagram.png", "file": map[string]any{"url": "https://prod-files-secure.s3.us-west-2.amazonaws.com/bucket/diagram.png?X-Amz-Signature=sig123&X-Amz-Security-Token=tok456&v=1"}}},
+					{"id": "blk_ssrf", "type": "file", "file": map[string]any{"name": "meta.json", "external": map[string]any{"url": "http://169.254.169.254/latest/meta-data"}}},
 				},
 				"has_more": false,
 			})
@@ -62,6 +94,8 @@ func TestNotionConnector_RecursiveBlocks_Pagination_Tombstones_And_Health(t *tes
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"results": []map[string]any{
 					{"id": "blk_child", "type": "paragraph", "paragraph": map[string]any{"rich_text": []map[string]any{{"plain_text": "Recursive nested content"}}}},
+					// Cycle back to blk_parent must be ignored cleanly.
+					{"id": "blk_parent", "type": "paragraph", "has_children": true, "paragraph": map[string]any{"rich_text": []map[string]any{{"plain_text": "Cycle node"}}}},
 				},
 				"has_more": false,
 			})
@@ -76,9 +110,7 @@ func TestNotionConnector_RecursiveBlocks_Pagination_Tombstones_And_Health(t *tes
 	if err != nil {
 		t.Fatalf("NewConnector: %v", err)
 	}
-	if err := extsdk.ValidateConnectorManifest(conn.ManifestV2()); err != nil {
-		t.Fatalf("ValidateConnectorManifest: %v", err)
-	}
+	defer conn.Close()
 
 	ctx := context.Background()
 
@@ -94,7 +126,12 @@ func TestNotionConnector_RecursiveBlocks_Pagination_Tombstones_And_Health(t *tes
 		t.Fatalf("expected reauth_required on 401, got %+v", probe)
 	}
 
-	// 2. Sync delta recursively renders child blocks + attachments + tombstones.
+	okProbe := conn.probeHealth(ctx, extsdk.ConnectorHealthProbeInput{Secrets: map[string]string{"integration_token": "ntn_valid"}})
+	if !okProbe.OK || okProbe.RateLimitRemaining != 85 {
+		t.Fatalf("expected ok health probe with rate_limit_remaining=85, got %+v", okProbe)
+	}
+
+	// 2. Sync delta recursively renders child blocks + sanitized attachments + tombstones + cycle protection.
 	deltaArgs, _ := json.Marshal(extsdk.ConnectorSyncDeltaInput{
 		BindingID: "b_notion",
 		SpaceSlug: "product",
@@ -110,6 +147,9 @@ func TestNotionConnector_RecursiveBlocks_Pagination_Tombstones_And_Health(t *tes
 	_ = json.Unmarshal(rawDelta, &tr)
 	var deltaOut extsdk.ConnectorSyncDeltaOutput
 	_ = json.Unmarshal(tr.Data, &deltaOut)
+	if err := deltaOut.Validate(); err != nil {
+		t.Fatalf("ConnectorSyncDeltaOutput.Validate failed: %v", err)
+	}
 	if len(deltaOut.Items) != 1 || len(deltaOut.DeletedExternalIDs) != 1 || deltaOut.NextCursor != "cur_notion_2" {
 		t.Fatalf("unexpected notion sync_delta: %+v", deltaOut)
 	}
@@ -117,8 +157,18 @@ func TestNotionConnector_RecursiveBlocks_Pagination_Tombstones_And_Health(t *tes
 	if !strings.Contains(md, "# Overview") || !strings.Contains(md, "Recursive nested content") {
 		t.Fatalf("expected recursive Markdown rendering, got %q", md)
 	}
-	if len(deltaOut.Items[0].Attachments) != 1 || deltaOut.Items[0].Attachments[0].Filename != "diagram.png" {
-		t.Fatalf("expected AttachmentRef for diagram.png, got %+v", deltaOut.Items[0].Attachments)
+	if strings.Contains(deltaOut.Items[0].ExternalURL, "secret_leak") || !strings.Contains(deltaOut.Items[0].ExternalURL, "p=1") {
+		t.Fatalf("ExternalURL query token not scrubbed: %q", deltaOut.Items[0].ExternalURL)
+	}
+	if len(deltaOut.Items[0].Attachments) != 1 {
+		t.Fatalf("expected exactly 1 safe attachment (SSRF filtered), got %+v", deltaOut.Items[0].Attachments)
+	}
+	att := deltaOut.Items[0].Attachments[0]
+	if strings.Contains(att.Filename, "..") || strings.Contains(att.Filename, "/") {
+		t.Fatalf("attachment filename traversal not sanitized: %q", att.Filename)
+	}
+	if strings.Contains(att.StreamURL, "sig123") || strings.Contains(att.StreamURL, "tok456") || !strings.Contains(att.StreamURL, "v=1") {
+		t.Fatalf("attachment S3 signature/token not scrubbed: %q", att.StreamURL)
 	}
 
 	// 3. Resolve ACL maps email principals cleanly.
@@ -133,7 +183,127 @@ func TestNotionConnector_RecursiveBlocks_Pagination_Tombstones_And_Health(t *tes
 	_ = json.Unmarshal(rawACL, &tr)
 	var aclOut extsdk.ConnectorResolveACLOutput
 	_ = json.Unmarshal(tr.Data, &aclOut)
+	if err := aclOut.Validate(); err != nil {
+		t.Fatalf("ConnectorResolveACLOutput.Validate failed: %v", err)
+	}
 	if len(aclOut.Mappings) != 1 || aclOut.Mappings[0].Email != "alice@acme.io" {
 		t.Fatalf("unexpected notion resolve_acl: %+v", aclOut)
+	}
+}
+
+func TestNotionConnector_RejectsCrossOriginRedirect_And_ScrubsSecrets(t *testing.T) {
+	evilTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("cross-origin redirect target must never be reached")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evilTarget.Close()
+
+	redirectingAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evilTarget.URL+"/steal?access_token=ntn_super_secret", http.StatusFound)
+	}))
+	defer redirectingAPI.Close()
+
+	conn, err := NewConnector(Config{BaseURL: redirectingAPI.URL, AllowCustomBase: true})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	probeOut := conn.probeHealth(context.Background(), extsdk.ConnectorHealthProbeInput{
+		Secrets: map[string]string{"integration_token": "ntn_super_secret"},
+	})
+	if probeOut.OK || !strings.Contains(probeOut.Message, "cross-origin redirect") {
+		t.Fatalf("expected cross-origin redirect rejection, got %+v", probeOut)
+	}
+	if strings.Contains(probeOut.Message, "ntn_super_secret") {
+		t.Fatalf("probe message leaked integration_token: %q", probeOut.Message)
+	}
+}
+
+func TestNotionConnector_SSRFAndEgressFailClosed(t *testing.T) {
+	for _, bad := range []string{
+		"http://api.notion.com",
+		"http://169.254.169.254",
+		"https://127.0.0.1",
+		"https://evil.example.com",
+		"https://user:pass@api.notion.com",
+		"https://api.notion.com?api_key=abc",
+	} {
+		conn, err := NewConnector(Config{BaseURL: bad})
+		if err != nil {
+			t.Fatalf("NewConnector: %v", err)
+		}
+		if _, err := conn.resolveBaseURL(); err == nil {
+			t.Errorf("expected resolveBaseURL(%q) to fail closed", bad)
+		}
+		conn.Close()
+	}
+
+	for _, raw := range []string{"127.0.0.1", "::1", "10.0.0.5", "169.254.169.254", "100.64.0.1", "::ffff:127.0.0.1", "fd00:ec2::254"} {
+		if !isBlockedIP(netip.MustParseAddr(raw)) {
+			t.Errorf("expected %s to be blocked", raw)
+		}
+	}
+	dialFn := safeDialContext(&net.Dialer{Timeout: time.Second}, false)
+	for _, target := range []string{"127.0.0.1:443", "169.254.169.254:80", "localhost:443", "metadata.google.internal:80"} {
+		if _, err := dialFn(context.Background(), "tcp", target); err == nil {
+			t.Errorf("expected safeDialContext(%q) to block", target)
+		}
+	}
+}
+
+func TestNotionConnector_RateLimitRetry_StalledCursor_And_BoundedBody(t *testing.T) {
+	var hits atomic.Int32
+	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/users/me":
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusTooManyRequests)
+		case "/v1/search":
+			if hits.Add(1) == 1 {
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results":     []map[string]any{},
+				"next_cursor": "stalled_cur",
+				"has_more":    true,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockAPI.Close()
+
+	conn, err := NewConnector(Config{BaseURL: mockAPI.URL, AllowCustomBase: true})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	probe := conn.probeHealth(context.Background(), extsdk.ConnectorHealthProbeInput{
+		Secrets: map[string]string{"integration_token": "ntn_ok"},
+	})
+	if probe.OK || probe.RateLimitRemaining != 0 || probe.RateLimitResetAt == nil {
+		t.Fatalf("expected 429 probe rate-limit metadata, got %+v", probe)
+	}
+
+	out, err := conn.syncDelta(context.Background(), extsdk.ConnectorSyncDeltaInput{
+		BindingID: "b1",
+		SpaceSlug: "product",
+		RootRef:   "ws",
+		Cursor:    "stalled_cur",
+		Secrets:   map[string]string{"integration_token": "ntn_ok"},
+	})
+	if err != nil {
+		t.Fatalf("expected 429 retry to succeed, got %v", err)
+	}
+	if out.HasMore || out.NextCursor != "" {
+		t.Fatalf("expected stalled cursor guard to clear has_more/next_cursor, got %+v", out)
+	}
+
+	if _, err := readBoundedBody(bytes.NewReader(make([]byte, 513)), 512); err == nil {
+		t.Fatalf("expected readBoundedBody to reject oversized body")
 	}
 }

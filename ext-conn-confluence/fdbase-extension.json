@@ -2,7 +2,7 @@
   "schemaVersion": "fdbase.ext/v2",
   "id": "fdbase.ext-conn-confluence",
   "slug": "ext-conn-confluence",
-  "version": "1.0.0",
+  "version": "0.8.0",
   "name": {
     "en": "Confluence Cloud & Data Center Connector",
     "zh-CN": "Confluence Cloud / Data Center 知识库连接器"

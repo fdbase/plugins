@@ -21,11 +21,13 @@ import (
 var embeddedManifest []byte
 
 const (
-	defaultNotionSlug    = "ext-conn-notion"
-	defaultNotionBaseURL = "https://api.notion.com"
-	defaultNotionVersion = "2022-06-28"
-	maxNotionRespBytes   = 4 << 20
-	maxNotionBlockDepth  = 4
+	defaultNotionSlug      = "ext-conn-notion"
+	defaultNotionBaseURL   = "https://api.notion.com"
+	defaultNotionVersion   = "2022-06-28"
+	maxNotionRespBytes     = 4 << 20
+	maxNotionBlockDepth    = 4
+	maxNotionBlocksPerPage = 1000
+	maxNotionBlockPages    = 10
 )
 
 // Config configures the Notion Pages & Databases Tier C sidecar connector.
@@ -75,14 +77,7 @@ func NewConnector(cfg Config) (*Connector, error) {
 	if cfg.HeartbeatInterval == 0 {
 		cfg.HeartbeatInterval = 15 * time.Second
 	}
-	hc := cfg.HTTPClient
-	if hc == nil {
-		hc = &http.Client{Timeout: 20 * time.Second, CheckRedirect: rejectCrossOriginRedirect}
-	} else if hc.CheckRedirect == nil {
-		cp := *hc
-		cp.CheckRedirect = rejectCrossOriginRedirect
-		hc = &cp
-	}
+	hc := newHardenedHTTPClient(cfg.AllowCustomBase, m.Permissions.EgressDomains, cfg.HTTPClient)
 
 	mCopy := *m
 	mCopy.Slug = cfg.Slug
@@ -140,7 +135,23 @@ func NewConnector(cfg Config) (*Connector, error) {
 	return c, nil
 }
 
-func (c *Connector) Run(ctx context.Context) error  { return c.client.Run(ctx) }
+// Run starts the ext/wire v2 sidecar session and releases idle HTTP connections on exit.
+func (c *Connector) Run(ctx context.Context) error {
+	defer c.Close()
+	err := c.client.Run(ctx)
+	if err != nil && ctx != nil && ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
+// Close releases idle outbound HTTP connections.
+func (c *Connector) Close() {
+	if c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+}
+
 func (c *Connector) Ready() <-chan struct{}         { return c.client.Ready() }
 func (c *Connector) ManifestV2() *extsdk.ManifestV2 { return c.manifest }
 
@@ -154,7 +165,7 @@ func (c *Connector) executeTool(ctx context.Context, inv extsdk.ToolInvocation) 
 		var in extsdk.ConnectorHealthProbeInput
 		if len(inv.Arguments) > 0 {
 			if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-				return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: err.Error()}
+				return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
 			}
 		}
 		out := c.probeHealth(ctx, in)
@@ -164,14 +175,15 @@ func (c *Connector) executeTool(ctx context.Context, inv extsdk.ToolInvocation) 
 	case extsdk.ToolConnectorSyncDelta:
 		var in extsdk.ConnectorSyncDeltaInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: err.Error()}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
 		}
 		if err := in.Validate(); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: err.Error()}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
 		}
 		out, err := c.syncDelta(ctx, in)
 		if err != nil {
-			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+			secrets := collectSecretValues(in.Secrets)
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), secrets...), IsError: true}, nil
 		}
 		raw, _ := json.Marshal(out)
 		return &extsdk.ToolResult{Data: raw}, nil
@@ -179,7 +191,7 @@ func (c *Connector) executeTool(ctx context.Context, inv extsdk.ToolInvocation) 
 	case extsdk.ToolConnectorResolveACL:
 		var in extsdk.ConnectorResolveACLInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: err.Error()}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
 		}
 		out := c.resolveACL(in)
 		raw, _ := json.Marshal(out)
@@ -191,15 +203,7 @@ func (c *Connector) executeTool(ctx context.Context, inv extsdk.ToolInvocation) 
 }
 
 func (c *Connector) resolveBaseURL() (string, error) {
-	base := strings.TrimRight(strings.TrimSpace(c.cfg.BaseURL), "/")
-	u, err := url.Parse(base)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return "", fmt.Errorf("invalid notion base URL %q", base)
-	}
-	if !c.cfg.AllowCustomBase && !extsdk.MatchEgressHost(u.Hostname(), c.manifest.Permissions.EgressDomains) {
-		return "", fmt.Errorf("notion base URL host %q violates egressDomains", u.Hostname())
-	}
-	return base, nil
+	return validateBaseURL(c.cfg.BaseURL, c.cfg.AllowCustomBase, c.manifest.Permissions.EgressDomains, "notion base URL")
 }
 
 func notionVersion(cfg map[string]any) string {
@@ -211,9 +215,11 @@ func notionVersion(cfg map[string]any) string {
 
 func (c *Connector) probeHealth(ctx context.Context, in extsdk.ConnectorHealthProbeInput) extsdk.ConnectorHealthProbeOutput {
 	now := time.Now().UTC()
+	secretVals := collectSecretValues(in.Secrets)
+
 	baseURL, err := c.resolveBaseURL()
 	if err != nil {
-		return extsdk.ConnectorHealthProbeOutput{OK: false, Status: extsdk.ConnectorStatusError, Message: err.Error(), CheckedAt: now}
+		return extsdk.ConnectorHealthProbeOutput{OK: false, Status: extsdk.ConnectorStatusError, Message: scrubSecrets(err.Error(), secretVals...), CheckedAt: now}
 	}
 	token := strings.TrimSpace(in.Secrets["integration_token"])
 	if token == "" {
@@ -226,15 +232,20 @@ func (c *Connector) probeHealth(ctx context.Context, in extsdk.ConnectorHealthPr
 		}
 	}
 
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/users/me", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/users/me", nil)
+	if err != nil {
+		return extsdk.ConnectorHealthProbeOutput{OK: false, Status: extsdk.ConnectorStatusError, Message: scrubSecrets(err.Error(), secretVals...), CheckedAt: now}
+	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Notion-Version", notionVersion(in.Config))
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return extsdk.ConnectorHealthProbeOutput{OK: false, Status: extsdk.ConnectorStatusError, Message: err.Error(), CheckedAt: now}
+		return extsdk.ConnectorHealthProbeOutput{OK: false, Status: extsdk.ConnectorStatusError, Message: scrubSecrets(err.Error(), secretVals...), CheckedAt: now}
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+
+	remaining, resetAt := parseRateLimitHeaders(resp.Header, now, 90)
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return extsdk.ConnectorHealthProbeOutput{
@@ -243,6 +254,16 @@ func (c *Connector) probeHealth(ctx context.Context, in extsdk.ConnectorHealthPr
 			ReauthRequired: true,
 			Message:        fmt.Sprintf("notion token rejected (HTTP %d)", resp.StatusCode),
 			CheckedAt:      now,
+		}
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return extsdk.ConnectorHealthProbeOutput{
+			OK:                 false,
+			Status:             extsdk.ConnectorStatusError,
+			RateLimitRemaining: 0,
+			RateLimitResetAt:   resetAt,
+			Message:            "notion api rate limited (HTTP 429)",
+			CheckedAt:          now,
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -256,7 +277,8 @@ func (c *Connector) probeHealth(ctx context.Context, in extsdk.ConnectorHealthPr
 	return extsdk.ConnectorHealthProbeOutput{
 		OK:                 true,
 		Status:             extsdk.ConnectorStatusReady,
-		RateLimitRemaining: 90,
+		RateLimitRemaining: remaining,
+		RateLimitResetAt:   resetAt,
 		Message:            "notion integration token valid",
 		CheckedAt:          now,
 	}
@@ -319,10 +341,20 @@ type notionSearchItem struct {
 	Title []notionRichText `json:"title,omitempty"`
 }
 
+type blockRenderState struct {
+	visited     map[string]struct{}
+	totalBlocks int
+}
+
 func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaInput) (*extsdk.ConnectorSyncDeltaOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	secretVals := collectSecretValues(in.Secrets)
+
 	baseURL, err := c.resolveBaseURL()
 	if err != nil {
-		return nil, err
+		return nil, errors.New(scrubSecrets(err.Error(), secretVals...))
 	}
 	token := strings.TrimSpace(in.Secrets["integration_token"])
 	if token == "" {
@@ -334,6 +366,7 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 	if pageSize <= 0 || pageSize > 100 {
 		pageSize = 50
 	}
+	prevCursor := strings.TrimSpace(in.Cursor)
 	reqPayload := map[string]any{
 		"page_size": pageSize,
 		"sort": map[string]string{
@@ -341,8 +374,8 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 			"timestamp": "last_edited_time",
 		},
 	}
-	if strings.TrimSpace(in.Cursor) != "" {
-		reqPayload["start_cursor"] = strings.TrimSpace(in.Cursor)
+	if prevCursor != "" {
+		reqPayload["start_cursor"] = prevCursor
 	}
 	body, _ := json.Marshal(reqPayload)
 
@@ -351,17 +384,27 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 		NextCursor string             `json:"next_cursor"`
 		HasMore    bool               `json:"has_more"`
 	}
-	if err := c.doJSON(ctx, http.MethodPost, baseURL+"/v1/search", token, nVer, body, &searchResp); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, baseURL+"/v1/search", token, nVer, body, &searchResp, secretVals...); err != nil {
 		return nil, err
+	}
+
+	nextCursor := strings.TrimSpace(searchResp.NextCursor)
+	hasMore := searchResp.HasMore
+	if hasMore && (nextCursor == "" || nextCursor == prevCursor) {
+		hasMore = false
+		nextCursor = ""
 	}
 
 	out := &extsdk.ConnectorSyncDeltaOutput{
 		Items:      make([]extsdk.ExternalDocDelta, 0, len(searchResp.Results)),
-		NextCursor: searchResp.NextCursor,
-		HasMore:    searchResp.HasMore,
+		NextCursor: nextCursor,
+		HasMore:    hasMore,
 	}
 
 	for _, item := range searchResp.Results {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		id := strings.TrimSpace(item.ID)
 		if id == "" {
 			continue
@@ -374,7 +417,8 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 		title := extractNotionTitle(item)
 		var mdBuf strings.Builder
 		var attachments []extsdk.ConnectorAttachmentRef
-		if err := c.renderBlockTree(ctx, baseURL, token, nVer, id, 0, &mdBuf, &attachments); err != nil {
+		state := &blockRenderState{visited: map[string]struct{}{id: {}}}
+		if err := c.renderBlockTree(ctx, baseURL, token, nVer, id, 0, state, &mdBuf, &attachments, secretVals...); err != nil {
 			return nil, err
 		}
 
@@ -397,12 +441,14 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 			updatedAt = parsed
 		}
 
+		extURL := sanitizeExternalURL(item.URL, "", baseURL, c.cfg.AllowCustomBase)
+
 		out.Items = append(out.Items, extsdk.ExternalDocDelta{
 			ExternalID:      id,
 			ExternalRev:     item.LastEditedTime,
 			Title:           title,
 			RelPath:         sanitizeNotionPath(title, id),
-			ExternalURL:     item.URL,
+			ExternalURL:     extURL,
 			ContentMarkdown: strings.TrimSpace(mdBuf.String()),
 			MimeType:        "text/markdown",
 			Attachments:     attachments,
@@ -421,14 +467,19 @@ func (c *Connector) renderBlockTree(
 	ctx context.Context,
 	baseURL, token, nVer, blockID string,
 	depth int,
+	state *blockRenderState,
 	md *strings.Builder,
 	attachments *[]extsdk.ConnectorAttachmentRef,
+	secrets ...string,
 ) error {
-	if depth >= maxNotionBlockDepth {
+	if depth >= maxNotionBlockDepth || state.totalBlocks >= maxNotionBlocksPerPage || md.Len() >= maxNotionRespBytes {
 		return nil
 	}
 	cursor := ""
-	for page := 0; page < 10; page++ {
+	for page := 0; page < maxNotionBlockPages; page++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		u := fmt.Sprintf("%s/v1/blocks/%s/children?page_size=100", baseURL, url.PathEscape(blockID))
 		if cursor != "" {
 			u += "&start_cursor=" + url.QueryEscape(cursor)
@@ -438,11 +489,19 @@ func (c *Connector) renderBlockTree(
 			NextCursor string        `json:"next_cursor"`
 			HasMore    bool          `json:"has_more"`
 		}
-		if err := c.doJSON(ctx, http.MethodGet, u, token, nVer, nil, &resp); err != nil {
+		if err := c.doJSON(ctx, http.MethodGet, u, token, nVer, nil, &resp, secrets...); err != nil {
 			return err
 		}
 		indent := strings.Repeat("  ", depth)
 		for _, blk := range resp.Results {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if state.totalBlocks >= maxNotionBlocksPerPage || md.Len() >= maxNotionRespBytes {
+				return nil
+			}
+			state.totalBlocks++
+
 			switch blk.Type {
 			case "heading_1":
 				if blk.Heading1 != nil {
@@ -478,24 +537,28 @@ func (c *Connector) renderBlockTree(
 					} else if blk.File.External != nil {
 						fURL = blk.File.External.URL
 					}
-					if strings.TrimSpace(fURL) != "" {
+					if cleanURL, ok := sanitizeAttachmentURL(fURL, baseURL, c.cfg.AllowCustomBase, c.manifest.Permissions.EgressDomains); ok {
 						*attachments = append(*attachments, extsdk.ConnectorAttachmentRef{
-							StreamURL: fURL,
-							Filename:  blk.File.Name,
+							StreamURL: cleanURL,
+							Filename:  sanitizeAttachmentFilename(blk.File.Name),
 						})
 					}
 				}
 			}
 			if blk.HasChildren && blk.ID != "" {
-				if err := c.renderBlockTree(ctx, baseURL, token, nVer, blk.ID, depth+1, md, attachments); err != nil {
-					return err
+				if _, seen := state.visited[blk.ID]; !seen {
+					state.visited[blk.ID] = struct{}{}
+					if err := c.renderBlockTree(ctx, baseURL, token, nVer, blk.ID, depth+1, state, md, attachments, secrets...); err != nil {
+						return err
+					}
 				}
 			}
 		}
-		if !resp.HasMore || resp.NextCursor == "" {
+		nextCur := strings.TrimSpace(resp.NextCursor)
+		if !resp.HasMore || nextCur == "" || nextCur == cursor {
 			break
 		}
-		cursor = resp.NextCursor
+		cursor = nextCur
 	}
 	return nil
 }
@@ -506,6 +569,9 @@ func (c *Connector) resolveACL(in extsdk.ConnectorResolveACLInput) *extsdk.Conne
 		p := strings.TrimSpace(raw)
 		if strings.HasPrefix(p, extsdk.PrincipalPrefixExtUser+"notion:") {
 			extID := strings.TrimPrefix(p, extsdk.PrincipalPrefixExtUser+"notion:")
+			if extID == "" {
+				continue
+			}
 			mappings = append(mappings, extsdk.ExternalACLSubjectMapping{
 				ExternalPrincipal: p,
 				SubjectType:       "user",
@@ -514,6 +580,9 @@ func (c *Connector) resolveACL(in extsdk.ConnectorResolveACLInput) *extsdk.Conne
 			})
 		} else if strings.HasPrefix(p, extsdk.PrincipalPrefixEmail) {
 			em := strings.ToLower(strings.TrimPrefix(p, extsdk.PrincipalPrefixEmail))
+			if em == "" {
+				continue
+			}
 			mappings = append(mappings, extsdk.ExternalACLSubjectMapping{
 				ExternalPrincipal: p,
 				SubjectType:       "user",
@@ -545,33 +614,46 @@ func (c *Connector) handleResolve(_ context.Context, _ extsdk.Principal, rawURI 
 	}, nil
 }
 
-func (c *Connector) doJSON(ctx context.Context, method, targetURL, token, nVer string, body []byte, dst any) error {
-	var r io.Reader
-	if len(body) > 0 {
-		r = bytes.NewReader(body)
+func (c *Connector) doJSON(ctx context.Context, method, targetURL, token, nVer string, body []byte, dst any, secrets ...string) error {
+	allSecrets := append([]string{token}, secrets...)
+	makeReq := func() (*http.Request, error) {
+		var r io.Reader
+		if len(body) > 0 {
+			r = bytes.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, targetURL, r)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Notion-Version", nVer)
+		if len(body) > 0 {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		return req, nil
 	}
-	req, err := http.NewRequestWithContext(ctx, method, targetURL, r)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Notion-Version", nVer)
-	if len(body) > 0 {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := doWithRateLimitRetry(ctx, c.httpClient, makeReq, allSecrets...)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxNotionRespBytes))
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return errors.New("notion api HTTP 429 rate limited")
+	}
+
+	raw, err := readBoundedBody(resp.Body, maxNotionRespBytes)
 	if err != nil {
-		return err
+		return errors.New(scrubSecrets(err.Error(), allSecrets...))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("notion api HTTP %d", resp.StatusCode)
 	}
-	return json.Unmarshal(raw, dst)
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return fmt.Errorf("decode notion api response: %s", scrubSecrets(err.Error(), allSecrets...))
+	}
+	return nil
 }
 
 func joinRichText(items []notionRichText) string {
@@ -599,24 +681,12 @@ func extractNotionTitle(item notionSearchItem) string {
 }
 
 func sanitizeNotionPath(title, fallback string) string {
-	clean := strings.TrimSpace(title)
-	clean = strings.ReplaceAll(clean, "/", "-")
-	clean = strings.ReplaceAll(clean, "\\", "-")
-	clean = strings.ReplaceAll(clean, "..", "-")
+	clean := sanitizePathSegment(title)
 	if clean == "" {
-		clean = fallback
+		clean = sanitizePathSegment(fallback)
+	}
+	if clean == "" {
+		clean = "page"
 	}
 	return clean + ".md"
-}
-
-func rejectCrossOriginRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= 5 {
-		return fmt.Errorf("stopped after %d redirects", len(via))
-	}
-	if len(via) > 0 && via[0].URL != nil && req.URL != nil {
-		if !strings.EqualFold(via[0].URL.Scheme, req.URL.Scheme) || !strings.EqualFold(via[0].URL.Host, req.URL.Host) {
-			return fmt.Errorf("refusing cross-origin redirect from %s to %s", via[0].URL.Host, req.URL.Host)
-		}
-	}
-	return nil
 }
