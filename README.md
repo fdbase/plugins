@@ -22,9 +22,13 @@ Tier C out-of-process sidecars with incremental sync cursors, zero-Base64 `Attac
 
 ## Packaging & Delivery (ADR-0005)
 
-- **Tier 2 (Per-Arch Lightweight `.fdbpkg`, `<= 50 MiB`)**: Built per OS/Arch (`linux-amd64`, `linux-arm64`, `darwin-arm64`) via `scripts/package-tier2.sh` with deterministic `tar.gz` + `checksums.json` (never multi-arch fat bundles). Runs under UID `10002` (`no-new-privileges`) with automatic Wire Token injection—works cleanly even in zero-Docker deployments.
-- **Tier 3 (OCI Container Image)**: `ghcr.io/fdbase/channel-plugin:<version>` (static `CGO_ENABLED=0` binary on minimal `scratch` + CA certs, non-root UID `10002`).
-- **Independent Per-Plugin Tagging**: Release individual plugins with `<plugin-slug>/v<semver>` tags (for example `channel-bundle/v1.0.0`, `channel-slack/v1.0.0`, `ext-conn-feishu-docs/v1.0.0`).
+- **Tier 2 (Per-Arch Lightweight `.fdbpkg`, `<= 50 MiB`)**: Built per OS/Arch (`linux-amd64`, `linux-arm64`, `darwin-arm64`) via `scripts/package-tier2.sh` with deterministic `tar.gz` + embedded `checksums.json` + release `SHA256SUMS.txt` (never multi-arch fat bundles). Runs under UID `10002` (`no-new-privileges`) with automatic Wire Token injection—works cleanly even in zero-Docker deployments.
+- **Tier 3 (OCI Container Images)**: Multi-arch (`linux/amd64`, `linux/arm64`) minimal `scratch` + CA certs images running as non-root UID `10002`:
+  - `ghcr.io/fdbase/channel-plugin:<version>` (all 7 IM channels)
+  - `ghcr.io/fdbase/ext-conn-feishu-docs:<version>`
+  - `ghcr.io/fdbase/ext-conn-notion:<version>`
+  - `ghcr.io/fdbase/ext-conn-confluence:<version>`
+- **Release Tagging**: Full ecosystem releases use `v<semver>` (e.g. `v0.8.0`, publishing all 11 Tier 2 `.fdbpkg` bundles + `SHA256SUMS.txt` + all 4 OCI images); independent per-plugin releases use `<plugin-slug>/v<semver>` (e.g. `channel-bundle/v0.8.0`, `ext-conn-feishu-docs/v0.8.0`).
 
 ## Local Development & Verification
 

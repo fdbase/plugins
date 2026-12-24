@@ -51,11 +51,27 @@ ALL_PLUGINS=(
   "ext-conn-confluence"
 )
 
+if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  echo "ERROR: invalid SemVer version '${VERSION}'" >&2
+  exit 2
+fi
+
 SELECTED_PLUGINS=()
 if [[ "${PLUGINS}" == "all" ]]; then
   SELECTED_PLUGINS=("${ALL_PLUGINS[@]}")
 else
-  IFS=',' read -r -a SELECTED_PLUGINS <<< "${PLUGINS}"
+  IFS=',' read -r -a RAW_PLUGINS <<< "${PLUGINS}"
+  for item in "${RAW_PLUGINS[@]}"; do
+    trimmed="${item//[[:space:]]/}"
+    if [[ -n "${trimmed}" ]]; then
+      SELECTED_PLUGINS+=("${trimmed}")
+    fi
+  done
+fi
+
+if [[ "${#SELECTED_PLUGINS[@]}" -eq 0 ]]; then
+  echo "ERROR: no plugins selected" >&2
+  exit 2
 fi
 
 IFS=',' read -r -a TARGET_LIST <<< "${TARGETS}"
