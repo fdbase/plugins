@@ -1,11 +1,11 @@
-module github.com/realchendahuang/fdbase/plugins
+module github.com/fdbase/fdbase/plugins
 
 go 1.26.0
 
 require (
-	github.com/coder/websocket v1.8.16
+	github.com/coder/websocket v1.8.17
+	github.com/fdbase/fdbase/server/pkg/extsdk v0.8.0
 	github.com/jackc/pgx/v5 v5.7.6
-	github.com/realchendahuang/fdbase/server v0.0.0
 )
 
 require (
@@ -18,4 +18,4 @@ require (
 	golang.org/x/text v0.45.0 // indirect
 )
 
-replace github.com/realchendahuang/fdbase/server => ../server
+replace github.com/fdbase/fdbase/server/pkg/extsdk => ../server/pkg/extsdk

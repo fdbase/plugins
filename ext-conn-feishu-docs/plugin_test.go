@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/realchendahuang/fdbase/server/pkg/extsdk"
-	"github.com/realchendahuang/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/fdbase/server/pkg/extsdk"
+	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
 )
 
 func TestFeishuDocsConnector_SyncDelta_ResolveACL_And_HealthProbe(t *testing.T) {

@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/realchendahuang/fdbase/server/pkg/extsdk"
+	"github.com/fdbase/fdbase/server/pkg/extsdk"
 )
 
 // Version is the semantic version of fdbase-channel-plugin; override via -ldflags "-X main.Version=0.3.0".

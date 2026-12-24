@@ -21,7 +21,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/realchendahuang/fdbase/server/pkg/extsdk"
+	"github.com/fdbase/fdbase/server/pkg/extsdk"
 )
 
 // errUnauthorizedWebhook indicates a failed provider-native webhook signature verification.
