@@ -1,0 +1,62 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-conn-notion",
+  "slug": "ext-conn-notion",
+  "version": "1.0.0",
+  "name": {
+    "en": "Notion Pages & Databases Connector",
+    "zh-CN": "Notion 页面与数据库知识库连接器"
+  },
+  "description": {
+    "en": "Tier C ext/wire v2 enterprise KB connector for Notion Pages and Databases with recursive block-to-Markdown rendering, start_cursor incremental pagination, zero-Base64 file attachments, and member ACL mapping.",
+    "zh-CN": "基于 ext/wire v2 协议的 Notion 页面与数据库 Tier C 连接器，支持递归块树转 Markdown、游标增量分页、零 Base64 附件流与成员权限映射。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "integration_token"
+    ],
+    "properties": {
+      "integration_token": {
+        "type": "string",
+        "title": "Notion Integration Token",
+        "description": "Internal or OAuth Notion bearer token managed exclusively by the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "notion_version": {
+        "type": "string",
+        "default": "2022-06-28",
+        "title": "Notion API Version",
+        "description": "Notion-Version HTTP header value."
+      }
+    }
+  },
+  "provides": [
+    "cap.kb.connector/v1"
+  ],
+  "events": {
+    "emits": [
+      "resource.upserted",
+      "resource.deleted"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read"
+    ],
+    "egressDomains": [
+      "api.notion.com",
+      "prod-files-secure.s3.us-west-2.amazonaws.com"
+    ]
+  }
+}

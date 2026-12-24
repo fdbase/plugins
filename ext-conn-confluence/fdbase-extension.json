@@ -1,0 +1,77 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-conn-confluence",
+  "slug": "ext-conn-confluence",
+  "version": "1.0.0",
+  "name": {
+    "en": "Confluence Cloud & Data Center Connector",
+    "zh-CN": "Confluence Cloud / Data Center 知识库连接器"
+  },
+  "description": {
+    "en": "Tier C ext/wire v2 enterprise KB connector for Confluence Cloud and Data Center with CQL incremental cursors, XHTML Storage Format to Markdown conversion, zero-Base64 attachments, and page restriction ACL mirroring.",
+    "zh-CN": "基于 ext/wire v2 协议的 Confluence Cloud / Data Center Tier C 连接器，支持 CQL 增量游标、XHTML 存储格式转 Markdown、零 Base64 附件流与页面权限限制镜像。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "base_url",
+      "api_token"
+    ],
+    "properties": {
+      "base_url": {
+        "type": "string",
+        "title": "Confluence Base URL",
+        "description": "Confluence Cloud (https://your-site.atlassian.net/wiki) or Data Center base URL."
+      },
+      "deployment_mode": {
+        "type": "string",
+        "default": "cloud",
+        "enum": [
+          "cloud",
+          "datacenter"
+        ],
+        "title": "Deployment Mode",
+        "description": "cloud (Basic email:api_token) or datacenter (Bearer PAT)."
+      },
+      "auth_email": {
+        "type": "string",
+        "title": "Atlassian Account Email",
+        "description": "Required for Confluence Cloud Basic authentication."
+      },
+      "api_token": {
+        "type": "string",
+        "title": "Confluence API Token / PAT",
+        "description": "Confluence Cloud API Token or Data Center PAT managed exclusively by the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      }
+    }
+  },
+  "provides": [
+    "cap.kb.connector/v1"
+  ],
+  "events": {
+    "emits": [
+      "resource.upserted",
+      "resource.deleted"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read"
+    ],
+    "egressDomains": [
+      "*.atlassian.net",
+      "api.atlassian.com"
+    ]
+  }
+}

@@ -1,0 +1,73 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-conn-feishu-docs",
+  "slug": "ext-conn-feishu-docs",
+  "version": "1.0.0",
+  "name": {
+    "en": "Feishu Docs & Wiki Connector",
+    "zh-CN": "飞书云文档与知识库连接器"
+  },
+  "description": {
+    "en": "Tier C ext/wire v2 enterprise KB connector for Feishu/Lark Docs and Wiki spaces with incremental page-token cursors, zero-Base64 AttachmentRef streaming, and user/department ACL mirroring.",
+    "zh-CN": "基于 ext/wire v2 协议的飞书/Lark 云文档与知识库 Tier C 连接器，支持增量游标同步、零 Base64 附件流与成员/部门级 ACL 权限镜像。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "app_id",
+      "app_secret"
+    ],
+    "properties": {
+      "app_id": {
+        "type": "string",
+        "title": "Feishu App ID",
+        "description": "Feishu/Lark enterprise self-built application App ID (cli_xxx)."
+      },
+      "app_secret": {
+        "type": "string",
+        "title": "Feishu App Secret",
+        "description": "Feishu/Lark application App Secret managed exclusively by the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "tenant_key": {
+        "type": "string",
+        "title": "Feishu Tenant Key",
+        "description": "Optional tenant_key used to align external open_id mappings with user_identities."
+      },
+      "api_base_url": {
+        "type": "string",
+        "default": "https://open.feishu.cn",
+        "title": "OpenAPI Base URL",
+        "description": "Feishu (https://open.feishu.cn) or Lark (https://open.larksuite.com) API base URL."
+      }
+    }
+  },
+  "provides": [
+    "cap.kb.connector/v1"
+  ],
+  "events": {
+    "emits": [
+      "resource.upserted",
+      "resource.deleted"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read"
+    ],
+    "egressDomains": [
+      "open.feishu.cn",
+      "open.larksuite.com"
+    ]
+  }
+}
