@@ -3,12 +3,10 @@ package main
 import (
 	"crypto/hmac"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,8 +15,8 @@ import (
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 )
 
-// Version is the semantic version of fdbase-channel-plugin; override via -ldflags "-X main.Version=0.3.0".
-var Version = "0.3.0"
+// Version is the semantic version of fdbase-channel-plugin; override via -ldflags "-X main.Version=0.8.0".
+var Version = "0.8.0"
 
 const (
 	// JSONRPCVersion is the wire protocol version for Reverse WebSocket communication.
@@ -198,6 +196,21 @@ func SignModeBWebhook(secret, timestamp string, body []byte) string {
 	return ModeBSignaturePrefix + hex.EncodeToString(mac.Sum(nil))
 }
 
+// withinReplayWindow checks |nowVal - tsVal| <= maxDelta using unsigned modular
+// arithmetic so extreme int64 values (e.g. math.MinInt64) can never overflow or lose precision.
+func withinReplayWindow(nowVal, tsVal, maxDelta int64) bool {
+	if maxDelta < 0 {
+		return false
+	}
+	var diff uint64
+	if tsVal > nowVal {
+		diff = uint64(tsVal) - uint64(nowVal)
+	} else {
+		diff = uint64(nowVal) - uint64(tsVal)
+	}
+	return diff <= uint64(maxDelta)
+}
+
 // VerifyModeBWebhook validates X-FDBase-Timestamp (within ±window) and X-FDBase-Signature ("sha256=<hex>").
 func VerifyModeBWebhook(secret, timestampHeader, sigHeader string, body []byte, now time.Time, window time.Duration) error {
 	if strings.TrimSpace(secret) == "" {
@@ -217,7 +230,7 @@ func VerifyModeBWebhook(secret, timestampHeader, sigHeader string, body []byte, 
 	if window <= 0 {
 		window = DefaultReplayWindow
 	}
-	if math.Abs(float64(now.UTC().Unix()-tsUnix)) > window.Seconds() {
+	if !withinReplayWindow(now.UTC().Unix(), tsUnix, int64(window/time.Second)) {
 		return errors.New("X-FDBase-Timestamp outside allowed replay window")
 	}
 	sig := strings.TrimSpace(sigHeader)
@@ -228,7 +241,7 @@ func VerifyModeBWebhook(secret, timestampHeader, sigHeader string, body []byte, 
 		return errors.New("X-FDBase-Signature must have sha256= prefix")
 	}
 	expected := SignModeBWebhook(secret, tsStr, body)
-	if subtle.ConstantTimeCompare([]byte(expected), []byte(sig)) != 1 {
+	if !hmac.Equal([]byte(expected), []byte(sig)) {
 		return errors.New("invalid X-FDBase-Signature HMAC digest")
 	}
 	return nil

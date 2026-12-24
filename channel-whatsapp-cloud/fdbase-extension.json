@@ -2,7 +2,7 @@
   "schemaVersion": "fdbase.ext/v1",
   "id": "fdbase.channel-whatsapp-cloud",
   "slug": "channel-whatsapp-cloud",
-  "version": "0.3.0",
+  "version": "0.8.0",
   "name": {
     "en": "WhatsApp Business Cloud Channel Plugin",
     "zh-CN": "WhatsApp Business Cloud 官方通道插件"

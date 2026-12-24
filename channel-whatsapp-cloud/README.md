@@ -13,16 +13,16 @@ Official compliant out-of-process **Tier C Sidecar** channel plugin implementing
 - **Callback Token Guard**: Strictly enforces `<= 32` bytes per `reply.id` (`callback_token`) across all interactive buttons and inbound callbacks.
 - **Inbound Parsing**: Parses official `whatsapp_business_account` webhook envelopes (`interactive.button_reply` / `interactive.list_reply` -> `CardAction`; `text` messages -> `InboundMessage`).
 - **Zero-Frontend Config**: All sensitive credentials (`access_token`, `app_secret`, `verify_token`) are annotated with `"x-secret": true`.
+- **Webhook Security**: Verifies Meta `hub.verify_token` GET challenges and `X-Hub-Signature-256` (`sha256=` HMAC-SHA256) using constant-time comparison, failing closed unless verified via Meta signature or Mode B HMAC (`--webhook-secret`).
 
 ## Quick Start (Reverse WebSocket Runtime)
 
 ```bash
-cd plugins
 go run ./cmd/fdbase-channel-plugin --server-url http://127.0.0.1:8080 --token "$FDBASE_PLUGIN_TOKEN" --adapter whatsapp-cloud
 ```
 
 ## Conformance Verification
 
 ```bash
-./server/bin/fdbase-conformance manifest plugins/channel-whatsapp-cloud/fdbase-extension.json
+fdbase-conformance manifest channel-whatsapp-cloud/fdbase-extension.json
 ```

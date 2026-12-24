@@ -39,7 +39,7 @@ func reserveLocalAddr(t *testing.T) string {
 func buildPluginBinaryForTest(t *testing.T) string {
 	t.Helper()
 	binPath := filepath.Join(t.TempDir(), "fdbase-channel-plugin")
-	cmd := exec.Command("go", "build", "-ldflags", "-X main.Version=0.3.0-e2e", "-o", binPath, ".")
+	cmd := exec.Command("go", "build", "-ldflags", "-X main.Version=0.8.0-e2e", "-o", binPath, ".")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fdbase-channel-plugin: %v\n%s", err, string(out))
@@ -307,7 +307,7 @@ func TestCrossProcess_RealBinary_AuthModes_4401_AllAdapters_Reconnect_AndSIGTERM
 
 			select {
 			case reg := <-cp.registerCh:
-				if reg.Slug != tc.slug || reg.Version != "0.3.0-e2e" {
+				if reg.Slug != tc.slug || reg.Version != "0.8.0-e2e" {
 					t.Fatalf("unexpected register: %+v", reg)
 				}
 			case <-time.After(5 * time.Second):

@@ -2,7 +2,7 @@
   "schemaVersion": "fdbase.ext/v1",
   "id": "fdbase.channel-dingtalk",
   "slug": "channel-dingtalk",
-  "version": "0.3.0",
+  "version": "0.8.0",
   "name": {
     "en": "DingTalk Channel Plugin",
     "zh-CN": "钉钉官方通道插件"
@@ -42,7 +42,9 @@
         "type": "string",
         "format": "uri",
         "title": "Custom Robot Webhook URL",
-        "description": "Optional DingTalk custom robot webhook URL (https://oapi.dingtalk.com/robot/send)."
+        "description": "Optional DingTalk custom robot webhook URL (https://oapi.dingtalk.com/robot/send).",
+        "writeOnly": true,
+        "x-secret": true
       },
       "robot_sign_secret": {
         "type": "string",
