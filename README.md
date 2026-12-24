@@ -1,0 +1,52 @@
+# FDBase Official Plugins (`github.com/fdbase/plugins`)
+
+Official out-of-process cloud code plugins (**ADR-0005 Species 1**) for [FDBase](https://github.com/fdbase/fdbase), built cleanly against the independent zero-dependency Go SDK [`github.com/fdbase/fdbase/server/pkg/extsdk`](https://github.com/fdbase/fdbase/tree/main/server/pkg/extsdk).
+
+## Included Plugins
+
+### IM Channel Sidecars (`cmd/fdbase-channel-plugin` + 7 Channel Manifests)
+Single static multi-channel sidecar binary (`fdbase-channel-plugin`) implementing `ext/wire` v2 (Reverse WebSocket & Streamable HTTP), interactive approval cards (`<= 32B` callback tokens), and webhook HMAC verification:
+- `channel-slack` — Slack (Events API + Block Kit)
+- `channel-telegram` — Telegram Bot API
+- `channel-dingtalk` — DingTalk Enterprise Bot
+- `channel-wechat-clawbot` — WeChat ClawBot
+- `channel-discord` — Discord Interactions
+- `channel-whatsapp-cloud` — WhatsApp Cloud API
+- `channel-teams` — Microsoft Teams Bot Framework
+
+### Enterprise KB Connectors (`cap.kb.connector/v1`)
+Tier C out-of-process sidecars with incremental sync cursors, zero-Base64 `AttachmentRef` streaming, Vault-managed `x-secret` credentials, strict `egressDomains` allowlists, and external ACL mirroring:
+- `ext-conn-feishu-docs` — Feishu / Lark Docs & Wiki
+- `ext-conn-notion` — Notion Pages & Databases
+- `ext-conn-confluence` — Atlassian Confluence Cloud / Data Center
+
+## Packaging & Delivery (ADR-0005)
+
+- **Tier 2 (Per-Arch Lightweight `.fdbpkg`, `<= 50 MiB`)**: Built per OS/Arch (`linux-amd64`, `linux-arm64`, `darwin-arm64`) via `scripts/package-tier2.sh` with deterministic `tar.gz` + `checksums.json` (never multi-arch fat bundles). Runs under UID `10002` (`no-new-privileges`) with automatic Wire Token injection—works cleanly even in zero-Docker deployments.
+- **Tier 3 (OCI Container Image)**: `ghcr.io/fdbase/channel-plugin:<version>` (static `CGO_ENABLED=0` binary on minimal `scratch` + CA certs, non-root UID `10002`).
+- **Independent Per-Plugin Tagging**: Release individual plugins with `<plugin-slug>/v<semver>` tags (for example `channel-bundle/v1.0.0`, `channel-slack/v1.0.0`, `ext-conn-feishu-docs/v1.0.0`).
+
+## Local Development & Verification
+
+```bash
+# Vet and run full race test suite against formal extsdk
+GOPROXY=https://proxy.golang.org,direct go vet ./...
+GOPROXY=https://proxy.golang.org,direct go test -race -count=1 ./...
+
+# Validate all plugin manifests & repository hygiene
+python3 scripts/validate_manifests.py
+
+# Package deterministic per-arch Tier 2 .fdbpkg bundles into dist/
+bash scripts/package-tier2.sh --plugins all --targets linux/amd64,linux/arm64,darwin/arm64 --version 0.8.0
+```
+
+## Related Repositories
+
+- Core Server & SDK: [`github.com/fdbase/fdbase`](https://github.com/fdbase/fdbase)
+- Cross-Platform Desktop & Rust Edge Daemon: [`github.com/fdbase/desktop`](https://github.com/fdbase/desktop)
+- Official Zero-Code Templates & Themes: [`github.com/fdbase/templates`](https://github.com/fdbase/templates)
+- Official Signed Registry Index: [`github.com/fdbase/registry`](https://github.com/fdbase/registry)
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE).

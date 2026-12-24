@@ -1,0 +1,138 @@
+name: Release Plugins (Tier 2 .fdbpkg & Tier 3 OCI)
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "*/v*"
+      - "*-v*"
+  workflow_dispatch:
+    inputs:
+      plugins:
+        description: "Comma-separated plugin slugs or 'all'"
+        required: true
+        default: "all"
+      version:
+        description: "Release version (without leading v)"
+        required: true
+        default: "0.8.0"
+      push_oci:
+        description: "Push ghcr.io/fdbase/channel-plugin OCI image"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  package-tier2:
+    name: Build Per-Arch Tier 2 .fdbpkg Bundles
+    runs-on: ubuntu-latest
+    env:
+      GOPROXY: https://proxy.golang.org,direct
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      plugins: ${{ steps.meta.outputs.plugins }}
+      should_push_oci: ${{ steps.meta.outputs.should_push_oci }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache-dependency-path: go.sum
+
+      - name: Resolve release target & version
+        id: meta
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "plugins=${{ inputs.plugins }}" >> "$GITHUB_OUTPUT"
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+            echo "should_push_oci=${{ inputs.push_oci }}" >> "$GITHUB_OUTPUT"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "${TAG}" == */v* ]]; then
+              SLUG="${TAG%/v*}"
+              VER="${TAG##*/v}"
+              echo "plugins=${SLUG}" >> "$GITHUB_OUTPUT"
+              echo "version=${VER}" >> "$GITHUB_OUTPUT"
+              if [[ "${SLUG}" == "channel-bundle" ]]; then
+                echo "should_push_oci=true" >> "$GITHUB_OUTPUT"
+              else
+                echo "should_push_oci=false" >> "$GITHUB_OUTPUT"
+              fi
+            else
+              VER="${TAG#v}"
+              echo "plugins=all" >> "$GITHUB_OUTPUT"
+              echo "version=${VER}" >> "$GITHUB_OUTPUT"
+              echo "should_push_oci=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Run test & manifest gate
+        run: |
+          CGO_ENABLED=0 go vet ./...
+          go test -race -count=1 ./...
+          python3 scripts/validate_manifests.py
+
+      - name: Package per-arch Tier 2 .fdbpkg (linux-amd64, linux-arm64, darwin-arm64)
+        run: |
+          bash scripts/package-tier2.sh \
+            --plugins "${{ steps.meta.outputs.plugins }}" \
+            --targets "linux/amd64,linux/arm64,darwin/arm64" \
+            --version "${{ steps.meta.outputs.version }}"
+
+      - name: Upload Tier 2 .fdbpkg artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fdbase-plugins-tier2-${{ steps.meta.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes
+
+  publish-oci:
+    name: Build & Push ghcr.io/fdbase/channel-plugin OCI
+    needs: package-tier2
+    if: needs.package-tier2.outputs.should_push_oci == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU & Buildx
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch channel-plugin image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VERSION=${{ needs.package-tier2.outputs.version }}
+          tags: |
+            ghcr.io/fdbase/channel-plugin:${{ needs.package-tier2.outputs.version }}
+            ghcr.io/fdbase/channel-plugin:latest

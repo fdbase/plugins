@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Validate all FDBase plugin manifests and repository hygiene."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import pathlib
+import re
+import sys
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+SECRET_FIELD_HINTS = (
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "private_key",
+    "access_key",
+)
+
+FORBIDDEN_PATTERNS = [
+    (re.compile(r"/Users/"), "local macOS path"),
+    (re.compile(r"realchendahuang/fdbase"), "stale personal module path"),
+    (re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"), "GitHub personal access token"),
+    (re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"), "API secret key"),
+]
+
+
+def validate_egress_domain(pattern: str) -> str | None:
+    p = pattern.strip().lower().rstrip(".")
+    if not p or p in ("*", "*.*"):
+        return f"egress domain {pattern!r} is too permissive"
+    if any(ch in p for ch in " /\\:@?#"):
+        return f"egress domain {pattern!r} must be a bare hostname or *.suffix"
+    check_host = p[2:] if p.startswith("*.") else p
+    if "*" in check_host or (p.startswith("*.") and "." not in check_host):
+        return f"invalid wildcard egress domain {pattern!r}"
+    try:
+        ipaddress.ip_address(check_host)
+        return f"egress domain {pattern!r} must not be a raw IP literal"
+    except ValueError:
+        pass
+    if check_host in ("localhost", "metadata.google.internal", "metadata.goog") or check_host.endswith(".localhost"):
+        return f"egress domain {pattern!r} targets forbidden local/metadata host"
+    return None
+
+
+def validate_manifest(path: pathlib.Path) -> list[str]:
+    errs: list[str] = []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"{path.relative_to(REPO_ROOT)}: invalid JSON: {exc}"]
+
+    rel = str(path.relative_to(REPO_ROOT))
+    schema_ver = data.get("schemaVersion", "")
+    if schema_ver not in ("fdbase.ext/v1", "fdbase.ext/v2"):
+        errs.append(f"{rel}: unsupported schemaVersion {schema_ver!r}")
+
+    for req in ("id", "slug", "version", "license"):
+        if not str(data.get(req, "")).strip():
+            errs.append(f"{rel}: missing required field {req!r}")
+
+    if data.get("license") != "Apache-2.0":
+        errs.append(f"{rel}: expected Apache-2.0 license, got {data.get('license')!r}")
+
+    for i18n_field in ("name", "description"):
+        obj = data.get(i18n_field)
+        if not isinstance(obj, dict) or not obj.get("en") or not obj.get("zh-CN"):
+            errs.append(f"{rel}: {i18n_field} must include both 'en' and 'zh-CN'")
+
+    runtime = data.get("runtime")
+    if not isinstance(runtime, dict) or runtime.get("tier") != "sidecar":
+        errs.append(f"{rel}: runtime.tier must be 'sidecar'")
+
+    props = (data.get("configSchema") or {}).get("properties") or {}
+    if isinstance(props, dict):
+        for field_name, field_def in props.items():
+            lower = field_name.lower()
+            if any(hint in lower for hint in SECRET_FIELD_HINTS):
+                if not isinstance(field_def, dict) or field_def.get("x-secret") is not True:
+                    errs.append(f"{rel}: secret-like configSchema field {field_name!r} must declare x-secret: true")
+
+    provides = data.get("provides") or []
+    if isinstance(provides, list) and "cap.kb.connector/v1" in provides:
+        egress = (data.get("permissions") or {}).get("egressDomains") or []
+        if not egress:
+            errs.append(f"{rel}: cap.kb.connector/v1 plugin must declare permissions.egressDomains")
+        for dom in egress:
+            d_err = validate_egress_domain(str(dom))
+            if d_err:
+                errs.append(f"{rel}: {d_err}")
+
+    return errs
+
+
+def scan_hygiene() -> list[str]:
+    errs: list[str] = []
+    skip_dirs = {".git", "dist", "bin"}
+    self_path = pathlib.Path(__file__).resolve()
+    for p in sorted(REPO_ROOT.rglob("*")):
+        if any(part in skip_dirs for part in p.parts) or not p.is_file():
+            continue
+        if p.resolve() == self_path:
+            continue
+        try:
+            text = p.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        for pat, label in FORBIDDEN_PATTERNS:
+            if pat.search(text):
+                errs.append(f"{p.relative_to(REPO_ROOT)}: matched forbidden {label}")
+    return errs
+
+
+def main() -> int:
+    manifests = sorted(REPO_ROOT.glob("*/fdbase-extension.json"))
+    if len(manifests) < 10:
+        print(f"ERROR: expected >= 10 plugin manifests, found {len(manifests)}", file=sys.stderr)
+        return 1
+
+    errors: list[str] = []
+    seen_slugs: set[str] = set()
+    for m in manifests:
+        errors.extend(validate_manifest(m))
+        try:
+            slug = json.loads(m.read_text(encoding="utf-8")).get("slug", "")
+            if slug in seen_slugs:
+                errors.append(f"duplicate plugin slug {slug!r}")
+            seen_slugs.add(slug)
+        except Exception:
+            pass
+
+    errors.extend(scan_hygiene())
+
+    if errors:
+        for e in errors:
+            print(f"FAIL: {e}", file=sys.stderr)
+        return 1
+
+    print(f"PLUGINS_MANIFEST_PASS: {len(manifests)} plugin manifests validated, 0 hygiene issues.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

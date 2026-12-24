@@ -1,0 +1,62 @@
+name: Plugins CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: plugins-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Go Vet, Race Tests, Static Build & Manifest Gate
+    runs-on: ubuntu-latest
+    env:
+      GOPROXY: https://proxy.golang.org,direct
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache-dependency-path: go.sum
+
+      - name: Ensure no local replace directives in go.mod
+        run: |
+          if grep -Eq '^[[:space:]]*replace[[:space:]]' go.mod; then
+            echo "ERROR: go.mod must not contain local replace directives" >&2
+            exit 1
+          fi
+
+      - name: Go vet & race test suite
+        run: |
+          CGO_ENABLED=0 go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Static build all official plugin binaries
+        run: |
+          mkdir -p bin
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/fdbase-channel-plugin ./cmd/fdbase-channel-plugin
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-feishu-docs ./ext-conn-feishu-docs
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-notion ./ext-conn-notion
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-confluence ./ext-conn-confluence
+
+      - name: Validate plugin manifests & hygiene
+        run: python3 scripts/validate_manifests.py
+
+      - name: Smoke-test deterministic Tier 2 .fdbpkg packaging
+        run: |
+          bash scripts/package-tier2.sh --plugins channel-bundle,ext-conn-feishu-docs --targets linux/amd64 --version 0.0.0-ci
+          cp dist/SHA256SUMS.txt /tmp/sums-run1.txt
+          rm -rf dist
+          bash scripts/package-tier2.sh --plugins channel-bundle,ext-conn-feishu-docs --targets linux/amd64 --version 0.0.0-ci
+          diff -u /tmp/sums-run1.txt dist/SHA256SUMS.txt

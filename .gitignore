@@ -1,0 +1,6 @@
+dist/
+bin/
+*.fdbpkg
+.env
+.env.*
+.DS_Store
