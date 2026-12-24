@@ -2,7 +2,7 @@
   "schemaVersion": "fdbase.ext/v2",
   "id": "fdbase.ext-conn-notion",
   "slug": "ext-conn-notion",
-  "version": "1.0.0",
+  "version": "0.8.0",
   "name": {
     "en": "Notion Pages & Databases Connector",
     "zh-CN": "Notion 页面与数据库知识库连接器"

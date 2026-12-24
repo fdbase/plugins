@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log/slog"
 	"os"
@@ -9,6 +10,9 @@ import (
 	"syscall"
 	"time"
 )
+
+// Version is injected at release build time via -ldflags "-X main.Version=...".
+var Version = "0.8.0"
 
 func main() {
 	var (
@@ -23,6 +27,7 @@ func main() {
 
 	conn, err := NewConnector(Config{
 		Slug:              defaultConfluenceSlug,
+		Version:           Version,
 		Transport:         *transport,
 		Endpoint:          *endpoint,
 		SocketPath:        *sockPath,
@@ -31,14 +36,15 @@ func main() {
 		HeartbeatInterval: *heartbeat,
 	})
 	if err != nil {
-		slog.Error("init confluence connector failed", "error", err)
+		slog.Error("init confluence connector failed", "error", scrubSecrets(err.Error(), *token))
 		os.Exit(1)
 	}
+	defer conn.Close()
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := conn.Run(ctx); err != nil {
-		slog.Error("confluence connector exited with error", "error", err)
+	if err := conn.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		slog.Error("confluence connector exited with error", "error", scrubSecrets(err.Error(), *token))
 		os.Exit(1)
 	}
 }

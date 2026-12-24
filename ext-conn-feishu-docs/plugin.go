@@ -74,14 +74,7 @@ func NewConnector(cfg Config) (*Connector, error) {
 	if cfg.HeartbeatInterval == 0 {
 		cfg.HeartbeatInterval = 15 * time.Second
 	}
-	hc := cfg.HTTPClient
-	if hc == nil {
-		hc = &http.Client{Timeout: 20 * time.Second, CheckRedirect: rejectCrossOriginRedirect}
-	} else if hc.CheckRedirect == nil {
-		cp := *hc
-		cp.CheckRedirect = rejectCrossOriginRedirect
-		hc = &cp
-	}
+	hc := newHardenedHTTPClient(cfg.AllowCustomBase, m.Permissions.EgressDomains, cfg.HTTPClient)
 
 	mCopy := *m
 	mCopy.Slug = cfg.Slug
@@ -139,8 +132,22 @@ func NewConnector(cfg Config) (*Connector, error) {
 	return c, nil
 }
 
-// Run starts the ext/wire v2 sidecar session.
-func (c *Connector) Run(ctx context.Context) error { return c.client.Run(ctx) }
+// Run starts the ext/wire v2 sidecar session and cleans up idle HTTP connections on exit.
+func (c *Connector) Run(ctx context.Context) error {
+	defer c.Close()
+	err := c.client.Run(ctx)
+	if err != nil && ctx != nil && ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
+// Close releases idle outbound HTTP connections.
+func (c *Connector) Close() {
+	if c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+}
 
 // Ready returns a channel closed once plugin.register succeeds.
 func (c *Connector) Ready() <-chan struct{} { return c.client.Ready() }
@@ -159,7 +166,7 @@ func (c *Connector) executeTool(ctx context.Context, inv extsdk.ToolInvocation) 
 		var in extsdk.ConnectorHealthProbeInput
 		if len(inv.Arguments) > 0 {
 			if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-				return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: err.Error()}
+				return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
 			}
 		}
 		out := c.probeHealth(ctx, in)
@@ -169,14 +176,15 @@ func (c *Connector) executeTool(ctx context.Context, inv extsdk.ToolInvocation) 
 	case extsdk.ToolConnectorSyncDelta:
 		var in extsdk.ConnectorSyncDeltaInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: err.Error()}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
 		}
 		if err := in.Validate(); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: err.Error()}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
 		}
 		out, err := c.syncDelta(ctx, in)
 		if err != nil {
-			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+			secrets := collectSecretValues(in.Secrets)
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), secrets...), IsError: true}, nil
 		}
 		raw, _ := json.Marshal(out)
 		return &extsdk.ToolResult{Data: raw}, nil
@@ -184,7 +192,7 @@ func (c *Connector) executeTool(ctx context.Context, inv extsdk.ToolInvocation) 
 	case extsdk.ToolConnectorResolveACL:
 		var in extsdk.ConnectorResolveACLInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: err.Error()}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
 		}
 		out := c.resolveACL(in)
 		raw, _ := json.Marshal(out)
@@ -200,88 +208,136 @@ func (c *Connector) resolveBaseURL(cfg map[string]any) (string, error) {
 	if raw, ok := cfg["api_base_url"].(string); ok && strings.TrimSpace(raw) != "" {
 		base = strings.TrimSpace(raw)
 	}
-	base = strings.TrimRight(base, "/")
-	u, err := url.Parse(base)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return "", fmt.Errorf("invalid feishu api_base_url %q", base)
-	}
-	if !c.cfg.AllowCustomBase && !extsdk.MatchEgressHost(u.Hostname(), c.manifest.Permissions.EgressDomains) {
-		return "", fmt.Errorf("feishu api_base_url host %q violates egressDomains %v", u.Hostname(), c.manifest.Permissions.EgressDomains)
-	}
-	return base, nil
+	return validateBaseURL(base, c.cfg.AllowCustomBase, c.manifest.Permissions.EgressDomains, "feishu api_base_url")
 }
 
-func (c *Connector) fetchTenantAccessToken(ctx context.Context, baseURL string, cfg map[string]any, secrets map[string]string) (token string, reauth bool, err error) {
+type feishuTokenResult struct {
+	Token              string
+	ReauthRequired     bool
+	RateLimited        bool
+	RateLimitRemaining int
+	RateLimitResetAt   *time.Time
+}
+
+func (c *Connector) fetchTenantAccessToken(ctx context.Context, baseURL string, cfg map[string]any, secrets map[string]string, retryOn429 bool) (feishuTokenResult, error) {
 	appID, _ := cfg["app_id"].(string)
 	if strings.TrimSpace(appID) == "" {
 		appID = secrets["app_id"]
 	}
 	appSecret := strings.TrimSpace(secrets["app_secret"])
 	if strings.TrimSpace(appID) == "" || appSecret == "" {
-		return "", true, errors.New("feishu app_id and app_secret are required")
+		return feishuTokenResult{ReauthRequired: true}, errors.New("feishu app_id and app_secret are required")
 	}
 
-	body, _ := json.Marshal(map[string]string{
+	secretVals := collectSecretValues(secrets, appSecret)
+	body, err := json.Marshal(map[string]string{
 		"app_id":     strings.TrimSpace(appID),
 		"app_secret": appSecret,
 	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/open-apis/auth/v3/tenant_access_token/internal", bytes.NewReader(body))
 	if err != nil {
-		return "", false, err
+		return feishuTokenResult{}, errors.New("failed to encode feishu token request")
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.httpClient.Do(req)
+
+	makeReq := func() (*http.Request, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/open-apis/auth/v3/tenant_access_token/internal", bytes.NewReader(body))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	}
+
+	var resp *http.Response
+	if retryOn429 {
+		resp, err = doWithRateLimitRetry(ctx, c.httpClient, makeReq, secretVals...)
+	} else {
+		var req *http.Request
+		req, err = makeReq()
+		if err == nil {
+			resp, err = c.httpClient.Do(req)
+		}
+	}
 	if err != nil {
-		return "", false, err
+		return feishuTokenResult{}, errors.New(scrubSecrets(err.Error(), secretVals...))
 	}
 	defer resp.Body.Close()
 
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxFeishuRespBytes))
+	now := time.Now().UTC()
+	remaining, resetAt := parseRateLimitHeaders(resp.Header, now, 100)
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return feishuTokenResult{
+			RateLimited:        true,
+			RateLimitRemaining: 0,
+			RateLimitResetAt:   resetAt,
+		}, errors.New("feishu token endpoint rate limited (HTTP 429)")
+	}
+
+	raw, readErr := readBoundedBody(resp.Body, maxFeishuRespBytes)
+	if readErr != nil {
+		return feishuTokenResult{}, errors.New(scrubSecrets(readErr.Error(), secretVals...))
+	}
+
 	var parsed struct {
 		Code              int    `json:"code"`
 		Msg               string `json:"msg"`
 		TenantAccessToken string `json:"tenant_access_token"`
 	}
 	_ = json.Unmarshal(raw, &parsed)
+	if parsed.TenantAccessToken != "" {
+		secretVals = append(secretVals, parsed.TenantAccessToken)
+	}
+	safeMsg := scrubSecrets(parsed.Msg, secretVals...)
+
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
 		parsed.Code == 10003 || parsed.Code == 10014 || parsed.Code == 99991663 || parsed.Code == 99991664 {
-		return "", true, fmt.Errorf("feishu authentication failed (code=%d): %s", parsed.Code, parsed.Msg)
+		return feishuTokenResult{ReauthRequired: true}, fmt.Errorf("feishu authentication failed (code=%d): %s", parsed.Code, safeMsg)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || parsed.Code != 0 || strings.TrimSpace(parsed.TenantAccessToken) == "" {
-		return "", false, fmt.Errorf("feishu token endpoint returned status=%d code=%d msg=%s", resp.StatusCode, parsed.Code, parsed.Msg)
+		return feishuTokenResult{}, fmt.Errorf("feishu token endpoint returned status=%d code=%d msg=%s", resp.StatusCode, parsed.Code, safeMsg)
 	}
-	return parsed.TenantAccessToken, false, nil
+	return feishuTokenResult{
+		Token:              parsed.TenantAccessToken,
+		RateLimitRemaining: remaining,
+		RateLimitResetAt:   resetAt,
+	}, nil
 }
 
 func (c *Connector) probeHealth(ctx context.Context, in extsdk.ConnectorHealthProbeInput) extsdk.ConnectorHealthProbeOutput {
 	now := time.Now().UTC()
+	secretVals := collectSecretValues(in.Secrets)
+
 	baseURL, err := c.resolveBaseURL(in.Config)
 	if err != nil {
 		return extsdk.ConnectorHealthProbeOutput{
 			OK:        false,
 			Status:    extsdk.ConnectorStatusError,
-			Message:   err.Error(),
+			Message:   scrubSecrets(err.Error(), secretVals...),
 			CheckedAt: now,
 		}
 	}
-	_, reauth, err := c.fetchTenantAccessToken(ctx, baseURL, in.Config, in.Secrets)
+	tokRes, err := c.fetchTenantAccessToken(ctx, baseURL, in.Config, in.Secrets, false)
 	if err != nil {
 		st := extsdk.ConnectorStatusError
-		if reauth {
+		if tokRes.ReauthRequired {
 			st = extsdk.ConnectorStatusReauthRequired
 		}
 		return extsdk.ConnectorHealthProbeOutput{
-			OK:             false,
-			Status:         st,
-			ReauthRequired: reauth,
-			Message:        err.Error(),
-			CheckedAt:      now,
+			OK:                 false,
+			Status:             st,
+			ReauthRequired:     tokRes.ReauthRequired,
+			RateLimitRemaining: tokRes.RateLimitRemaining,
+			RateLimitResetAt:   tokRes.RateLimitResetAt,
+			Message:            scrubSecrets(err.Error(), secretVals...),
+			CheckedAt:          now,
 		}
 	}
 	return extsdk.ConnectorHealthProbeOutput{
 		OK:                 true,
 		Status:             extsdk.ConnectorStatusReady,
-		RateLimitRemaining: 100,
+		RateLimitRemaining: tokRes.RateLimitRemaining,
+		RateLimitResetAt:   tokRes.RateLimitResetAt,
 		WebhookActive:      true,
 		Message:            "feishu tenant token valid",
 		CheckedAt:          now,
@@ -308,23 +364,31 @@ type feishuWikiNode struct {
 }
 
 func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaInput) (*extsdk.ConnectorSyncDeltaOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	secretVals := collectSecretValues(in.Secrets)
+
 	baseURL, err := c.resolveBaseURL(in.Config)
 	if err != nil {
-		return nil, err
+		return nil, errors.New(scrubSecrets(err.Error(), secretVals...))
 	}
-	token, _, err := c.fetchTenantAccessToken(ctx, baseURL, in.Config, in.Secrets)
+	tokRes, err := c.fetchTenantAccessToken(ctx, baseURL, in.Config, in.Secrets, true)
 	if err != nil {
-		return nil, err
+		return nil, errors.New(scrubSecrets(err.Error(), secretVals...))
 	}
+	token := tokRes.Token
+	secretVals = append(secretVals, token)
 
 	limit := in.Limit
 	if limit <= 0 || limit > 50 {
 		limit = 50
 	}
+	prevCursor := strings.TrimSpace(in.Cursor)
 	q := url.Values{}
 	q.Set("page_size", strconv.Itoa(limit))
-	if strings.TrimSpace(in.Cursor) != "" {
-		q.Set("page_token", strings.TrimSpace(in.Cursor))
+	if prevCursor != "" {
+		q.Set("page_token", prevCursor)
 	}
 
 	nodesURL := fmt.Sprintf("%s/open-apis/wiki/v2/spaces/%s/nodes?%s", baseURL, url.PathEscape(in.RootRef), q.Encode())
@@ -337,20 +401,30 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 			HasMore   bool             `json:"has_more"`
 		} `json:"data"`
 	}
-	if err := c.getJSON(ctx, nodesURL, token, &nodesResp); err != nil {
+	if err := c.getJSON(ctx, nodesURL, token, &nodesResp, secretVals...); err != nil {
 		return nil, err
 	}
 	if nodesResp.Code != 0 {
-		return nil, fmt.Errorf("feishu wiki nodes error code=%d: %s", nodesResp.Code, nodesResp.Msg)
+		return nil, fmt.Errorf("feishu wiki nodes error code=%d: %s", nodesResp.Code, scrubSecrets(nodesResp.Msg, secretVals...))
+	}
+
+	nextCursor := strings.TrimSpace(nodesResp.Data.PageToken)
+	hasMore := nodesResp.Data.HasMore
+	if hasMore && (nextCursor == "" || nextCursor == prevCursor) {
+		hasMore = false
+		nextCursor = ""
 	}
 
 	out := &extsdk.ConnectorSyncDeltaOutput{
 		Items:      make([]extsdk.ExternalDocDelta, 0, len(nodesResp.Data.Items)),
-		NextCursor: nodesResp.Data.PageToken,
-		HasMore:    nodesResp.Data.HasMore,
+		NextCursor: nextCursor,
+		HasMore:    hasMore,
 	}
 
 	for _, node := range nodesResp.Data.Items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		docID := strings.TrimSpace(node.ObjToken)
 		if docID == "" {
 			docID = strings.TrimSpace(node.NodeToken)
@@ -363,11 +437,11 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 			continue
 		}
 
-		contentMD, err := c.fetchDocMarkdown(ctx, baseURL, token, docID)
+		contentMD, err := c.fetchDocMarkdown(ctx, baseURL, token, docID, secretVals...)
 		if err != nil {
 			return nil, err
 		}
-		aclPrincipals, err := c.fetchDocACLPrincipals(ctx, baseURL, token, docID, node.ObjType)
+		aclPrincipals, err := c.fetchDocACLPrincipals(ctx, baseURL, token, docID, node.ObjType, secretVals...)
 		if err != nil {
 			return nil, err
 		}
@@ -378,25 +452,32 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 			if streamURL == "" && mf.FileToken != "" {
 				streamURL = fmt.Sprintf("%s/open-apis/drive/v1/medias/%s/download", baseURL, url.PathEscape(mf.FileToken))
 			}
-			if streamURL == "" {
+			cleanURL, ok := sanitizeAttachmentURL(streamURL, baseURL, c.cfg.AllowCustomBase, c.manifest.Permissions.EgressDomains)
+			if !ok {
 				continue
 			}
+			sizeBytes := mf.SizeBytes
+			if sizeBytes < 0 {
+				sizeBytes = 0
+			}
 			attachments = append(attachments, extsdk.ConnectorAttachmentRef{
-				StreamURL: streamURL,
-				Filename:  mf.Name,
+				StreamURL: cleanURL,
+				Filename:  sanitizeAttachmentFilename(mf.Name),
 				MimeType:  mf.MimeType,
-				SizeBytes: mf.SizeBytes,
+				SizeBytes: sizeBytes,
 			})
 		}
 
 		relPath := strings.TrimSpace(node.RelPath)
-		if relPath == "" {
+		if relPath == "" || strings.Contains(relPath, "..") || strings.ContainsRune(relPath, '\\') || strings.ContainsRune(relPath, 0) {
 			relPath = sanitizeDocPath(node.Title, docID)
 		}
-		extURL := strings.TrimSpace(node.URL)
-		if extURL == "" {
-			extURL = baseURL + "/wiki/" + url.PathEscape(node.NodeToken)
+		fallbackURL := ""
+		if strings.TrimSpace(node.NodeToken) != "" {
+			fallbackURL = baseURL + "/wiki/" + url.PathEscape(node.NodeToken)
 		}
+		extURL := sanitizeExternalURL(node.URL, fallbackURL, baseURL, c.cfg.AllowCustomBase)
+
 		updatedAt := time.Now().UTC()
 		if parsed, err := time.Parse(time.RFC3339, node.UpdatedAt); err == nil {
 			updatedAt = parsed
@@ -423,27 +504,32 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 	return out, nil
 }
 
-func (c *Connector) fetchDocMarkdown(ctx context.Context, baseURL, token, docID string) (string, error) {
+func (c *Connector) fetchDocMarkdown(ctx context.Context, baseURL, token, docID string, secrets ...string) (string, error) {
 	u := fmt.Sprintf("%s/open-apis/docx/v1/documents/%s/raw_content", baseURL, url.PathEscape(docID))
 	var resp struct {
-		Code int `json:"code"`
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
 		Data struct {
 			Content string `json:"content"`
 		} `json:"data"`
 	}
-	if err := c.getJSON(ctx, u, token, &resp); err != nil {
+	if err := c.getJSON(ctx, u, token, &resp, secrets...); err != nil {
 		return "", err
+	}
+	if resp.Code != 0 {
+		return "", fmt.Errorf("feishu doc content error code=%d: %s", resp.Code, scrubSecrets(resp.Msg, secrets...))
 	}
 	return resp.Data.Content, nil
 }
 
-func (c *Connector) fetchDocACLPrincipals(ctx context.Context, baseURL, token, docID, objType string) ([]string, error) {
+func (c *Connector) fetchDocACLPrincipals(ctx context.Context, baseURL, token, docID, objType string, secrets ...string) ([]string, error) {
 	if strings.TrimSpace(objType) == "" {
 		objType = "docx"
 	}
 	u := fmt.Sprintf("%s/open-apis/drive/v1/permissions/%s/members?type=%s", baseURL, url.PathEscape(docID), url.QueryEscape(objType))
 	var resp struct {
-		Code int `json:"code"`
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
 		Data struct {
 			Items []struct {
 				MemberType string `json:"member_type"` // "openid" | "userid" | "opendepartmentid" | "email"
@@ -451,8 +537,11 @@ func (c *Connector) fetchDocACLPrincipals(ctx context.Context, baseURL, token, d
 			} `json:"items"`
 		} `json:"data"`
 	}
-	if err := c.getJSON(ctx, u, token, &resp); err != nil {
+	if err := c.getJSON(ctx, u, token, &resp, secrets...); err != nil {
 		return nil, err
+	}
+	if resp.Code != 0 {
+		return nil, fmt.Errorf("feishu doc permissions error code=%d: %s", resp.Code, scrubSecrets(resp.Msg, secrets...))
 	}
 	out := make([]string, 0, len(resp.Data.Items))
 	for _, m := range resp.Data.Items {
@@ -481,6 +570,9 @@ func (c *Connector) resolveACL(in extsdk.ConnectorResolveACLInput) *extsdk.Conne
 		p := strings.TrimSpace(raw)
 		if strings.HasPrefix(p, extsdk.PrincipalPrefixExtUser+"feishu:") {
 			extID := strings.TrimPrefix(p, extsdk.PrincipalPrefixExtUser+"feishu:")
+			if extID == "" {
+				continue
+			}
 			mappings = append(mappings, extsdk.ExternalACLSubjectMapping{
 				ExternalPrincipal: p,
 				SubjectType:       "user",
@@ -490,12 +582,28 @@ func (c *Connector) resolveACL(in extsdk.ConnectorResolveACLInput) *extsdk.Conne
 			})
 		} else if strings.HasPrefix(p, extsdk.PrincipalPrefixExtDept+"feishu:") {
 			extID := strings.TrimPrefix(p, extsdk.PrincipalPrefixExtDept+"feishu:")
+			if extID == "" {
+				continue
+			}
 			mappings = append(mappings, extsdk.ExternalACLSubjectMapping{
 				ExternalPrincipal: p,
 				SubjectType:       "department",
 				Provider:          "feishu",
 				TenantKey:         tenantKey,
 				ExternalID:        extID,
+			})
+		} else if strings.HasPrefix(p, extsdk.PrincipalPrefixEmail) {
+			em := strings.ToLower(strings.TrimPrefix(p, extsdk.PrincipalPrefixEmail))
+			if em == "" {
+				continue
+			}
+			mappings = append(mappings, extsdk.ExternalACLSubjectMapping{
+				ExternalPrincipal: p,
+				SubjectType:       "user",
+				Provider:          "feishu",
+				TenantKey:         tenantKey,
+				ExternalID:        em,
+				Email:             em,
 			})
 		}
 	}
@@ -521,46 +629,47 @@ func (c *Connector) handleResolve(_ context.Context, _ extsdk.Principal, rawURI 
 	}, nil
 }
 
-func (c *Connector) getJSON(ctx context.Context, targetURL, bearerToken string, dst any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return err
+func (c *Connector) getJSON(ctx context.Context, targetURL, bearerToken string, dst any, secrets ...string) error {
+	allSecrets := append([]string{bearerToken}, secrets...)
+	makeReq := func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+bearerToken)
+		return req, nil
 	}
-	req.Header.Set("Authorization", "Bearer "+bearerToken)
-	resp, err := c.httpClient.Do(req)
+	resp, err := doWithRateLimitRetry(ctx, c.httpClient, makeReq, allSecrets...)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxFeishuRespBytes))
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return errors.New("feishu openapi HTTP 429 rate limited")
+	}
+
+	raw, err := readBoundedBody(resp.Body, maxFeishuRespBytes)
 	if err != nil {
-		return err
+		return errors.New(scrubSecrets(err.Error(), allSecrets...))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("feishu openapi HTTP %d", resp.StatusCode)
 	}
-	return json.Unmarshal(raw, dst)
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return fmt.Errorf("decode feishu openapi response: %s", scrubSecrets(err.Error(), allSecrets...))
+	}
+	return nil
 }
 
 func sanitizeDocPath(title, fallback string) string {
-	clean := strings.TrimSpace(title)
-	clean = strings.ReplaceAll(clean, "/", "-")
-	clean = strings.ReplaceAll(clean, "\\", "-")
-	clean = strings.ReplaceAll(clean, "..", "-")
+	clean := sanitizePathSegment(title)
 	if clean == "" {
-		clean = fallback
+		clean = sanitizePathSegment(fallback)
+	}
+	if clean == "" {
+		clean = "doc"
 	}
 	return clean + ".md"
-}
-
-func rejectCrossOriginRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= 5 {
-		return fmt.Errorf("stopped after %d redirects", len(via))
-	}
-	if len(via) > 0 && via[0].URL != nil && req.URL != nil {
-		if !strings.EqualFold(via[0].URL.Scheme, req.URL.Scheme) || !strings.EqualFold(via[0].URL.Host, req.URL.Host) {
-			return fmt.Errorf("refusing cross-origin redirect from %s to %s", via[0].URL.Host, req.URL.Host)
-		}
-	}
-	return nil
 }

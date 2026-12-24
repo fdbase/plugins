@@ -72,14 +72,7 @@ func NewConnector(cfg Config) (*Connector, error) {
 	if cfg.HeartbeatInterval == 0 {
 		cfg.HeartbeatInterval = 15 * time.Second
 	}
-	hc := cfg.HTTPClient
-	if hc == nil {
-		hc = &http.Client{Timeout: 20 * time.Second, CheckRedirect: rejectCrossOriginRedirect}
-	} else if hc.CheckRedirect == nil {
-		cp := *hc
-		cp.CheckRedirect = rejectCrossOriginRedirect
-		hc = &cp
-	}
+	hc := newHardenedHTTPClient(cfg.AllowCustomBase, m.Permissions.EgressDomains, cfg.HTTPClient)
 
 	mCopy := *m
 	mCopy.Slug = cfg.Slug
@@ -137,7 +130,23 @@ func NewConnector(cfg Config) (*Connector, error) {
 	return c, nil
 }
 
-func (c *Connector) Run(ctx context.Context) error  { return c.client.Run(ctx) }
+// Run starts the ext/wire v2 sidecar session and releases idle HTTP connections on exit.
+func (c *Connector) Run(ctx context.Context) error {
+	defer c.Close()
+	err := c.client.Run(ctx)
+	if err != nil && ctx != nil && ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
+// Close releases idle outbound HTTP connections.
+func (c *Connector) Close() {
+	if c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+}
+
 func (c *Connector) Ready() <-chan struct{}         { return c.client.Ready() }
 func (c *Connector) ManifestV2() *extsdk.ManifestV2 { return c.manifest }
 
@@ -151,7 +160,7 @@ func (c *Connector) executeTool(ctx context.Context, inv extsdk.ToolInvocation) 
 		var in extsdk.ConnectorHealthProbeInput
 		if len(inv.Arguments) > 0 {
 			if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-				return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: err.Error()}
+				return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
 			}
 		}
 		out := c.probeHealth(ctx, in)
@@ -161,14 +170,15 @@ func (c *Connector) executeTool(ctx context.Context, inv extsdk.ToolInvocation) 
 	case extsdk.ToolConnectorSyncDelta:
 		var in extsdk.ConnectorSyncDeltaInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: err.Error()}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
 		}
 		if err := in.Validate(); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: err.Error()}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
 		}
 		out, err := c.syncDelta(ctx, in)
 		if err != nil {
-			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+			secrets := collectSecretValues(in.Secrets)
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), secrets...), IsError: true}, nil
 		}
 		raw, _ := json.Marshal(out)
 		return &extsdk.ToolResult{Data: raw}, nil
@@ -176,7 +186,7 @@ func (c *Connector) executeTool(ctx context.Context, inv extsdk.ToolInvocation) 
 	case extsdk.ToolConnectorResolveACL:
 		var in extsdk.ConnectorResolveACLInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: err.Error()}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
 		}
 		out := c.resolveACL(in)
 		raw, _ := json.Marshal(out)
@@ -192,15 +202,7 @@ func (c *Connector) resolveBaseURL(cfg map[string]any) (string, error) {
 	if raw, ok := cfg["base_url"].(string); ok && strings.TrimSpace(raw) != "" {
 		base = strings.TrimSpace(raw)
 	}
-	base = strings.TrimRight(base, "/")
-	u, err := url.Parse(base)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return "", fmt.Errorf("invalid confluence base_url %q", base)
-	}
-	if !c.cfg.AllowCustomBase && !extsdk.MatchEgressHost(u.Hostname(), c.manifest.Permissions.EgressDomains) {
-		return "", fmt.Errorf("confluence base_url host %q violates egressDomains", u.Hostname())
-	}
-	return base, nil
+	return validateBaseURL(base, c.cfg.AllowCustomBase, c.manifest.Permissions.EgressDomains, "confluence base_url")
 }
 
 func confluenceAuthHeader(cfg map[string]any, secrets map[string]string) (string, error) {
@@ -222,9 +224,11 @@ func confluenceAuthHeader(cfg map[string]any, secrets map[string]string) (string
 
 func (c *Connector) probeHealth(ctx context.Context, in extsdk.ConnectorHealthProbeInput) extsdk.ConnectorHealthProbeOutput {
 	now := time.Now().UTC()
+	secretVals := collectSecretValues(in.Secrets)
+
 	baseURL, err := c.resolveBaseURL(in.Config)
 	if err != nil {
-		return extsdk.ConnectorHealthProbeOutput{OK: false, Status: extsdk.ConnectorStatusError, Message: err.Error(), CheckedAt: now}
+		return extsdk.ConnectorHealthProbeOutput{OK: false, Status: extsdk.ConnectorStatusError, Message: scrubSecrets(err.Error(), secretVals...), CheckedAt: now}
 	}
 	authHdr, err := confluenceAuthHeader(in.Config, in.Secrets)
 	if err != nil {
@@ -232,19 +236,25 @@ func (c *Connector) probeHealth(ctx context.Context, in extsdk.ConnectorHealthPr
 			OK:             false,
 			Status:         extsdk.ConnectorStatusReauthRequired,
 			ReauthRequired: true,
-			Message:        err.Error(),
+			Message:        scrubSecrets(err.Error(), secretVals...),
 			CheckedAt:      now,
 		}
 	}
+	secretVals = append(secretVals, authHdr)
 
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/rest/api/user/current", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/rest/api/user/current", nil)
+	if err != nil {
+		return extsdk.ConnectorHealthProbeOutput{OK: false, Status: extsdk.ConnectorStatusError, Message: scrubSecrets(err.Error(), secretVals...), CheckedAt: now}
+	}
 	req.Header.Set("Authorization", authHdr)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return extsdk.ConnectorHealthProbeOutput{OK: false, Status: extsdk.ConnectorStatusError, Message: err.Error(), CheckedAt: now}
+		return extsdk.ConnectorHealthProbeOutput{OK: false, Status: extsdk.ConnectorStatusError, Message: scrubSecrets(err.Error(), secretVals...), CheckedAt: now}
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+
+	remaining, resetAt := parseRateLimitHeaders(resp.Header, now, 100)
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return extsdk.ConnectorHealthProbeOutput{
@@ -253,6 +263,16 @@ func (c *Connector) probeHealth(ctx context.Context, in extsdk.ConnectorHealthPr
 			ReauthRequired: true,
 			Message:        fmt.Sprintf("confluence credentials rejected (HTTP %d)", resp.StatusCode),
 			CheckedAt:      now,
+		}
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return extsdk.ConnectorHealthProbeOutput{
+			OK:                 false,
+			Status:             extsdk.ConnectorStatusError,
+			RateLimitRemaining: 0,
+			RateLimitResetAt:   resetAt,
+			Message:            "confluence api rate limited (HTTP 429)",
+			CheckedAt:          now,
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -266,7 +286,8 @@ func (c *Connector) probeHealth(ctx context.Context, in extsdk.ConnectorHealthPr
 	return extsdk.ConnectorHealthProbeOutput{
 		OK:                 true,
 		Status:             extsdk.ConnectorStatusReady,
-		RateLimitRemaining: 100,
+		RateLimitRemaining: remaining,
+		RateLimitResetAt:   resetAt,
 		Message:            "confluence credentials valid",
 		CheckedAt:          now,
 	}
@@ -327,27 +348,49 @@ type confluenceContent struct {
 	} `json:"children"`
 }
 
+func sanitizeCQLValue(raw string) string {
+	s := strings.TrimSpace(raw)
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || r == '"' || r == '\'' || r == '\\' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaInput) (*extsdk.ConnectorSyncDeltaOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	secretVals := collectSecretValues(in.Secrets)
+
 	baseURL, err := c.resolveBaseURL(in.Config)
 	if err != nil {
-		return nil, err
+		return nil, errors.New(scrubSecrets(err.Error(), secretVals...))
 	}
 	authHdr, err := confluenceAuthHeader(in.Config, in.Secrets)
 	if err != nil {
-		return nil, err
+		return nil, errors.New(scrubSecrets(err.Error(), secretVals...))
 	}
+	secretVals = append(secretVals, authHdr)
 
 	limit := in.Limit
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
 
-	// Build incremental CQL query using cursor timestamp ("YYYY-MM-DD HH:MM") or start offset.
-	spaceKey := strings.ReplaceAll(strings.TrimSpace(in.RootRef), `"`, "")
+	// Build incremental CQL query using strictly sanitized space key and cursor timestamp.
+	spaceKey := sanitizeCQLValue(in.RootRef)
+	if spaceKey == "" {
+		return nil, errors.New("confluence space root_ref is invalid after sanitization")
+	}
+	prevCursor := sanitizeCQLValue(in.Cursor)
 	cql := fmt.Sprintf(`space = "%s" AND type = page`, spaceKey)
-	if cur := strings.TrimSpace(in.Cursor); cur != "" {
-		safeCur := strings.ReplaceAll(cur, `"`, "")
-		cql += fmt.Sprintf(` AND lastModified >= "%s"`, safeCur)
+	if prevCursor != "" {
+		cql += fmt.Sprintf(` AND lastModified >= "%s"`, prevCursor)
 	}
 	cql += " ORDER BY lastModified ASC"
 
@@ -365,7 +408,7 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 			Next string `json:"next"`
 		} `json:"_links"`
 	}
-	if err := c.getJSON(ctx, reqURL, authHdr, &searchResp); err != nil {
+	if err := c.getJSON(ctx, reqURL, authHdr, &searchResp, secretVals...); err != nil {
 		return nil, err
 	}
 
@@ -376,6 +419,9 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 
 	var latestCursor string
 	for _, page := range searchResp.Results {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		id := strings.TrimSpace(page.ID)
 		if id == "" {
 			continue
@@ -411,26 +457,23 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 
 		var attachments []extsdk.ConnectorAttachmentRef
 		for _, att := range page.Children.Attachment.Results {
-			dl := strings.TrimSpace(att.Links.Download)
-			if dl == "" {
+			cleanURL, ok := sanitizeAttachmentURL(att.Links.Download, baseURL, c.cfg.AllowCustomBase, c.manifest.Permissions.EgressDomains)
+			if !ok {
 				continue
 			}
-			streamURL := dl
-			if strings.HasPrefix(dl, "/") {
-				streamURL = baseURL + dl
+			sizeBytes := att.Extensions.FileSize
+			if sizeBytes < 0 {
+				sizeBytes = 0
 			}
 			attachments = append(attachments, extsdk.ConnectorAttachmentRef{
-				StreamURL: streamURL,
-				Filename:  att.Title,
+				StreamURL: cleanURL,
+				Filename:  sanitizeAttachmentFilename(att.Title),
 				MimeType:  att.Metadata.MediaType,
-				SizeBytes: att.Extensions.FileSize,
+				SizeBytes: sizeBytes,
 			})
 		}
 
-		extURL := baseURL
-		if strings.TrimSpace(page.Links.WebUI) != "" {
-			extURL = baseURL + page.Links.WebUI
-		}
+		extURL := sanitizeExternalURL(page.Links.WebUI, baseURL, baseURL, c.cfg.AllowCustomBase)
 		updatedAt := time.Now().UTC()
 		if parsed, err := time.Parse(time.RFC3339, page.Version.When); err == nil {
 			updatedAt = parsed
@@ -457,6 +500,9 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 	if latestCursor != "" {
 		out.NextCursor = latestCursor
 	}
+	if out.HasMore && (out.NextCursor == "" || out.NextCursor == prevCursor) {
+		out.HasMore = false
+	}
 	return out, nil
 }
 
@@ -467,6 +513,9 @@ func (c *Connector) resolveACL(in extsdk.ConnectorResolveACLInput) *extsdk.Conne
 		switch {
 		case strings.HasPrefix(p, extsdk.PrincipalPrefixExtUser+"confluence:"):
 			extID := strings.TrimPrefix(p, extsdk.PrincipalPrefixExtUser+"confluence:")
+			if extID == "" {
+				continue
+			}
 			mappings = append(mappings, extsdk.ExternalACLSubjectMapping{
 				ExternalPrincipal: p,
 				SubjectType:       "user",
@@ -475,6 +524,9 @@ func (c *Connector) resolveACL(in extsdk.ConnectorResolveACLInput) *extsdk.Conne
 			})
 		case strings.HasPrefix(p, extsdk.PrincipalPrefixExtDept+"confluence:"):
 			extID := strings.TrimPrefix(p, extsdk.PrincipalPrefixExtDept+"confluence:")
+			if extID == "" {
+				continue
+			}
 			mappings = append(mappings, extsdk.ExternalACLSubjectMapping{
 				ExternalPrincipal: p,
 				SubjectType:       "department",
@@ -483,6 +535,9 @@ func (c *Connector) resolveACL(in extsdk.ConnectorResolveACLInput) *extsdk.Conne
 			})
 		case strings.HasPrefix(p, extsdk.PrincipalPrefixEmail):
 			em := strings.ToLower(strings.TrimPrefix(p, extsdk.PrincipalPrefixEmail))
+			if em == "" {
+				continue
+			}
 			mappings = append(mappings, extsdk.ExternalACLSubjectMapping{
 				ExternalPrincipal: p,
 				SubjectType:       "user",
@@ -514,26 +569,39 @@ func (c *Connector) handleResolve(_ context.Context, _ extsdk.Principal, rawURI 
 	}, nil
 }
 
-func (c *Connector) getJSON(ctx context.Context, targetURL, authHeader string, dst any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return err
+func (c *Connector) getJSON(ctx context.Context, targetURL, authHeader string, dst any, secrets ...string) error {
+	allSecrets := append([]string{authHeader}, secrets...)
+	makeReq := func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", authHeader)
+		req.Header.Set("Accept", "application/json")
+		return req, nil
 	}
-	req.Header.Set("Authorization", authHeader)
-	req.Header.Set("Accept", "application/json")
-	resp, err := c.httpClient.Do(req)
+	resp, err := doWithRateLimitRetry(ctx, c.httpClient, makeReq, allSecrets...)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxConfluenceBytes))
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return errors.New("confluence api HTTP 429 rate limited")
+	}
+
+	raw, err := readBoundedBody(resp.Body, maxConfluenceBytes)
 	if err != nil {
-		return err
+		return errors.New(scrubSecrets(err.Error(), allSecrets...))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("confluence api HTTP %d", resp.StatusCode)
 	}
-	return json.Unmarshal(raw, dst)
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return fmt.Errorf("decode confluence api response: %s", scrubSecrets(err.Error(), allSecrets...))
+	}
+	return nil
 }
 
 var (
@@ -569,27 +637,16 @@ func XHTMLStorageToMarkdown(raw string) string {
 }
 
 func sanitizeConfluencePath(spaceKey, title, fallback string) string {
-	clean := strings.TrimSpace(title)
-	clean = strings.ReplaceAll(clean, "/", "-")
-	clean = strings.ReplaceAll(clean, "\\", "-")
-	clean = strings.ReplaceAll(clean, "..", "-")
-	if clean == "" {
-		clean = fallback
+	cleanSpace := sanitizePathSegment(spaceKey)
+	cleanTitle := sanitizePathSegment(title)
+	if cleanTitle == "" {
+		cleanTitle = sanitizePathSegment(fallback)
 	}
-	if spaceKey != "" {
-		return spaceKey + "/" + clean + ".md"
+	if cleanTitle == "" {
+		cleanTitle = "page"
 	}
-	return clean + ".md"
-}
-
-func rejectCrossOriginRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= 5 {
-		return fmt.Errorf("stopped after %d redirects", len(via))
+	if cleanSpace != "" {
+		return cleanSpace + "/" + cleanTitle + ".md"
 	}
-	if len(via) > 0 && via[0].URL != nil && req.URL != nil {
-		if !strings.EqualFold(via[0].URL.Scheme, req.URL.Scheme) || !strings.EqualFold(via[0].URL.Host, req.URL.Host) {
-			return fmt.Errorf("refusing cross-origin redirect from %s to %s", via[0].URL.Host, req.URL.Host)
-		}
-	}
-	return nil
+	return cleanTitle + ".md"
 }
