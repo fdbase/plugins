@@ -2,7 +2,7 @@
   "schemaVersion": "fdbase.ext/v1",
   "id": "fdbase.channel-wechat-clawbot",
   "slug": "channel-wechat-clawbot",
-  "version": "0.3.0",
+  "version": "0.8.0",
   "name": {
     "en": "WeChat ClawBot Official 1v1 Channel Plugin",
     "zh-CN": "微信 ClawBot 官方 1v1 合规通道插件"

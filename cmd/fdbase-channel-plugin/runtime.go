@@ -486,10 +486,7 @@ func NewPluginRuntime(cfg RuntimeConfig) (*PluginRuntime, error) {
 	if cfg.MaxBackoff <= 0 {
 		cfg.MaxBackoff = defaultMaxBackoff
 	}
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 10 * time.Second}
-	}
+	httpClient := ensureSafeHTTPClient(cfg.HTTPClient)
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -565,7 +562,7 @@ func (r *PluginRuntime) ManifestV2(transportName string) *extsdk.ManifestV2 {
 	}
 	ver := strings.TrimSpace(Version)
 	if ver == "" {
-		ver = "0.3.0"
+		ver = "0.8.0"
 	}
 	provides := []string{"ext.channel." + r.slug}
 	for _, adp := range r.adapterOrder {
@@ -597,7 +594,7 @@ func (r *PluginRuntime) ManifestV2(transportName string) *extsdk.ManifestV2 {
 	}
 	if m.Validate() != nil {
 		// Ensure non-semver dev build strings (e.g. "dev") never break runtime mounting.
-		m.Version = "0.3.0"
+		m.Version = "0.8.0"
 	}
 	return m
 }
@@ -753,7 +750,7 @@ func (r *PluginRuntime) runSession(ctx context.Context) (registered bool, termin
 		})
 		dialCancel()
 		if dErr != nil {
-			return false, false, fmt.Errorf("dial %s: %w", r.wsEndpoint, dErr)
+			return false, false, fmt.Errorf("dial %s: %w", sanitizeURLForError(r.wsEndpoint), sanitizeHTTPError(dErr, r.cfg.Token))
 		}
 		conn.SetReadLimit(defaultReadLimitBytes)
 
@@ -1227,6 +1224,10 @@ func (r *PluginRuntime) startWebhookServer(addr string) error {
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	r.webhookMu.Lock()
@@ -1309,6 +1310,7 @@ func (r *PluginRuntime) maxWebhookBodyBytes() int64 {
 }
 
 func (r *PluginRuntime) handleWebhookHTTP(w http.ResponseWriter, req *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	hint := strings.TrimPrefix(req.URL.Path, "/webhook")
 	hint = strings.Trim(hint, "/")
 	if hint == "" {

@@ -2,7 +2,7 @@
   "schemaVersion": "fdbase.ext/v1",
   "id": "fdbase.channel-slack",
   "slug": "channel-slack",
-  "version": "0.3.0",
+  "version": "0.8.0",
   "name": {
     "en": "Slack Channel Plugin",
     "zh-CN": "Slack 官方通道插件"
@@ -53,7 +53,9 @@
         "type": "string",
         "format": "uri",
         "title": "Incoming Webhook URL",
-        "description": "Optional Slack Incoming Webhook URL for simple outbound notifications."
+        "description": "Optional Slack Incoming Webhook URL for simple outbound notifications.",
+        "writeOnly": true,
+        "x-secret": true
       },
       "default_channel": {
         "type": "string",

@@ -8,16 +8,16 @@ Official out-of-process **Tier C Sidecar** channel plugin implementing **FDBase 
 - **Callback Token Guard**: Telegram allows up to 64 bytes for `callback_data`, and FDBase enforces a stricter **`<= 32` bytes** `callback_token` invariant for cross-channel portability.
 - **Inbound Parsing**: Parses Telegram `callback_query` button taps and `message` updates into canonical FDBase `CardAction` / `InboundMessage` envelopes.
 - **Zero-Frontend Config**: Sensitive fields (`bot_token`, `webhook_secret_token`) are annotated with `"x-secret": true`.
+- **Webhook Security**: Verifies `X-Telegram-Bot-Api-Secret-Token` using constant-time comparison and scrubs `bot_token` from all outbound transport errors, failing closed unless verified via Telegram secret or Mode B HMAC (`--webhook-secret`).
 
 ## Quick Start (Reverse WebSocket Runtime)
 
 ```bash
-cd plugins
 go run ./cmd/fdbase-channel-plugin --server-url http://127.0.0.1:8080 --token "$FDBASE_PLUGIN_TOKEN" --adapter telegram
 ```
 
 ## Conformance Verification
 
 ```bash
-./server/bin/fdbase-conformance manifest plugins/channel-telegram/fdbase-extension.json
+fdbase-conformance manifest channel-telegram/fdbase-extension.json
 ```

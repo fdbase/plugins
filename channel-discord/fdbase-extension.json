@@ -2,7 +2,7 @@
   "schemaVersion": "fdbase.ext/v1",
   "id": "fdbase.channel-discord",
   "slug": "channel-discord",
-  "version": "0.3.0",
+  "version": "0.8.0",
   "name": {
     "en": "Discord Channel Plugin",
     "zh-CN": "Discord 官方通道插件"
@@ -50,7 +50,9 @@
         "type": "string",
         "format": "uri",
         "title": "Discord Incoming Webhook URL",
-        "description": "Optional Discord channel webhook URL for outbound Embed + Component delivery."
+        "description": "Optional Discord channel webhook URL for outbound Embed + Component delivery.",
+        "writeOnly": true,
+        "x-secret": true
       },
       "api_base_url": {
         "type": "string",

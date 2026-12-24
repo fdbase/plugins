@@ -1095,7 +1095,7 @@ func TestModeBHMACVerification(t *testing.T) {
 
 func TestCLIVersionFlagAndLdflags(t *testing.T) {
 	binPath := filepath.Join(t.TempDir(), "fdbase-channel-plugin")
-	build := exec.Command("go", "build", "-ldflags", "-X main.Version=0.3.0-test", "-o", binPath, ".")
+	build := exec.Command("go", "build", "-ldflags", "-X main.Version=0.8.0-test", "-o", binPath, ".")
 	build.Env = append(build.Environ(), "CGO_ENABLED=0")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build failed: %v\n%s", err, string(out))
@@ -1106,7 +1106,7 @@ func TestCLIVersionFlagAndLdflags(t *testing.T) {
 		t.Fatalf("--version failed: %v\n%s", err, string(out))
 	}
 	got := strings.TrimSpace(string(out))
-	if got != "fdbase-channel-plugin 0.3.0-test" {
-		t.Fatalf("--version output = %q, want %q", got, "fdbase-channel-plugin 0.3.0-test")
+	if got != "fdbase-channel-plugin 0.8.0-test" {
+		t.Fatalf("--version output = %q, want %q", got, "fdbase-channel-plugin 0.8.0-test")
 	}
 }

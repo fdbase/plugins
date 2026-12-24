@@ -2,7 +2,7 @@
   "schemaVersion": "fdbase.ext/v1",
   "id": "fdbase.channel-teams",
   "slug": "channel-teams",
-  "version": "0.3.0",
+  "version": "0.8.0",
   "name": {
     "en": "Microsoft Teams Channel Plugin",
     "zh-CN": "Microsoft Teams 官方通道插件"
@@ -44,11 +44,21 @@
         "title": "Microsoft Entra Tenant ID",
         "description": "Microsoft 365 / Entra ID directory tenant identifier for single-tenant Teams bots."
       },
+      "outgoing_webhook_secret": {
+        "type": "string",
+        "title": "Teams Outgoing Webhook HMAC Secret",
+        "description": "Optional base64-encoded shared secret used to verify inbound Teams Outgoing Webhook HMAC signatures (Authorization: HMAC ... or X-Teams-Signature).",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
       "webhook_url": {
         "type": "string",
         "format": "uri",
         "title": "Teams Workflows / Incoming Webhook URL",
-        "description": "Optional Microsoft Teams Power Automate Workflows or Incoming Webhook URL for outbound Adaptive Cards."
+        "description": "Optional Microsoft Teams Power Automate Workflows or Incoming Webhook URL for outbound Adaptive Cards.",
+        "writeOnly": true,
+        "x-secret": true
       },
       "service_url": {
         "type": "string",

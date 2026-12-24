@@ -13,7 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -165,37 +165,186 @@ func effectiveDryRun(paramDryRun *bool, cfgDryRun bool) bool {
 	return cfgDryRun
 }
 
-func postJSON(ctx context.Context, client *http.Client, endpoint string, bearerToken string, payload []byte) (int, []byte, error) {
-	authHeader := ""
-	if strings.TrimSpace(bearerToken) != "" {
-		authHeader = "Bearer " + strings.TrimSpace(bearerToken)
+const (
+	defaultOutboundHTTPTimeout = 10 * time.Second
+	maxUpstreamRespBytes       = 1 << 20 // 1 MiB bounded upstream response read
+	maxErrorBodySnippetBytes   = 512     // Bounded upstream error snippet in RPC/log messages
+)
+
+// errOutboundRedirectBlocked is returned when an upstream IM API/webhook attempts an HTTP redirect.
+var errOutboundRedirectBlocked = errors.New("outbound HTTP redirects are disabled")
+
+func rejectOutboundRedirect(_ *http.Request, _ []*http.Request) error {
+	return errOutboundRedirectBlocked
+}
+
+func newDefaultHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout:       defaultOutboundHTTPTimeout,
+		CheckRedirect: rejectOutboundRedirect,
+		Transport: &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   5 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          32,
+			MaxIdleConnsPerHost:   8,
+			IdleConnTimeout:       60 * time.Second,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ResponseHeaderTimeout: defaultOutboundHTTPTimeout,
+		},
 	}
-	return postJSONWithAuth(ctx, client, endpoint, authHeader, payload)
+}
+
+func ensureSafeHTTPClient(client *http.Client) *http.Client {
+	if client == nil {
+		return newDefaultHTTPClient()
+	}
+	if client.CheckRedirect != nil && client.Timeout > 0 {
+		return client
+	}
+	cp := *client
+	if cp.Timeout <= 0 {
+		cp.Timeout = defaultOutboundHTTPTimeout
+	}
+	if cp.CheckRedirect == nil {
+		cp.CheckRedirect = rejectOutboundRedirect
+	}
+	return &cp
+}
+
+type sanitizedError struct {
+	msg string
+	err error
+}
+
+func (e *sanitizedError) Error() string { return e.msg }
+func (e *sanitizedError) Unwrap() error { return e.err }
+
+// sanitizeURLForError strips userinfo, query parameters, fragments, and known
+// secret-bearing path segments (Telegram /bot<token>/, Slack /services/...,
+// Discord /webhooks/..., Teams /triggers/...) before surfacing URLs in errors or logs.
+func sanitizeURLForError(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Scheme == "" {
+		return "<redacted-url>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+
+	segs := strings.Split(u.Path, "/")
+	for i := 0; i < len(segs); i++ {
+		seg := segs[i]
+		lower := strings.ToLower(seg)
+		if strings.HasPrefix(lower, "bot") && len(seg) > 3 && strings.Contains(seg, ":") {
+			segs[i] = "botREDACTED"
+			continue
+		}
+		if (lower == "services" || lower == "webhooks" || lower == "triggers") && i+1 < len(segs) {
+			segs = append(segs[:i+1], "REDACTED")
+			break
+		}
+	}
+	u.Path = strings.Join(segs, "/")
+	u.RawPath = ""
+	return u.String()
+}
+
+func scrubSecrets(text string, secrets ...string) string {
+	out := text
+	for _, s := range secrets {
+		s = strings.TrimSpace(s)
+		if len(s) < 4 {
+			continue
+		}
+		out = strings.ReplaceAll(out, s, "[REDACTED]")
+		if esc := url.QueryEscape(s); esc != s {
+			out = strings.ReplaceAll(out, esc, "[REDACTED]")
+		}
+	}
+	return out
+}
+
+func sanitizeHTTPError(err error, secrets ...string) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		safeURL := sanitizeURLForError(urlErr.URL)
+		inner := ""
+		if urlErr.Err != nil {
+			inner = scrubSecrets(urlErr.Err.Error(), secrets...)
+		}
+		return &sanitizedError{
+			msg: fmt.Sprintf("%s %q: %s", urlErr.Op, safeURL, inner),
+			err: urlErr.Err,
+		}
+	}
+	cleaned := scrubSecrets(err.Error(), secrets...)
+	if cleaned != err.Error() {
+		return &sanitizedError{msg: cleaned, err: err}
+	}
+	return err
+}
+
+func truncateErrorSnippet(body []byte, maxBytes int, secrets ...string) string {
+	s := strings.TrimSpace(string(body))
+	s = scrubSecrets(s, secrets...)
+	if maxBytes > 0 && len(s) > maxBytes {
+		s = strings.TrimSpace(s[:maxBytes]) + "...[truncated]"
+	}
+	return s
+}
+
+func postJSON(ctx context.Context, client *http.Client, endpoint string, bearerToken string, payload []byte) (int, []byte, error) {
+	return postJSONSecure(ctx, client, endpoint, bearerTokenToHeader(bearerToken), payload, bearerToken)
+}
+
+func bearerTokenToHeader(bearerToken string) string {
+	if strings.TrimSpace(bearerToken) != "" {
+		return "Bearer " + strings.TrimSpace(bearerToken)
+	}
+	return ""
 }
 
 func postJSONWithAuth(ctx context.Context, client *http.Client, endpoint string, authHeader string, payload []byte) (int, []byte, error) {
-	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
+	return postJSONSecure(ctx, client, endpoint, authHeader, payload)
+}
+
+func postJSONSecure(ctx context.Context, client *http.Client, endpoint string, authHeader string, payload []byte, secrets ...string) (int, []byte, error) {
+	safeClient := ensureSafeHTTPClient(client)
+	allSecrets := append([]string(nil), secrets...)
+	if ah := strings.TrimSpace(authHeader); ah != "" {
+		allSecrets = append(allSecrets, ah)
+		if parts := strings.SplitN(ah, " ", 2); len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
+			allSecrets = append(allSecrets, strings.TrimSpace(parts[1]))
+		}
 	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, sanitizeHTTPError(err, allSecrets...)
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	if strings.TrimSpace(authHeader) != "" {
 		req.Header.Set("Authorization", strings.TrimSpace(authHeader))
 	}
-	resp, err := client.Do(req)
+	resp, err := safeClient.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, sanitizeHTTPError(err, allSecrets...)
 	}
 	defer resp.Body.Close()
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamRespBytes))
 	if err != nil {
-		return resp.StatusCode, nil, err
+		return resp.StatusCode, nil, sanitizeHTTPError(err, allSecrets...)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp.StatusCode, respBody, fmt.Errorf("upstream returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		return resp.StatusCode, respBody, fmt.Errorf("upstream returned HTTP %d: %s", resp.StatusCode, truncateErrorSnippet(respBody, maxErrorBodySnippetBytes, allSecrets...))
 	}
 	return resp.StatusCode, respBody, nil
 }
@@ -425,7 +574,7 @@ func (a *slackAdapter) Send(ctx context.Context, client *http.Client, params Out
 		token = botToken
 	}
 
-	status, respBody, err := postJSON(ctx, client, endpoint, token, payload)
+	status, respBody, err := postJSONSecure(ctx, client, endpoint, bearerTokenToHeader(token), payload, token, webhookURL)
 	if err != nil {
 		return nil, err
 	}
@@ -468,14 +617,14 @@ func (a *slackAdapter) ParseWebhook(headers map[string]string, body []byte) (*In
 		if err != nil || sig == "" {
 			return nil, fmt.Errorf("%w: missing or invalid X-Slack-Request-Timestamp/X-Slack-Signature", errUnauthorizedWebhook)
 		}
-		if math.Abs(float64(time.Now().UTC().Unix()-tsUnix)) > DefaultReplayWindow.Seconds() {
+		if !withinReplayWindow(time.Now().UTC().Unix(), tsUnix, int64(DefaultReplayWindow/time.Second)) {
 			return nil, fmt.Errorf("%w: X-Slack-Request-Timestamp outside replay window", errUnauthorizedWebhook)
 		}
 		mac := hmac.New(sha256.New, []byte(signingSecret))
 		mac.Write([]byte("v0:" + tsStr + ":"))
 		mac.Write(body)
 		expected := "v0=" + hex.EncodeToString(mac.Sum(nil))
-		if subtle.ConstantTimeCompare([]byte(expected), []byte(sig)) != 1 {
+		if !hmac.Equal([]byte(expected), []byte(sig)) {
 			return nil, fmt.Errorf("%w: invalid X-Slack-Signature", errUnauthorizedWebhook)
 		}
 	}
@@ -731,7 +880,7 @@ func (a *telegramAdapter) Send(ctx context.Context, client *http.Client, params 
 	if err != nil {
 		return nil, err
 	}
-	status, respBody, err := postJSON(ctx, client, endpoint, "", payload)
+	status, respBody, err := postJSONSecure(ctx, client, endpoint, "", payload, botToken)
 	if err != nil {
 		return nil, err
 	}
@@ -773,6 +922,11 @@ func (a *telegramAdapter) ParseWebhook(headers map[string]string, body []byte) (
 		}
 	}
 
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil, errors.New("empty telegram webhook body")
+	}
+
 	var update struct {
 		UpdateID      int64 `json:"update_id"`
 		CallbackQuery *struct {
@@ -804,7 +958,7 @@ func (a *telegramAdapter) ParseWebhook(headers map[string]string, body []byte) (
 			} `json:"chat"`
 		} `json:"message"`
 	}
-	if err := json.Unmarshal(body, &update); err != nil {
+	if err := json.Unmarshal(trimmed, &update); err != nil {
 		return nil, fmt.Errorf("parse telegram update JSON: %w", err)
 	}
 
@@ -1016,7 +1170,7 @@ func (a *dingtalkAdapter) Send(ctx context.Context, client *http.Client, params 
 		targetURL = fmt.Sprintf("%s%stimestamp=%s&sign=%s", targetURL, sep, tsMillis, sign)
 	}
 
-	status, respBody, err := postJSON(ctx, client, targetURL, "", payload)
+	status, respBody, err := postJSONSecure(ctx, client, targetURL, "", payload, signSecret, webhookURL)
 	if err != nil {
 		return nil, err
 	}
@@ -1051,15 +1205,20 @@ func (a *dingtalkAdapter) ParseWebhook(headers map[string]string, body []byte) (
 		if err != nil || sig == "" {
 			return nil, fmt.Errorf("%w: missing or invalid dingtalk timestamp/sign headers", errUnauthorizedWebhook)
 		}
-		if math.Abs(float64(time.Now().UTC().UnixMilli()-tsMillis)) > (time.Hour).Seconds()*1000 {
+		if !withinReplayWindow(time.Now().UTC().UnixMilli(), tsMillis, int64(time.Hour/time.Millisecond)) {
 			return nil, fmt.Errorf("%w: dingtalk timestamp outside allowed window", errUnauthorizedWebhook)
 		}
 		mac := hmac.New(sha256.New, []byte(secret))
 		mac.Write([]byte(tsStr + "\n" + secret))
 		expected := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-		if subtle.ConstantTimeCompare([]byte(expected), []byte(sig)) != 1 {
+		if !hmac.Equal([]byte(expected), []byte(sig)) {
 			return nil, fmt.Errorf("%w: invalid dingtalk sign header", errUnauthorizedWebhook)
 		}
+	}
+
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil, errors.New("empty dingtalk webhook body")
 	}
 
 	var raw struct {
@@ -1084,7 +1243,7 @@ func (a *dingtalkAdapter) ParseWebhook(headers map[string]string, body []byte) (
 			} `json:"cardPrivateData"`
 		} `json:"content"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
 		return nil, fmt.Errorf("parse dingtalk webhook JSON: %w", err)
 	}
 
@@ -1272,13 +1431,27 @@ func (a *wechatClawBotAdapter) Send(ctx context.Context, client *http.Client, pa
 	if err != nil {
 		return nil, err
 	}
-	status, _, err := postJSON(ctx, client, endpoint, apiToken, payload)
+	status, respBody, err := postJSON(ctx, client, endpoint, apiToken, payload)
 	if err != nil {
 		return nil, err
 	}
+	var cbResp struct {
+		ErrCode int    `json:"errcode"`
+		ErrMsg  string `json:"errmsg"`
+		MsgID   string `json:"msgid"`
+	}
+	extID := fmt.Sprintf("clawbot:%d", now.UnixNano())
+	if json.Unmarshal(respBody, &cbResp) == nil {
+		if cbResp.ErrCode != 0 {
+			return nil, fmt.Errorf("wechat-clawbot api error %d: %s", cbResp.ErrCode, strings.TrimSpace(cbResp.ErrMsg))
+		}
+		if strings.TrimSpace(cbResp.MsgID) != "" {
+			extID = strings.TrimSpace(cbResp.MsgID)
+		}
+	}
 	return &OutboundResult{
 		OK:                true,
-		ExternalMessageID: fmt.Sprintf("clawbot:%d", now.UnixNano()),
+		ExternalMessageID: extID,
 		DeliveryID:        params.DeliveryID,
 		Adapter:           a.AdapterKey(),
 		HTTPStatus:        status,
@@ -1303,6 +1476,11 @@ func (a *wechatClawBotAdapter) ParseWebhook(headers map[string]string, body []by
 		}
 	}
 
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil, errors.New("empty wechat-clawbot webhook body")
+	}
+
 	var raw struct {
 		MsgType       string `json:"msgtype"`
 		MsgID         string `json:"msg_id"`
@@ -1318,7 +1496,7 @@ func (a *wechatClawBotAdapter) ParseWebhook(headers map[string]string, body []by
 			Content string `json:"content"`
 		} `json:"text"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
 		return nil, fmt.Errorf("parse wechat-clawbot webhook JSON: %w", err)
 	}
 
@@ -1578,7 +1756,7 @@ func (a *discordAdapter) Send(ctx context.Context, client *http.Client, params O
 	if err != nil {
 		return nil, err
 	}
-	status, respBody, err := postJSONWithAuth(ctx, client, endpoint, authHeader, payload)
+	status, respBody, err := postJSONSecure(ctx, client, endpoint, authHeader, payload, botToken, webhookURL)
 	if err != nil {
 		return nil, err
 	}
@@ -1615,7 +1793,7 @@ func (a *discordAdapter) ParseWebhook(headers map[string]string, body []byte) (*
 		if err != nil {
 			return nil, fmt.Errorf("%w: invalid Discord X-Signature-Timestamp", errUnauthorizedWebhook)
 		}
-		if math.Abs(float64(time.Now().UTC().Unix()-tsUnix)) > DefaultReplayWindow.Seconds() {
+		if !withinReplayWindow(time.Now().UTC().Unix(), tsUnix, int64(DefaultReplayWindow/time.Second)) {
 			return nil, fmt.Errorf("%w: Discord X-Signature-Timestamp outside replay window", errUnauthorizedWebhook)
 		}
 		msg := make([]byte, len(ts)+len(body))
@@ -1940,12 +2118,21 @@ func (a *whatsappCloudAdapter) Send(ctx context.Context, client *http.Client, pa
 	}
 	extID := fmt.Sprintf("wamid:%d", now.UnixNano())
 	var resp struct {
+		Error *struct {
+			Message string `json:"message"`
+			Code    int    `json:"code"`
+		} `json:"error"`
 		Messages []struct {
 			ID string `json:"id"`
 		} `json:"messages"`
 	}
-	if json.Unmarshal(respBody, &resp) == nil && len(resp.Messages) > 0 && resp.Messages[0].ID != "" {
-		extID = resp.Messages[0].ID
+	if json.Unmarshal(respBody, &resp) == nil {
+		if resp.Error != nil && (resp.Error.Code != 0 || strings.TrimSpace(resp.Error.Message) != "") {
+			return nil, fmt.Errorf("whatsapp-cloud api error %d: %s", resp.Error.Code, strings.TrimSpace(resp.Error.Message))
+		}
+		if len(resp.Messages) > 0 && resp.Messages[0].ID != "" {
+			extID = resp.Messages[0].ID
+		}
 	}
 	return &OutboundResult{
 		OK:                true,
@@ -1977,7 +2164,7 @@ func (a *whatsappCloudAdapter) ParseWebhookBatch(headers map[string]string, body
 		mac := hmac.New(sha256.New, []byte(appSecret))
 		mac.Write(body)
 		expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
-		if subtle.ConstantTimeCompare([]byte(expected), []byte(sig)) != 1 {
+		if !hmac.Equal([]byte(expected), []byte(sig)) {
 			return nil, fmt.Errorf("%w: invalid X-Hub-Signature-256", errUnauthorizedWebhook)
 		}
 	}
@@ -2153,9 +2340,7 @@ func (a *teamsAdapter) fetchBotFrameworkToken(ctx context.Context, client *http.
 	if a.cachedToken != "" && now.Before(a.cachedTokenExpiry) {
 		return a.cachedToken, nil
 	}
-	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
-	}
+	safeClient := ensureSafeHTTPClient(client)
 	endpoint := strings.TrimSpace(tokenURL)
 	if endpoint == "" {
 		tenant := strings.TrimSpace(tenantID)
@@ -2172,20 +2357,20 @@ func (a *teamsAdapter) fetchBotFrameworkToken(ctx context.Context, client *http.
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", fmt.Errorf("teams oauth2 build request: %w", err)
+		return "", fmt.Errorf("teams oauth2 build request: %w", sanitizeHTTPError(err, appPassword))
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := client.Do(req)
+	resp, err := safeClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("teams oauth2 token exchange: %w", err)
+		return "", fmt.Errorf("teams oauth2 token exchange: %w", sanitizeHTTPError(err, appPassword))
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamRespBytes))
 	if err != nil {
-		return "", fmt.Errorf("teams oauth2 read response: %w", err)
+		return "", fmt.Errorf("teams oauth2 read response: %w", sanitizeHTTPError(err, appPassword))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("teams oauth2 token endpoint returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return "", fmt.Errorf("teams oauth2 token endpoint returned HTTP %d: %s", resp.StatusCode, truncateErrorSnippet(body, maxErrorBodySnippetBytes, appPassword))
 	}
 	var tokResp struct {
 		AccessToken string `json:"access_token"`
@@ -2402,7 +2587,7 @@ func (a *teamsAdapter) Send(ctx context.Context, client *http.Client, params Out
 	if err != nil {
 		return nil, err
 	}
-	status, respBody, err := postJSON(ctx, client, endpoint, token, payload)
+	status, respBody, err := postJSONSecure(ctx, client, endpoint, bearerTokenToHeader(token), payload, token, webhookURL)
 	if err != nil {
 		return nil, err
 	}
@@ -2442,13 +2627,13 @@ func (a *teamsAdapter) ParseWebhook(headers map[string]string, body []byte) (*In
 				mac := hmac.New(sha256.New, keyBytes)
 				mac.Write(body)
 				expected := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-				verified = subtle.ConstantTimeCompare([]byte(expected), []byte(strings.TrimSpace(authHdr[5:]))) == 1
+				verified = hmac.Equal([]byte(expected), []byte(strings.TrimSpace(authHdr[5:])))
 			}
 		} else if strings.HasPrefix(teamsSig, "sha256=") {
 			mac := hmac.New(sha256.New, []byte(webhookSecret))
 			mac.Write(body)
 			expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
-			verified = subtle.ConstantTimeCompare([]byte(expected), []byte(teamsSig)) == 1
+			verified = hmac.Equal([]byte(expected), []byte(teamsSig))
 		}
 		if !verified {
 			return nil, fmt.Errorf("%w: invalid Teams HMAC signature", errUnauthorizedWebhook)
