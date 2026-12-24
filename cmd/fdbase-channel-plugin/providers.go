@@ -244,7 +244,7 @@ func sanitizeURLForError(rawURL string) string {
 			segs[i] = "botREDACTED"
 			continue
 		}
-		if (lower == "services" || lower == "webhooks" || lower == "triggers") && i+1 < len(segs) {
+		if (lower == "services" || lower == "webhooks" || lower == "triggers" || lower == "webhookb2" || lower == "incomingwebhook") && i+1 < len(segs) {
 			segs = append(segs[:i+1], "REDACTED")
 			break
 		}
@@ -275,7 +275,7 @@ func sanitizeHTTPError(err error, secrets ...string) error {
 	}
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
-		safeURL := sanitizeURLForError(urlErr.URL)
+		safeURL := scrubSecrets(sanitizeURLForError(urlErr.URL), secrets...)
 		inner := ""
 		if urlErr.Err != nil {
 			inner = scrubSecrets(urlErr.Err.Error(), secrets...)
@@ -586,7 +586,7 @@ func (a *slackAdapter) Send(ctx context.Context, client *http.Client, params Out
 	}
 	if json.Unmarshal(respBody, &parsed) == nil {
 		if parsed.OK != nil && !*parsed.OK {
-			errMsg := strings.TrimSpace(parsed.Error)
+			errMsg := truncateErrorSnippet([]byte(parsed.Error), maxErrorBodySnippetBytes, token, webhookURL)
 			if errMsg == "" {
 				errMsg = "unknown error"
 			}
@@ -895,7 +895,7 @@ func (a *telegramAdapter) Send(ctx context.Context, client *http.Client, params 
 	}
 	if json.Unmarshal(respBody, &resp) == nil {
 		if resp.OK != nil && !*resp.OK {
-			return nil, fmt.Errorf("telegram api error %d: %s", resp.ErrorCode, strings.TrimSpace(resp.Description))
+			return nil, fmt.Errorf("telegram api error %d: %s", resp.ErrorCode, truncateErrorSnippet([]byte(resp.Description), maxErrorBodySnippetBytes, botToken))
 		}
 		if resp.Result.MessageID != 0 {
 			extID = strconv.FormatInt(resp.Result.MessageID, 10)
@@ -1179,7 +1179,7 @@ func (a *dingtalkAdapter) Send(ctx context.Context, client *http.Client, params 
 		ErrMsg  string `json:"errmsg"`
 	}
 	if json.Unmarshal(respBody, &dtResp) == nil && dtResp.ErrCode != 0 {
-		return nil, fmt.Errorf("dingtalk api error %d: %s", dtResp.ErrCode, strings.TrimSpace(dtResp.ErrMsg))
+		return nil, fmt.Errorf("dingtalk api error %d: %s", dtResp.ErrCode, truncateErrorSnippet([]byte(dtResp.ErrMsg), maxErrorBodySnippetBytes, signSecret, webhookURL))
 	}
 	return &OutboundResult{
 		OK:                true,
@@ -1431,7 +1431,7 @@ func (a *wechatClawBotAdapter) Send(ctx context.Context, client *http.Client, pa
 	if err != nil {
 		return nil, err
 	}
-	status, respBody, err := postJSON(ctx, client, endpoint, apiToken, payload)
+	status, respBody, err := postJSONSecure(ctx, client, endpoint, bearerTokenToHeader(apiToken), payload, apiToken, endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -1443,7 +1443,7 @@ func (a *wechatClawBotAdapter) Send(ctx context.Context, client *http.Client, pa
 	extID := fmt.Sprintf("clawbot:%d", now.UnixNano())
 	if json.Unmarshal(respBody, &cbResp) == nil {
 		if cbResp.ErrCode != 0 {
-			return nil, fmt.Errorf("wechat-clawbot api error %d: %s", cbResp.ErrCode, strings.TrimSpace(cbResp.ErrMsg))
+			return nil, fmt.Errorf("wechat-clawbot api error %d: %s", cbResp.ErrCode, truncateErrorSnippet([]byte(cbResp.ErrMsg), maxErrorBodySnippetBytes, apiToken, endpoint))
 		}
 		if strings.TrimSpace(cbResp.MsgID) != "" {
 			extID = strings.TrimSpace(cbResp.MsgID)
@@ -2128,7 +2128,7 @@ func (a *whatsappCloudAdapter) Send(ctx context.Context, client *http.Client, pa
 	}
 	if json.Unmarshal(respBody, &resp) == nil {
 		if resp.Error != nil && (resp.Error.Code != 0 || strings.TrimSpace(resp.Error.Message) != "") {
-			return nil, fmt.Errorf("whatsapp-cloud api error %d: %s", resp.Error.Code, strings.TrimSpace(resp.Error.Message))
+			return nil, fmt.Errorf("whatsapp-cloud api error %d: %s", resp.Error.Code, truncateErrorSnippet([]byte(resp.Error.Message), maxErrorBodySnippetBytes, accessToken))
 		}
 		if len(resp.Messages) > 0 && resp.Messages[0].ID != "" {
 			extID = resp.Messages[0].ID

@@ -219,6 +219,11 @@ func TestBestPractices_ZeroSecretLeakage_AndRedirectBlocking(t *testing.T) {
 			mustHide: []string{"TEAMS_SIG_SECRET", "pass"},
 			wantSub:  "https://prod.logic.azure.com/workflows/abc/triggers/REDACTED",
 		},
+		{
+			raw:      "https://tenant.webhook.office.com/webhookb2/guid-1111/IncomingWebhook/TEAMS_HOOK_SECRET_ABC/guid-2222",
+			mustHide: []string{"guid-1111", "TEAMS_HOOK_SECRET_ABC", "guid-2222"},
+			wantSub:  "https://tenant.webhook.office.com/webhookb2/REDACTED",
+		},
 	}
 	for _, tc := range cases {
 		got := sanitizeURLForError(tc.raw)
@@ -261,6 +266,32 @@ func TestBestPractices_ZeroSecretLeakage_AndRedirectBlocking(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), dtAccessTok) || strings.Contains(err.Error(), dtSignSec) {
 		t.Fatalf("DingTalk transport error leaked secret: %v", err)
+	}
+
+	// 2b. Teams /webhookb2/.../IncomingWebhook/... & custom secret webhook URL MUST NOT leak on transport error!
+	tmHook := &teamsAdapter{}
+	const tmHookSecret = "TEAMS_INCOMING_WEBHOOK_SECRET_777"
+	_ = tmHook.Init(map[string]any{
+		"webhook_url": deadURL + "/webhookb2/guid-aaa/IncomingWebhook/" + tmHookSecret + "/guid-bbb",
+	})
+	_, err = tmHook.Send(ctx, nil, OutboundParams{Text: "hello"})
+	if err == nil {
+		t.Fatal("expected transport error from closed Teams webhook server")
+	}
+	if strings.Contains(err.Error(), tmHookSecret) || strings.Contains(err.Error(), "guid-aaa") {
+		t.Fatalf("Teams IncomingWebhook transport error leaked secret: %v", err)
+	}
+
+	// Custom non-standard webhook path passed as webhook_url MUST also be scrubbed via scrubSecrets(safeURL, secrets...)!
+	tmCustom := &teamsAdapter{}
+	customHookURL := deadURL + "/custom-relay/OPAQUE_WEBHOOK_TOKEN_555"
+	_ = tmCustom.Init(map[string]any{"webhook_url": customHookURL})
+	_, err = tmCustom.Send(ctx, nil, OutboundParams{Text: "hello"})
+	if err == nil {
+		t.Fatal("expected transport error from closed custom webhook server")
+	}
+	if strings.Contains(err.Error(), "OPAQUE_WEBHOOK_TOKEN_555") {
+		t.Fatalf("custom Teams webhook URL leaked secret in transport error: %v", err)
 	}
 
 	// 3. Echoed secrets & huge upstream HTTP 500 body are scrubbed and truncated to <=512B snippet!
