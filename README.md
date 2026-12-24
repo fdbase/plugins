@@ -48,6 +48,7 @@ bash scripts/package-tier2.sh --plugins all --targets linux/amd64,linux/arm64,da
 
 - Core Server & SDK: [`github.com/fdbase/fdbase`](https://github.com/fdbase/fdbase)
 - Cross-Platform Desktop & Rust Edge Daemon: [`github.com/fdbase/desktop`](https://github.com/fdbase/desktop)
+- Official Native Mobile Clients (Android & iOS): [`github.com/fdbase/mobile`](https://github.com/fdbase/mobile)
 - Official Zero-Code Templates & Themes: [`github.com/fdbase/templates`](https://github.com/fdbase/templates)
 - Official Signed Registry Index: [`github.com/fdbase/registry`](https://github.com/fdbase/registry)
 
