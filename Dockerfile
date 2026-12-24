@@ -1,6 +1,6 @@
 # ==============================================================================
-# FDBase Official Channel Plugin Bundle (Tier 3 OCI Image)
-#   - Builds static CGO_ENABLED=0 fdbase-channel-plugin against formal extsdk
+# FDBase Official Plugin Sidecar Images (Tier 3 OCI)
+#   - Builds static CGO_ENABLED=0 plugin binaries against formal extsdk
 #   - Minimal scratch runtime with CA certificates, running strictly as UID 10002
 # ==============================================================================
 
@@ -23,7 +23,19 @@ RUN mkdir -p /out && \
       go build -trimpath -buildvcs=false \
       -ldflags="-s -w -X main.Version=${VERSION}" \
       -o "/out/${PLUGIN_BIN}" "${PLUGIN_PKG}" && \
-    chmod 0755 "/out/${PLUGIN_BIN}"
+    chmod 0755 "/out/${PLUGIN_BIN}" && \
+    cp "/out/${PLUGIN_BIN}" /out/fdbase-plugin
+
+FROM scratch AS runtime-plugin
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official Tier C out-of-process sidecar plugin (UID 10002)"
+
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
 
 FROM scratch AS runtime
 LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \

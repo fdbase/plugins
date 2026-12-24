@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: plugins-ci-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -16,34 +16,61 @@ permissions:
 
 jobs:
   verify:
-    name: Go Vet, Race Tests, Static Build & Manifest Gate
+    name: Go Vet, Race Tests, Static Build, Manifest & Tier 2 Packaging Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       GOPROXY: https://proxy.golang.org,direct
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: Setup Go 1.26
-        uses: actions/setup-go@v5
+      - name: Setup Go from go.mod
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: "1.26.0"
-          cache-dependency-path: go.sum
+          go-version-file: go.mod
+          cache: false
+
+      - name: Restore & save unified Go cache (GOMODCACHE + GOCACHE)
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}-
+            go-v1-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Ensure no local replace directives in go.mod
         run: |
+          set -euo pipefail
           if grep -Eq '^[[:space:]]*replace[[:space:]]' go.mod; then
             echo "ERROR: go.mod must not contain local replace directives" >&2
             exit 1
           fi
 
+      - name: Validate workflow YAML and packaging script syntax
+        run: |
+          set -euo pipefail
+          bash -n scripts/package-tier2.sh
+          python3 - <<'PY'
+          import pathlib, yaml
+          for path in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
+              data = yaml.safe_load(path.read_text(encoding="utf-8"))
+              assert isinstance(data, dict) and data, f"Empty/invalid YAML: {path}"
+              print(f"YAML OK: {path}")
+          PY
+
       - name: Go vet & race test suite
         run: |
+          set -euo pipefail
           CGO_ENABLED=0 go vet ./...
           go test -race -count=1 ./...
 
       - name: Static build all official plugin binaries
         run: |
+          set -euo pipefail
           mkdir -p bin
           CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/fdbase-channel-plugin ./cmd/fdbase-channel-plugin
           CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-feishu-docs ./ext-conn-feishu-docs
@@ -53,10 +80,30 @@ jobs:
       - name: Validate plugin manifests & hygiene
         run: python3 scripts/validate_manifests.py
 
-      - name: Smoke-test deterministic Tier 2 .fdbpkg packaging
+      - name: Smoke-test deterministic Tier 2 .fdbpkg packaging (Channel Bundle + 3 KB Connectors)
         run: |
-          bash scripts/package-tier2.sh --plugins channel-bundle,ext-conn-feishu-docs --targets linux/amd64 --version 0.0.0-ci
-          cp dist/SHA256SUMS.txt /tmp/sums-run1.txt
-          rm -rf dist
-          bash scripts/package-tier2.sh --plugins channel-bundle,ext-conn-feishu-docs --targets linux/amd64 --version 0.0.0-ci
-          diff -u /tmp/sums-run1.txt dist/SHA256SUMS.txt
+          set -euo pipefail
+          SMOKE_PLUGINS="channel-bundle,ext-conn-feishu-docs,ext-conn-notion,ext-conn-confluence"
+          bash scripts/package-tier2.sh --plugins "${SMOKE_PLUGINS}" --targets linux/amd64 --version 0.0.0-ci --out-dir dist-run1
+          bash scripts/package-tier2.sh --plugins "${SMOKE_PLUGINS}" --targets linux/amd64 --version 0.0.0-ci --out-dir dist-run2
+          diff -u dist-run1/SHA256SUMS.txt dist-run2/SHA256SUMS.txt
+          python3 - <<'PY'
+          import hashlib, json, pathlib, tarfile
+
+          out_dir = pathlib.Path("dist-run1")
+          pkgs = sorted(out_dir.glob("*.fdbpkg"))
+          assert len(pkgs) == 4, f"Expected 4 smoke .fdbpkg archives, got {len(pkgs)}"
+          for pkg in pkgs:
+              with tarfile.open(pkg, "r:gz") as tf:
+                  names = set(tf.getnames())
+                  assert "checksums.json" in names, f"{pkg.name}: missing checksums.json"
+                  assert "fdbase-extension.json" in names, f"{pkg.name}: missing fdbase-extension.json"
+                  assert "LICENSE" in names, f"{pkg.name}: missing LICENSE"
+                  sums = json.loads(tf.extractfile("checksums.json").read().decode("utf-8"))
+                  assert sums["algorithm"] == "sha256"
+                  for rel, expected in sums["files"].items():
+                      actual = hashlib.sha256(tf.extractfile(rel).read()).hexdigest()
+                      assert actual == expected, f"{pkg.name}:{rel} checksum mismatch"
+                  print(f"VERIFIED {pkg.name} ({len(sums['files'])} files, {pkg.stat().st_size} bytes)")
+          PY
+          rm -rf dist-run1 dist-run2

@@ -5,134 +5,280 @@ on:
     tags:
       - "v*"
       - "*/v*"
-      - "*-v*"
   workflow_dispatch:
     inputs:
       plugins:
         description: "Comma-separated plugin slugs or 'all'"
         required: true
         default: "all"
+        type: string
       version:
         description: "Release version (without leading v)"
         required: true
         default: "0.8.0"
+        type: string
       push_oci:
-        description: "Push ghcr.io/fdbase/channel-plugin OCI image"
+        description: "Push GHCR multi-arch OCI plugin images"
         required: false
         type: boolean
         default: false
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
   package-tier2:
-    name: Build Per-Arch Tier 2 .fdbpkg Bundles
+    name: Build Per-Arch Tier 2 .fdbpkg Bundles & Publish GitHub Release
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
     env:
       GOPROXY: https://proxy.golang.org,direct
     outputs:
       version: ${{ steps.meta.outputs.version }}
       plugins: ${{ steps.meta.outputs.plugins }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      owner: ${{ steps.meta.outputs.owner }}
       should_push_oci: ${{ steps.meta.outputs.should_push_oci }}
+      oci_matrix: ${{ steps.meta.outputs.oci_matrix }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: Setup Go 1.26
-        uses: actions/setup-go@v5
+      - name: Setup Go from go.mod
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: "1.26.0"
-          cache-dependency-path: go.sum
+          go-version-file: go.mod
+          cache: false
 
-      - name: Resolve release target & version
+      - name: Restore unified Go cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}-
+            go-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Resolve release target, SemVer & OCI image matrix
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PLUGINS: ${{ inputs.plugins }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUSH_OCI: ${{ inputs.push_oci }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+
+          event = os.environ["EVENT_NAME"]
+          ref_name = os.environ["REF_NAME"]
+          owner = os.environ.get("GITHUB_REPOSITORY_OWNER", "fdbase").lower()
+
+          all_oci = {
+              "channel-bundle": {
+                  "image": "channel-plugin",
+                  "pkg": "./cmd/fdbase-channel-plugin",
+                  "bin": "fdbase-channel-plugin",
+                  "target": "runtime",
+              },
+              "ext-conn-feishu-docs": {
+                  "image": "ext-conn-feishu-docs",
+                  "pkg": "./ext-conn-feishu-docs",
+                  "bin": "ext-conn-feishu-docs",
+                  "target": "runtime-plugin",
+              },
+              "ext-conn-notion": {
+                  "image": "ext-conn-notion",
+                  "pkg": "./ext-conn-notion",
+                  "bin": "ext-conn-notion",
+                  "target": "runtime-plugin",
+              },
+              "ext-conn-confluence": {
+                  "image": "ext-conn-confluence",
+                  "pkg": "./ext-conn-confluence",
+                  "bin": "ext-conn-confluence",
+                  "target": "runtime-plugin",
+              },
+          }
+
+          if event == "workflow_dispatch":
+              plugins = (os.environ.get("INPUT_PLUGINS") or "all").strip()
+              version = (os.environ.get("INPUT_VERSION") or "").strip().lstrip("v")
+              push_oci = (os.environ.get("INPUT_PUSH_OCI") or "false").lower() == "true"
+          else:
+              if "/v" in ref_name:
+                  slug, version = ref_name.rsplit("/v", 1)
+                  plugins = slug.strip()
+                  push_oci = plugins in all_oci
+              else:
+                  plugins = "all"
+                  version = ref_name.lstrip("v")
+                  push_oci = True
+
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?", version):
+              raise SystemExit(f"ERROR: invalid SemVer version '{version}'")
+
+          if plugins == "all":
+              oci_list = list(all_oci.values())
+          else:
+              selected = [p.strip() for p in plugins.split(",") if p.strip()]
+              seen = set()
+              oci_list = []
+              for slug in selected:
+                  key = "channel-bundle" if slug == "channel-bundle" else slug
+                  if key in all_oci and all_oci[key]["image"] not in seen:
+                      seen.add(all_oci[key]["image"])
+                      oci_list.append(all_oci[key])
+
+          should_push_oci = push_oci and len(oci_list) > 0
+          is_prerelease = "-" in version
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"plugins={plugins}\n")
+              fh.write(f"version={version}\n")
+              fh.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
+              fh.write(f"owner={owner}\n")
+              fh.write(f"should_push_oci={'true' if should_push_oci else 'false'}\n")
+              fh.write(f"oci_matrix={json.dumps(oci_list, separators=(',', ':'))}\n")
+
+          print(
+              f"Resolved release: owner={owner} plugins={plugins} version={version} "
+              f"prerelease={is_prerelease} push_oci={should_push_oci} oci_count={len(oci_list)}"
+          )
+          PY
+
+      - name: Run vet, race test & manifest gate
         run: |
           set -euo pipefail
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "plugins=${{ inputs.plugins }}" >> "$GITHUB_OUTPUT"
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-            echo "should_push_oci=${{ inputs.push_oci }}" >> "$GITHUB_OUTPUT"
-          else
-            TAG="${GITHUB_REF_NAME}"
-            if [[ "${TAG}" == */v* ]]; then
-              SLUG="${TAG%/v*}"
-              VER="${TAG##*/v}"
-              echo "plugins=${SLUG}" >> "$GITHUB_OUTPUT"
-              echo "version=${VER}" >> "$GITHUB_OUTPUT"
-              if [[ "${SLUG}" == "channel-bundle" ]]; then
-                echo "should_push_oci=true" >> "$GITHUB_OUTPUT"
-              else
-                echo "should_push_oci=false" >> "$GITHUB_OUTPUT"
-              fi
-            else
-              VER="${TAG#v}"
-              echo "plugins=all" >> "$GITHUB_OUTPUT"
-              echo "version=${VER}" >> "$GITHUB_OUTPUT"
-              echo "should_push_oci=true" >> "$GITHUB_OUTPUT"
-            fi
+          if grep -Eq '^[[:space:]]*replace[[:space:]]' go.mod; then
+            echo "ERROR: go.mod must not contain local replace directives" >&2
+            exit 1
           fi
-
-      - name: Run test & manifest gate
-        run: |
           CGO_ENABLED=0 go vet ./...
           go test -race -count=1 ./...
           python3 scripts/validate_manifests.py
 
-      - name: Package per-arch Tier 2 .fdbpkg (linux-amd64, linux-arm64, darwin-arm64)
+      - name: Package per-arch Tier 2 .fdbpkg bundles (linux-amd64, linux-arm64, darwin-arm64)
         run: |
+          set -euo pipefail
+          rm -rf dist
           bash scripts/package-tier2.sh \
             --plugins "${{ steps.meta.outputs.plugins }}" \
             --targets "linux/amd64,linux/arm64,darwin/arm64" \
-            --version "${{ steps.meta.outputs.version }}"
+            --version "${{ steps.meta.outputs.version }}" \
+            --out-dir dist
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
 
       - name: Upload Tier 2 .fdbpkg artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fdbase-plugins-tier2-${{ steps.meta.outputs.version }}
           path: dist/*
           if-no-files-found: error
+          retention-days: 14
 
       - name: Publish GitHub Release on tag push
         if: startsWith(github.ref, 'refs/tags/')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create "${GITHUB_REF_NAME}" dist/* \
-            --title "${GITHUB_REF_NAME}" \
-            --generate-notes
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: FDBase Plugins ${{ github.ref_name }}
+          prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.fdbpkg
+            dist/SHA256SUMS.txt
 
   publish-oci:
-    name: Build & Push ghcr.io/fdbase/channel-plugin OCI
-    needs: package-tier2
+    name: Build & Push ghcr.io/${{ needs.package-tier2.outputs.owner }}/${{ matrix.image }}
+    needs: [package-tier2]
     if: needs.package-tier2.outputs.should_push_oci == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.package-tier2.outputs.oci_matrix) }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: Set up QEMU & Buildx
-        uses: docker/setup-qemu-action@v3
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Login to GHCR
-        uses: docker/login-action@v3
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push multi-arch channel-plugin image
-        uses: docker/build-push-action@v6
+      - name: Compute OCI image tags
+        id: tags
+        env:
+          OWNER: ${{ needs.package-tier2.outputs.owner }}
+          IMAGE: ${{ matrix.image }}
+          VERSION: ${{ needs.package-tier2.outputs.version }}
+          IS_PRE: ${{ needs.package-tier2.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          {
+            echo "tags<<EOF"
+            echo "ghcr.io/${OWNER}/${IMAGE}:${VERSION}"
+            if [[ "${IS_PRE}" != "true" ]]; then
+              echo "ghcr.io/${OWNER}/${IMAGE}:latest"
+            fi
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Build and push multi-arch OCI image (linux/amd64, linux/arm64)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          file: Dockerfile
+          target: ${{ matrix.target }}
           platforms: linux/amd64,linux/arm64
           push: true
+          provenance: mode=max
+          sbom: true
           build-args: |
             VERSION=${{ needs.package-tier2.outputs.version }}
-          tags: |
-            ghcr.io/fdbase/channel-plugin:${{ needs.package-tier2.outputs.version }}
-            ghcr.io/fdbase/channel-plugin:latest
+            PLUGIN_PKG=${{ matrix.pkg }}
+            PLUGIN_BIN=${{ matrix.bin }}
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.package-tier2.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=Apache-2.0
+          cache-from: type=gha,scope=plugin-${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=plugin-${{ matrix.image }}
+
+      - name: Record published OCI digest
+        env:
+          OWNER: ${{ needs.package-tier2.outputs.owner }}
+          IMAGE: ${{ matrix.image }}
+          VERSION: ${{ needs.package-tier2.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          echo "OCI_PUBLISHED ghcr.io/${OWNER}/${IMAGE}:${VERSION} ${DIGEST}"
+          echo "- \`ghcr.io/${OWNER}/${IMAGE}:${VERSION}\` -> \`${DIGEST}\`" >> "${GITHUB_STEP_SUMMARY}"
