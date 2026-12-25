@@ -1,8 +1,8 @@
 # FDBase Official Plugins (`github.com/fdbase/plugins`)
 
-Official plugins for [FDBase](https://github.com/fdbase/fdbase) — 26 standalone plugins covering IM chat channels, enterprise knowledge base connectors, Office document suites, official Project Management, bidirectional external PM connectors, and offline business operations flagship plugins. Each plugin lives in its own folder with a manifest, an `icon.svg`, and user-facing docs (`README.md` / `README.zh-CN.md`), following the [FDBase Extension Standard](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md).
+Official plugins for [FDBase](https://github.com/fdbase/fdbase) — 28 standalone plugins covering IM chat channels, enterprise knowledge base & data connectors, Office document suites, official Project Management, bidirectional external PM connectors, offline business operations flagship plugins, and official Tier 1.5 Trusted ESM workbenches. Each plugin lives in its own folder with a manifest, an `icon.svg`, and user-facing docs (`README.md` / `README.zh-CN.md`), following the [FDBase Extension Standard](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md).
 
-## Included Plugins (26)
+## Included Plugins (28)
 
 ### IM Channels (7)
 Connect your team's daily chat tool so members can ask AI questions and approve actions right inside chat:
@@ -14,9 +14,10 @@ Connect your team's daily chat tool so members can ask AI questions and approve 
 - [`channel-discord`](channel-discord/) — Discord
 - [`channel-whatsapp-cloud`](channel-whatsapp-cloud/) — WhatsApp
 
-### Enterprise KB Connectors (4)
-Sync documents and permissions from external workspaces into FDBase:
+### Enterprise KB & Data Connectors (5)
+Sync documents, structured tables, and permissions from external workspaces into FDBase:
 - [`ext-conn-feishu-docs`](ext-conn-feishu-docs/) — Feishu Docs
+- [`ext-conn-feishu-bitable`](ext-conn-feishu-bitable/) — Feishu Bitable (zero-downtime projection & HITL writeback)
 - [`ext-conn-notion`](ext-conn-notion/) — Notion
 - [`ext-conn-confluence`](ext-conn-confluence/) — Confluence
 - [`ext-conn-m365`](ext-conn-m365/) — Microsoft 365 (OneDrive & SharePoint)
@@ -48,6 +49,10 @@ Pure-offline business automation plugins for daily sales, procurement, finance, 
 - [`ext-atomic-handover`](ext-atomic-handover/) — One-Click Employee Handover (inventory and atomically transfer customer accounts, orders, receivables, reconciliation pages, approvals, and AI assistants with dry-run checks, one-click rollback, and auto-compiled customer playbooks)
 - [`ext-ceo-cockpit`](ext-ceo-cockpit/) — Executive Profit Cockpit (exact integer-cent true profit breakdown, overdue receivables aging, stagnant inventory & delayed delivery scanning, risk alerts, and 60-second executive morning brief)
 
+### Official Frontend Workbenches (Tier 1.5 Trusted ESM) (1)
+Ed25519-signed first-party frontend workbenches hosted same-origin by `fdbased` with zero main-shell bundle bloat and zero CSP relaxation:
+- [`plugin-tables-pro`](plugin-tables-pro/) — Tables Pro Workbench (VisActor VTable 60fps canvas grid, 7 views, Tone UI v1.3 overlay editors, and 4 in-table extension slots)
+
 ## Standard Plugin Folder Structure
 
 Every plugin folder follows the same layout so FDBase and the website store can load it automatically:
@@ -67,6 +72,7 @@ Every plugin folder follows the same layout so FDBase and the website store can 
 - **Container images (GHCR)**: Multi-arch (`linux/amd64`, `linux/arm64`) non-root (`UID 10002`) images:
   - `ghcr.io/fdbase/channel-plugin:<version>`
   - `ghcr.io/fdbase/ext-conn-feishu-docs:<version>`
+  - `ghcr.io/fdbase/ext-conn-feishu-bitable:<version>`
   - `ghcr.io/fdbase/ext-conn-notion:<version>`
   - `ghcr.io/fdbase/ext-conn-confluence:<version>`
   - `ghcr.io/fdbase/ext-conn-m365:<version>`
@@ -86,8 +92,8 @@ Every plugin folder follows the same layout so FDBase and the website store can 
   - `ghcr.io/fdbase/ext-atomic-handover:<version>`
   - `ghcr.io/fdbase/ext-ceo-cockpit:<version>`
 - **Release tags**:
-  - Full release (all 26 plugins): `v<semver>` (e.g. `v0.10.0`)
-  - Single-plugin release: `<slug>/v<semver>` (e.g. `channel-dingtalk/v0.10.0`, `ext-pm/v0.10.0`, `ext-external-portal/v0.10.0`)
+  - Full release (all 27 sidecar plugins + 1 Tier 1.5 ESM): `v<semver>` (e.g. `v0.10.0`)
+  - Single-plugin release: `<slug>/v<semver>` (e.g. `channel-dingtalk/v0.10.0`, `ext-pm/v0.10.0`, `ext-conn-feishu-bitable/v0.10.0`, `ext-external-portal/v0.10.0`)
 
 ## Local Development & Verification
 
