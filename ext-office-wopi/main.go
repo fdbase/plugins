@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/fdbase/plugins/internal/wireenv"
 )
 
 // Version is injected at release build time via -ldflags "-X main.Version=...".
@@ -49,10 +51,8 @@ func envIntOrDefault(key string, fallback int) int {
 }
 
 func main() {
+	wireFlags := wireenv.RegisterFlags(flag.CommandLine, wireenv.TransportReverseWS)
 	var (
-		transport          = flag.String("transport", envOrDefault("FDBASE_WIRE_TRANSPORT", "reverse_ws"), "wire v2 transport: reverse_ws | unix_socket | streamable_http")
-		endpoint           = flag.String("endpoint", envOrDefault("FDBASE_WIRE_ENDPOINT", "ws://127.0.0.1:8080/api/v1/ext/wire/ws"), "host Reverse WS or Streamable HTTP endpoint")
-		sockPath           = flag.String("socket", envOrDefault("FDBASE_WIRE_SOCKET", ""), "host Unix Domain Socket path")
 		token              = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
 		heartbeat          = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
 		wopiListenAddr     = flag.String("wopi-listen", envOrDefault("WOPI_LISTEN_ADDR", defaultWOPIListenAddr), "WOPI Host HTTP listen address")
@@ -68,13 +68,14 @@ func main() {
 		verifyEngineAtBoot = flag.Bool("verify-engine-at-boot", envBoolOrDefault("WOPI_VERIFY_ENGINE_AT_BOOT", true), "Verify ONLYOFFICE >= 10.0.0 version redline on startup")
 	)
 	flag.Parse()
+	wireCfg := wireFlags.Resolve()
 
 	plug, err := NewPlugin(Config{
 		Slug:                 defaultWOPISlug,
 		Version:              Version,
-		Transport:            *transport,
-		Endpoint:             *endpoint,
-		SocketPath:           *sockPath,
+		Transport:            wireCfg.Transport,
+		Endpoint:             wireCfg.Endpoint,
+		SocketPath:           wireCfg.SocketPath,
 		Token:                *token,
 		HeartbeatInterval:    *heartbeat,
 		WOPIListenAddr:       *wopiListenAddr,

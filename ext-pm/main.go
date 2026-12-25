@@ -10,21 +10,22 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/fdbase/plugins/internal/wireenv"
 )
 
 // Version is injected at release build time via -ldflags "-X main.Version=...".
 var Version = DefaultPluginVersion
 
 func main() {
+	wireFlags := wireenv.RegisterFlags(flag.CommandLine, wireenv.TransportUnixSocket)
 	var (
-		transport = flag.String("transport", envOrDefault("FDBASE_WIRE_TRANSPORT", "unix_socket"), "wire v2 transport: unix_socket | reverse_ws | streamable_http")
-		socket    = flag.String("socket", os.Getenv("FDBASE_WIRE_SOCKET"), "host Unix Domain Socket path")
-		endpoint  = flag.String("endpoint", envOrDefault("FDBASE_WIRE_ENDPOINT", "ws://127.0.0.1:8080/api/v1/ext/wire/ws"), "host Reverse WS or Streamable HTTP endpoint")
 		token     = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
 		dbURL     = flag.String("database-url", os.Getenv("FDBASE_PLUGIN_DATABASE_URL"), "isolated PostgreSQL 17 app_pm database URL (memory mode when empty)")
 		heartbeat = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
 	)
 	flag.Parse()
+	wireCfg := wireFlags.Resolve()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -46,9 +47,9 @@ func main() {
 	plugin, err := NewPlugin(PluginConfig{
 		Slug:              DefaultPluginSlug,
 		Version:           Version,
-		Transport:         *transport,
-		SocketPath:        *socket,
-		Endpoint:          *endpoint,
+		Transport:         wireCfg.Transport,
+		SocketPath:        wireCfg.SocketPath,
+		Endpoint:          wireCfg.Endpoint,
 		Token:             *token,
 		HeartbeatInterval: *heartbeat,
 		Store:             store,
@@ -63,13 +64,6 @@ func main() {
 		slog.Error("ext-pm exited with error", "error", scrubSecret(err.Error(), *dbURL, *token))
 		os.Exit(1)
 	}
-}
-
-func envOrDefault(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	return fallback
 }
 
 func scrubSecret(msg string, secrets ...string) string {

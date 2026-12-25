@@ -14,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/fdbase/plugins/internal/wireenv"
 )
 
 // Version is injected at release build time via -ldflags "-X main.Version=...".
@@ -127,11 +129,9 @@ func startHealthServer(ctx context.Context, addr string, plug *Plugin) *http.Ser
 }
 
 func main() {
+	wireFlags := wireenv.RegisterFlags(flag.CommandLine, wireenv.TransportReverseWS)
 	var (
 		healthProbeURL        = flag.String("healthcheck-url", "", "optional one-shot HTTP GET probe URL for scratch container healthchecks")
-		transport             = flag.String("transport", envOrDefault("FDBASE_WIRE_TRANSPORT", "reverse_ws"), "wire v2 transport: reverse_ws | unix_socket | streamable_http")
-		endpoint              = flag.String("endpoint", envOrDefault("FDBASE_WIRE_ENDPOINT", "ws://127.0.0.1:8080/api/v1/ext/wire/ws"), "host Reverse WS or Streamable HTTP endpoint")
-		sockPath              = flag.String("socket", envOrDefault("FDBASE_WIRE_SOCKET", ""), "host Unix Domain Socket path")
 		token                 = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
 		heartbeat             = flag.Duration("heartbeat", envDurationOrDefault("FDBASE_WIRE_HEARTBEAT", defaultHeartbeatInterval), "plugin.health heartbeat interval")
 		backend               = flag.String("backend", envOrDefault("OFFICE_PREVIEW_BACKEND", backendAuto), "conversion backend: auto | gotenberg | local_soffice | unoserver")
@@ -152,6 +152,7 @@ func main() {
 		healthAddr            = flag.String("health-addr", envOrDefault("OFFICE_PREVIEW_HEALTH_ADDR", ""), "optional local HTTP address serving /healthz (e.g. :18090)")
 	)
 	flag.Parse()
+	wireCfg := wireFlags.Resolve()
 
 	if strings.TrimSpace(*healthProbeURL) != "" {
 		os.Exit(runHealthcheckProbe(strings.TrimSpace(*healthProbeURL)))
@@ -161,9 +162,9 @@ func main() {
 	plug, err := NewPlugin(Config{
 		Slug:                   defaultPluginSlug,
 		Version:                Version,
-		Transport:              *transport,
-		Endpoint:               *endpoint,
-		SocketPath:             *sockPath,
+		Transport:              wireCfg.Transport,
+		Endpoint:               wireCfg.Endpoint,
+		SocketPath:             wireCfg.SocketPath,
 		Token:                  *token,
 		HeartbeatInterval:      *heartbeat,
 		Backend:                *backend,

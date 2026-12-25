@@ -523,11 +523,27 @@ func TestSlack_SocketMode_EndToEnd_Ack_Disconnect_Reconnect_AndWebhookParity(t *
 		t.Fatalf("expected >= 3 socket mode opens & ws connections, got open=%d ws=%d", openCalls.Load(), wsConns.Load())
 	}
 
-	// Verify all envelopes were ACKed.
-	ackMu.Lock()
-	ackJoined := strings.Join(acks, ",")
-	ackMu.Unlock()
-	for _, wantAck := range []string{"env-msg-1", "env-bot-1", "env-act-1", "env-mention-2", "env-after-drop-3"} {
+	// Verify all envelopes were ACKed (wait briefly for the final WS ACK frame to be read by the mock server).
+	wantAcks := []string{"env-msg-1", "env-bot-1", "env-act-1", "env-mention-2", "env-after-drop-3"}
+	ackDeadline := time.Now().Add(2 * time.Second)
+	var ackJoined string
+	for {
+		ackMu.Lock()
+		ackJoined = strings.Join(acks, ",")
+		ackMu.Unlock()
+		allFound := true
+		for _, wantAck := range wantAcks {
+			if !strings.Contains(ackJoined, wantAck) {
+				allFound = false
+				break
+			}
+		}
+		if allFound || time.Now().After(ackDeadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, wantAck := range wantAcks {
 		if !strings.Contains(ackJoined, wantAck) {
 			t.Fatalf("missing ACK for %q in %q", wantAck, ackJoined)
 		}
