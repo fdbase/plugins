@@ -14,9 +14,13 @@
   "license": "Apache-2.0",
   "runtime": {
     "tier": "sidecar",
-    "transport": "reverse_ws",
-    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "transport": "unix_socket",
     "healthcheck": "/healthz"
+  },
+  "storage": {
+    "pgIsolation": "app_schema",
+    "schemaName": "app_atomic_handover",
+    "migrationsDir": "./migrations"
   },
   "configSchema": {
     "type": "object",
@@ -25,7 +29,7 @@
         "type": "string",
         "default": "",
         "title": "Local Persistence File Path",
-        "description": "Optional local JSON file path for atomic crash-safe persistence of handover plans, snapshots, and audit trails. Leave empty for in-memory mode."
+        "description": "Optional local JSON file path for atomic crash-safe persistence of handover plans, snapshots, and audit trails when PostgreSQL is not configured. Leave empty for pure in-memory fallback mode."
       },
       "high_value_threshold_cents": {
         "type": "integer",
@@ -55,6 +59,9 @@
   },
   "provides": [
     "cap.handover.atomic/v1",
+    "http.invoke",
+    "http.assets",
+    "fdb.tool.provider",
     "tool.handover.create_plan",
     "tool.handover.execute",
     "tool.handover.rollback",
@@ -124,5 +131,48 @@
       "space:write"
     ],
     "egressDomains": []
-  }
+  },
+  "uiSlots": [
+    {
+      "id": "atomic-handover-nav",
+      "slot": "nav.workspace",
+      "title": {
+        "en": "Employee Handover",
+        "zh-CN": "离职一键交接"
+      },
+      "icon": "arrow-right-left",
+      "path": "/apps/ext-atomic-handover",
+      "order": 48,
+      "required_role": "member",
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "id": "atomic-handover-workspace",
+      "slot": "view.route",
+      "title": {
+        "en": "One-Click Employee Handover",
+        "zh-CN": "员工离职一键交接工作台"
+      },
+      "icon": "arrow-right-left",
+      "path": "/apps/ext-atomic-handover",
+      "entry": "/apps/ext-atomic-handover/index.html",
+      "order": 48,
+      "required_role": "member",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "summary_card",
+        "api_base": "/api/v1/ext/routes/ext-atomic-handover",
+        "static_base": "/apps/ext-atomic-handover"
+      }
+    }
+  ]
 }

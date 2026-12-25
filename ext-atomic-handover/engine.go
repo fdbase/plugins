@@ -36,12 +36,12 @@ func (c EngineConfig) normalized() EngineConfig {
 // HandoverEngine implements dry-run planning, atomic execution, one-click rollback,
 // hash-chained audit reporting, and customer handover playbook compilation.
 type HandoverEngine struct {
-	store *HandoverStore
+	store HandoverStorage
 	cfg   EngineConfig
 }
 
 // NewHandoverEngine constructs a HandoverEngine over store with normalized guardrails.
-func NewHandoverEngine(store *HandoverStore, cfg EngineConfig) *HandoverEngine {
+func NewHandoverEngine(store HandoverStorage, cfg EngineConfig) *HandoverEngine {
 	return &HandoverEngine{
 		store: store,
 		cfg:   cfg.normalized(),
@@ -733,14 +733,24 @@ func (e *HandoverEngine) GetAuditReport(req AuditReportRequest) (*AuditReportRes
 	fromEmp := plan.FromEmployee
 	toEmp := plan.ToEmployee
 	summary := plan.Summary
+	createdAt := plan.CreatedAt
+	updatedAt := plan.UpdatedAt
 
 	return &AuditReportResult{
 		PlanID:            plan.PlanID,
 		Status:            plan.Status,
 		HandoverType:      plan.HandoverType,
+		Reason:            plan.Reason,
+		EffectiveDate:     plan.EffectiveDate,
+		PlanHash:          plan.PlanHash,
+		CreatedBy:         plan.CreatedBy,
+		CreatedAt:         &createdAt,
+		UpdatedAt:         &updatedAt,
 		FromEmployee:      &fromEmp,
 		ToEmployee:        &toEmp,
 		Summary:           &summary,
+		Assets:            plan.Assets,
+		Actions:           plan.Actions,
 		Risks:             plan.Risks,
 		Execution:         plan.Execution,
 		Rollback:          plan.Rollback,
