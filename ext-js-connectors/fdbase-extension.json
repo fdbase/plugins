@@ -1,0 +1,106 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-js-connectors",
+  "slug": "ext-js-connectors",
+  "version": "0.1.0",
+  "name": {
+    "en": "JS Connectors Runtime (Activepieces & Community Shim)",
+    "zh-CN": "JS 连接器运行时（Activepieces 与社区垫片）"
+  },
+  "description": {
+    "en": "Isolated Tier D Node 22 runtime hosting pure-MIT Activepieces pieces and a 100% clean-room Apache-2.0 shim for MIT/Apache-2.0 community n8n-nodes-* packages over FDBase ext/wire v2 with SPDX transitive license gating, UID 10002 isolation, and netsec SSRF enforcement.",
+    "zh-CN": "隔离的 Tier D Node 22 连接器运行时，通过 FDBase ext/wire v2 同时承载纯 MIT Activepieces Pieces 与 100% 干净室自研的 MIT/Apache-2.0 社区 n8n-nodes-* 垫片，内置全依赖树 SPDX 许可门禁、UID 10002 隔离与 netsec SSRF 出站防护。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "container",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "data_dir": {
+        "type": "string",
+        "default": "/var/lib/fdbase-js-connectors",
+        "title": "Runtime Data Directory",
+        "description": "Writable UID 10002 directory for installed connector packages, runtime state, and package metadata."
+      },
+      "offline_cache_dir": {
+        "type": "string",
+        "default": "/var/cache/fdbase-js-connectors",
+        "title": "Offline Package Cache Directory",
+        "description": "Optional air-gapped local directory or npm/pnpm cache containing pre-vetted MIT/Apache-2.0 connector packages."
+      },
+      "netsec_http_proxy": {
+        "type": "string",
+        "title": "Netsec HTTP Proxy URL",
+        "description": "Mandatory outbound HTTP proxy URL pointing to FDBase netsec SSRF guard."
+      },
+      "netsec_https_proxy": {
+        "type": "string",
+        "title": "Netsec HTTPS Proxy URL",
+        "description": "Mandatory outbound HTTPS proxy URL pointing to FDBase netsec SSRF guard."
+      },
+      "netsec_no_proxy": {
+        "type": "string",
+        "default": "",
+        "title": "No Proxy List",
+        "description": "Optional comma-separated NO_PROXY exclusions (empty by default to prevent loopback or metadata SSRF bypass)."
+      },
+      "max_concurrency": {
+        "type": "integer",
+        "default": 16,
+        "minimum": 1,
+        "maximum": 128,
+        "title": "Max Concurrent Invocations",
+        "description": "Maximum number of concurrent tool, option, or trigger executions across loaded JS connectors."
+      },
+      "strict_spdx_allowlist": {
+        "type": "boolean",
+        "default": true,
+        "title": "Enforce Strict OSI SPDX Allowlist",
+        "description": "When true (mandatory for production), recursively verifies every direct and transitive dependency against permissive OSI licenses and hard-rejects SUL/GPL/AGPL/SSPL/unknown licenses."
+      },
+      "plugin_auth_token": {
+        "type": "string",
+        "title": "Host Wire Auth Token",
+        "description": "Bearer / X-FDBase-Plugin-Token credential for ext/wire v2 authentication, managed exclusively by FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "rpc_hmac_secret": {
+        "type": "string",
+        "title": "HTTP RPC HMAC Signing Secret",
+        "description": "Optional HMAC-SHA256 shared secret for verifying X-FDBase-Signature on Streamable HTTP /rpc requests.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      }
+    }
+  },
+  "provides": [
+    "fdb.tool.provider",
+    "cap.activepieces.runtime/v1",
+    "cap.n8n.community.shim/v1"
+  ],
+  "events": {
+    "emits": [
+      "ext.ext-js-connectors.trigger.fired",
+      "ext.ext-js-connectors.activepieces.trigger",
+      "ext.ext-js-connectors.n8n.trigger",
+      "ext.ext-js-connectors.package.loaded"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read",
+      "workflow:execute",
+      "model:llm"
+    ],
+    "egressDomains": []
+  }
+}
