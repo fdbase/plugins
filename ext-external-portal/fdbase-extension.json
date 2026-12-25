@@ -14,9 +14,13 @@
   "license": "Apache-2.0",
   "runtime": {
     "tier": "sidecar",
-    "transport": "reverse_ws",
-    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "transport": "unix_socket",
     "healthcheck": "/healthz"
+  },
+  "storage": {
+    "pgIsolation": "app_schema",
+    "schemaName": "app_external_portal",
+    "migrationsDir": "./migrations"
   },
   "configSchema": {
     "type": "object",
@@ -48,7 +52,7 @@
         "type": "string",
         "default": "",
         "title": "Local Persistence Directory",
-        "description": "Optional local directory for atomic JSON state persistence. When empty, runs purely in memory."
+        "description": "Optional local directory for atomic JSON state persistence when PostgreSQL 17 app_schema is not configured. When empty, runs purely in memory."
       },
       "extra_strip_fields": {
         "type": "array",
@@ -62,6 +66,9 @@
   },
   "provides": [
     "cap.external.portal/v1",
+    "http.invoke",
+    "http.assets",
+    "fdb.tool.provider",
     "tool.portal.create_link",
     "tool.portal.revoke_link",
     "tool.portal.get_status",
@@ -142,5 +149,48 @@
       "space:write"
     ],
     "egressDomains": []
-  }
+  },
+  "uiSlots": [
+    {
+      "id": "external-portal-nav",
+      "slot": "nav.workspace",
+      "title": {
+        "en": "Partner Portal",
+        "zh-CN": "免登录对账页"
+      },
+      "icon": "share-2",
+      "path": "/apps/ext-external-portal",
+      "order": 42,
+      "required_role": "member",
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "id": "external-portal-workspace",
+      "slot": "view.route",
+      "title": {
+        "en": "External Partner Portal",
+        "zh-CN": "免登录对账工作台"
+      },
+      "icon": "share-2",
+      "path": "/apps/ext-external-portal",
+      "entry": "/apps/ext-external-portal/index.html",
+      "order": 42,
+      "required_role": "member",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "summary_card",
+        "api_base": "/api/v1/ext/routes/ext-external-portal",
+        "static_base": "/apps/ext-external-portal"
+      }
+    }
+  ]
 }
