@@ -8,8 +8,8 @@
     "zh-CN": "Notion"
   },
   "description": {
-    "en": "Sync Notion pages and databases so team knowledge stays ready for AI.",
-    "zh-CN": "同步 Notion 页面与数据库。"
+    "en": "Sync Notion pages and databases with full block-tree rendering and offline Notion export ZIP import.",
+    "zh-CN": "高保真同步 Notion 全块树页面与数据库，并支持 Notion 离线导出 ZIP 安全导入。"
   },
   "license": "Apache-2.0",
   "runtime": {
@@ -41,7 +41,20 @@
     }
   },
   "provides": [
-    "cap.kb.connector/v1"
+    "cap.kb.connector/v1",
+    "tool.notion.import_zip"
+  ],
+  "tools": [
+    {
+      "name": "notion.import_zip",
+      "title": "Import Notion Export ZIP",
+      "description": "Safely unpack a Notion Markdown & CSV export ZIP offline: enforces Zip-Slip/Zip-Bomb/symlink guardrails, strips 32-char hex IDs with collision disambiguation, rewrites URL-encoded relative links & backlinks, and extracts CSV database table_imports schemas.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    }
   ],
   "events": {
     "emits": [
