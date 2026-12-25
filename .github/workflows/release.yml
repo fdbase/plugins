@@ -240,6 +240,36 @@ jobs:
                   "bin": "ext-erp-sync",
                   "target": "ext-erp-sync",
               },
+              "channel-feishu": {
+                  "image": "channel-feishu",
+                  "pkg": "./channel-feishu",
+                  "bin": "channel-feishu",
+                  "target": "channel-feishu",
+              },
+              "channel-wecom": {
+                  "image": "channel-wecom",
+                  "pkg": "./channel-wecom",
+                  "bin": "channel-wecom",
+                  "target": "channel-wecom",
+              },
+              "channel-email": {
+                  "image": "channel-email",
+                  "pkg": "./channel-email",
+                  "bin": "channel-email",
+                  "target": "channel-email",
+              },
+              "ext-conn-gdrive": {
+                  "image": "ext-conn-gdrive",
+                  "pkg": "./ext-conn-gdrive",
+                  "bin": "ext-conn-gdrive",
+                  "target": "ext-conn-gdrive",
+              },
+              "ext-conn-feishu-drive": {
+                  "image": "ext-conn-feishu-drive",
+                  "pkg": "./ext-conn-feishu-drive",
+                  "bin": "ext-conn-feishu-drive",
+                  "target": "ext-conn-feishu-drive",
+              },
           }
 
           if event == "workflow_dispatch":
@@ -266,7 +296,7 @@ jobs:
               seen = set()
               oci_list = []
               for slug in selected:
-                  key = "channel-plugin" if slug.startswith("channel-") else slug
+                  key = slug if slug in all_oci else ("channel-plugin" if slug.startswith("channel-") else slug)
                   if key in all_oci and all_oci[key]["image"] not in seen:
                       seen.add(all_oci[key]["image"])
                       oci_list.append(all_oci[key])

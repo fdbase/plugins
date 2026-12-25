@@ -1,0 +1,121 @@
+{
+  "schemaVersion": "fdbase.ext/v1",
+  "id": "fdbase.channel-wecom",
+  "slug": "channel-wecom",
+  "version": "0.9.0",
+  "name": {
+    "en": "WeCom (Enterprise WeChat)",
+    "zh-CN": "企业微信"
+  },
+  "description": {
+    "en": "Deliver app messages, interactive template cards, and AES-CBC verified approval callbacks inside Enterprise WeChat (WeCom).",
+    "zh-CN": "在企业微信中推送应用消息与模板卡片，通过 AES-CBC 回调加解密与验签处理审批回传。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/channels/channel-wecom/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "corp_id",
+      "secret"
+    ],
+    "properties": {
+      "corp_id": {
+        "type": "string",
+        "title": "WeCom Corp ID",
+        "description": "Enterprise WeChat organization CorpID (ww...)."
+      },
+      "agent_id": {
+        "type": "string",
+        "title": "Application Agent ID",
+        "description": "Numeric WeCom self-built application AgentId."
+      },
+      "secret": {
+        "type": "string",
+        "title": "Application Secret",
+        "description": "WeCom application CorpSecret managed exclusively by the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "token": {
+        "type": "string",
+        "title": "Callback Verification Token",
+        "description": "WeCom Receive Message callback Token used for SHA1 msg_signature verification.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "encoding_aes_key": {
+        "type": "string",
+        "title": "Callback EncodingAESKey",
+        "description": "43-character Base64 EncodingAESKey used for WeCom AES-256-CBC callback decryption.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "api_base_url": {
+        "type": "string",
+        "default": "https://qyapi.weixin.qq.com",
+        "title": "WeCom API Base URL",
+        "description": "Enterprise WeChat API base URL (default https://qyapi.weixin.qq.com)."
+      },
+      "default_target": {
+        "type": "string",
+        "title": "Default Target",
+        "description": "Fallback WeCom userid, party:<id>, tag:<id>, or @all when target is omitted."
+      },
+      "pwa_base_url": {
+        "type": "string",
+        "format": "uri",
+        "title": "FDBase Mobile PWA Base URL",
+        "description": "Base URL used for fallback approval links in template_card actions."
+      },
+      "dry_run": {
+        "type": "boolean",
+        "default": false,
+        "title": "Dry-Run Mode",
+        "description": "When true, renders WeCom template_card payloads without performing outbound API calls."
+      }
+    }
+  },
+  "contributes": {
+    "channels": [
+      {
+        "driver": "wecom",
+        "supportsCards": true,
+        "supportsButtons": true,
+        "maxCallbackTokenBytes": 32,
+        "unofficial": false
+      }
+    ]
+  },
+  "events": {
+    "subscribes": [
+      "approval.created",
+      "approval.decided",
+      "conv.message.created"
+    ],
+    "emits": [
+      "ext.channel-wecom.message.received",
+      "ext.channel-wecom.card.action"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "channel:send",
+      "channel:receive",
+      "approval:decide",
+      "conv:write"
+    ],
+    "egressDomains": [
+      "qyapi.weixin.qq.com"
+    ]
+  }
+}

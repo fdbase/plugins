@@ -10,7 +10,8 @@
 
 ## 2. Layout
 - `cmd/fdbase-channel-plugin/`: 7 IM channels (`channel-{slack,telegram,dingtalk,wechat-clawbot,discord,whatsapp-cloud,teams}`).
-- `ext-conn-{feishu-docs,feishu-bitable,notion,confluence,m365}/`: 5 KB & Bitable connectors (`cap.kb.connector/v1`).
+- `channel-{feishu,wecom,email}/`: 3 standalone IM & enterprise email channel sidecars (Feishu/Lark, WeCom/Enterprise WeChat, SMTP/IMAP & XOAUTH2 Email).
+- `ext-conn-{feishu-docs,feishu-drive,feishu-bitable,gdrive,notion,confluence,m365}/`: 7 KB, Cloud Drive & Bitable connectors (`cap.kb.connector/v1`).
 - `ext-office-{preview,tools,wopi,wps,yozo}/`: 5 Office sidecars (PDF preview, offline OOXML tools, WOPI, WPS WebOffice, Yozo DCS).
 - `ext-pm/`: Project Management sidecar (`app_pm` isolated schema, embedded `web/` UI, `cap.wire.ontology_provider/v1`, boards/cycles/milestones/Gantt/HITL).
 - `ext-conn-{github,linear,jira,feishu-project}/`: 4 bidirectional PM connectors (GitHub Issues/Projects v2, Linear, Jira Cloud/DC/JSM, Feishu Project/Meego).
@@ -18,7 +19,7 @@
 - `ext-{scenario-sandbox,approval-flow,ai-exam-bench,ai-ledger,erp-sync}/`: 5/5 Wave-2 Business & Governance flagship L2 App Plugins (what-if scenario & cash-flow sandbox, multi-stage enterprise approval flow with SHA-256 audit chain, AI pre-launch exam & red-line bench, micro-unit AI workload & cost ledger, Kingdee/Yonyou/PG read-only incremental ERP sync); all 5 ship isolated PG17 `app_<slug>` storage (`migrations/`) and embedded Tone UI v1.3 workbenches (`/apps/<slug>`).
 - `ext-local-asr/`: Dual-form Python sidecar (`fdbase.asr/v1` over `ext/wire` v2: Mac Tier C zero-resident-VRAM MLX/ANE + Linux GPU Tier D OCI `Dockerfile` + `compose.local-asr-gpu.yml`).
 - `plugin-tables-pro/`: Tier 1.5 Ed25519-signed Trusted ESM workbench (`@fdbase/plugin-tables-pro`) for `mod-tables` (VisActor VTable 60fps canvas grid, 7 views, 4 standard in-table extension slots).
-- `scripts/`: `validate_manifests.py` (all 34 plugins), `package-tier2.sh` · `Dockerfile` · `.github/workflows/{ci,release}.yml`.
+- `scripts/`: `validate_manifests.py` (all 39+ plugins), `package-tier2.sh` · `Dockerfile` · `.github/workflows/{ci,release}.yml`.
 
 ## 3. Mandatory Gates
 ```bash
@@ -32,7 +33,7 @@ for m in */fdbase-extension.json; do fdbase-conformance manifest "$m"; done
 ## 4. Release
 ```bash
 bash scripts/package-tier2.sh --plugins all --targets linux/amd64,linux/arm64,darwin/arm64 --version 0.10.0
-git tag -a v<semver> -m "Release v<semver>" && git push origin v<semver>                           # Full 33-sidecar .fdbpkg + 26 OCI release
-git tag -a <plugin-slug>/v<semver> -m "Release <plugin-slug>/v<semver>" && git push origin <plugin-slug>/v<semver>  # Single plugin (e.g. channel-dingtalk/v0.10.0, ext-pm/v0.10.0, ext-external-portal/v0.10.0, ext-approval-flow/v0.10.0, ext-local-asr/v0.10.0)
+git tag -a v<semver> -m "Release v<semver>" && git push origin v<semver>                           # Full 38-sidecar .fdbpkg + 31 OCI release
+git tag -a <plugin-slug>/v<semver> -m "Release <plugin-slug>/v<semver>" && git push origin <plugin-slug>/v<semver>  # Single plugin (e.g. channel-dingtalk/v0.10.0, channel-feishu/v0.10.0, ext-pm/v0.10.0, ext-external-portal/v0.10.0, ext-approval-flow/v0.10.0, ext-local-asr/v0.10.0)
 ```
-Tier 3 OCI publishes to `ghcr.io/fdbase/{channel-plugin,ext-conn-feishu-docs,ext-conn-feishu-bitable,ext-conn-notion,ext-conn-confluence,ext-conn-m365,ext-office-preview,ext-office-tools,ext-office-wopi,ext-office-wps,ext-office-yozo,ext-pm,ext-conn-github,ext-conn-linear,ext-conn-jira,ext-conn-feishu-project,ext-external-portal,ext-matrix-extractor,ext-ambient-capture,ext-atomic-handover,ext-ceo-cockpit,ext-scenario-sandbox,ext-approval-flow,ext-ai-exam-bench,ext-ai-ledger,ext-erp-sync}` with provenance + SBOM (`workflow_dispatch` supported).
+Tier 3 OCI publishes to `ghcr.io/fdbase/{channel-plugin,channel-feishu,channel-wecom,channel-email,ext-conn-feishu-docs,ext-conn-feishu-drive,ext-conn-feishu-bitable,ext-conn-gdrive,ext-conn-notion,ext-conn-confluence,ext-conn-m365,ext-office-preview,ext-office-tools,ext-office-wopi,ext-office-wps,ext-office-yozo,ext-pm,ext-conn-github,ext-conn-linear,ext-conn-jira,ext-conn-feishu-project,ext-external-portal,ext-matrix-extractor,ext-ambient-capture,ext-atomic-handover,ext-ceo-cockpit,ext-scenario-sandbox,ext-approval-flow,ext-ai-exam-bench,ext-ai-ledger,ext-erp-sync}` with provenance + SBOM (`workflow_dispatch` supported).

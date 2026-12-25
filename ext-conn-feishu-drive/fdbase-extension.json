@@ -1,0 +1,92 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-conn-feishu-drive",
+  "slug": "ext-conn-feishu-drive",
+  "version": "0.9.0",
+  "name": {
+    "en": "Feishu Drive",
+    "zh-CN": "飞书云盘"
+  },
+  "description": {
+    "en": "Incrementally sync Feishu / Lark Drive folders and files with permission metadata, streaming file downloads, and SSRF-hardened egress.",
+    "zh-CN": "增量同步飞书云空间文件夹与文件，镜像权限元数据，零 Base64 流式拉取文件，并内置 SSRF 防护。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "app_id",
+      "app_secret"
+    ],
+    "properties": {
+      "app_id": {
+        "type": "string",
+        "title": "Feishu App ID",
+        "description": "Feishu/Lark enterprise self-built application App ID (cli_xxx)."
+      },
+      "app_secret": {
+        "type": "string",
+        "title": "Feishu App Secret",
+        "description": "Feishu/Lark application App Secret managed exclusively by the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "user_access_token": {
+        "type": "string",
+        "title": "User Access Token (OAuth2)",
+        "description": "Optional Feishu OAuth2 user_access_token used instead of tenant_access_token to sync a user's personal cloud space.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "tenant_key": {
+        "type": "string",
+        "title": "Feishu Tenant Key",
+        "description": "Optional tenant_key used to align external open_id mappings with user_identities."
+      },
+      "api_base_url": {
+        "type": "string",
+        "default": "https://open.feishu.cn",
+        "title": "OpenAPI Base URL",
+        "description": "Feishu (https://open.feishu.cn) or Lark (https://open.larksuite.com) API base URL."
+      },
+      "root_folder_id": {
+        "type": "string",
+        "title": "Root Folder ID",
+        "description": "Optional Feishu Drive folder token/ID to scope synchronization (defaults to the binding root_ref or the app's root space)."
+      },
+      "sync_acl": {
+        "type": "boolean",
+        "default": true,
+        "title": "Mirror External Permissions (ACL)",
+        "description": "Fetch /drive/v1/permissions/{token}/members and project users and departments into FDBase ACLs."
+      }
+    }
+  },
+  "provides": [
+    "cap.kb.connector/v1"
+  ],
+  "events": {
+    "emits": [
+      "resource.upserted",
+      "resource.deleted"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read"
+    ],
+    "egressDomains": [
+      "open.feishu.cn",
+      "open.larksuite.com"
+    ]
+  }
+}

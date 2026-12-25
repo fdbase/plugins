@@ -1,0 +1,114 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-conn-gdrive",
+  "slug": "ext-conn-gdrive",
+  "version": "0.9.0",
+  "name": {
+    "en": "Google Drive",
+    "zh-CN": "Google Drive 云盘"
+  },
+  "description": {
+    "en": "Incrementally sync Google Drive and Shared Drives via OAuth2 or Service Account with directory tree resolution, streaming file references, and mirrored ACL permissions.",
+    "zh-CN": "通过 OAuth2 或 Service Account 增量同步 Google Drive 与共享云端硬盘，支持目录树还原、零 Base64 文件流拉取与权限镜像。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "auth_mode": {
+        "type": "string",
+        "enum": [
+          "oauth2",
+          "service_account"
+        ],
+        "default": "oauth2",
+        "title": "Authentication Mode",
+        "description": "Use OAuth2 refresh_token exchange or Google Cloud Service Account RS256 JWT assertion."
+      },
+      "client_id": {
+        "type": "string",
+        "title": "Google OAuth2 Client ID",
+        "description": "OAuth2 Client ID from Google Cloud Console (required for oauth2 refresh_token mode)."
+      },
+      "client_secret": {
+        "type": "string",
+        "title": "Google OAuth2 Client Secret",
+        "description": "OAuth2 Client Secret managed exclusively by the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "refresh_token": {
+        "type": "string",
+        "title": "Google OAuth2 Refresh Token",
+        "description": "OAuth2 refresh_token with drive.readonly scope managed by the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "access_token": {
+        "type": "string",
+        "title": "Static OAuth2 Access Token",
+        "description": "Optional short-lived Google OAuth2 access token when refresh_token is omitted.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "service_account_email": {
+        "type": "string",
+        "title": "Service Account Email",
+        "description": "Google Cloud Service Account client_email for JWT Bearer authentication."
+      },
+      "service_account_private_key": {
+        "type": "string",
+        "title": "Service Account Private Key (PEM)",
+        "description": "PKCS#8/PKCS#1 RSA private key PEM from Google Service Account JSON, managed by the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "delegated_subject": {
+        "type": "string",
+        "title": "Delegated Workspace User Email",
+        "description": "Optional Google Workspace user email for Service Account domain-wide delegation."
+      },
+      "drive_id": {
+        "type": "string",
+        "title": "Shared Drive ID",
+        "description": "Optional Google Shared Drive ID to scope incremental changes synchronization."
+      },
+      "sync_acl": {
+        "type": "boolean",
+        "default": true,
+        "title": "Mirror External Permissions (ACL)",
+        "description": "Fetch /drive/v3/files/{id}/permissions and project user, group, and domain grants into FDBase ACLs."
+      }
+    }
+  },
+  "provides": [
+    "cap.kb.connector/v1"
+  ],
+  "events": {
+    "emits": [
+      "resource.upserted",
+      "resource.deleted"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read"
+    ],
+    "egressDomains": [
+      "www.googleapis.com",
+      "oauth2.googleapis.com",
+      "drive.google.com"
+    ]
+  }
+}

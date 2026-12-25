@@ -1,0 +1,200 @@
+{
+  "schemaVersion": "fdbase.ext/v1",
+  "id": "fdbase.channel-email",
+  "slug": "channel-email",
+  "version": "0.9.0",
+  "name": {
+    "en": "Enterprise Email (SMTP/IMAP & XOAUTH2)",
+    "zh-CN": "企业邮箱（SMTP/IMAP & XOAUTH2）"
+  },
+  "description": {
+    "en": "Poll inbound emails over IMAP, parse MIME threads and attachments, and send approval cards and replies via TLS SMTP with XOAUTH2 or password authentication.",
+    "zh-CN": "通过 IMAP 轮询解析入站邮件与附件，支持 Gmail/M365 XOAUTH2 凭据刷新，经由 TLS SMTP 发送审批通知与线程回复。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/channels/channel-email/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "username"
+    ],
+    "properties": {
+      "provider_preset": {
+        "type": "string",
+        "enum": [
+          "generic",
+          "gmail",
+          "microsoft365"
+        ],
+        "default": "generic",
+        "title": "Email Provider Preset",
+        "description": "Applies standard IMAP/SMTP endpoints and OAuth2 defaults for Gmail or Microsoft 365."
+      },
+      "auth_mode": {
+        "type": "string",
+        "enum": [
+          "xoauth2",
+          "password"
+        ],
+        "default": "xoauth2",
+        "title": "Authentication Mode",
+        "description": "Use SASL XOAUTH2 (recommended for Gmail/Microsoft 365) or app password authentication."
+      },
+      "imap_host": {
+        "type": "string",
+        "title": "IMAP Host",
+        "description": "IMAP server hostname (auto-populated for Gmail/Microsoft 365 presets)."
+      },
+      "imap_port": {
+        "type": "integer",
+        "default": 993,
+        "title": "IMAP Port",
+        "description": "IMAPS TLS port (default 993)."
+      },
+      "smtp_host": {
+        "type": "string",
+        "title": "SMTP Host",
+        "description": "SMTP server hostname (auto-populated for Gmail/Microsoft 365 presets)."
+      },
+      "smtp_port": {
+        "type": "integer",
+        "default": 587,
+        "title": "SMTP Port",
+        "description": "SMTP STARTTLS (587) or implicit TLS (465) port."
+      },
+      "username": {
+        "type": "string",
+        "title": "Mailbox Username",
+        "description": "Enterprise mailbox address used for IMAP/SMTP login."
+      },
+      "password": {
+        "type": "string",
+        "title": "Mailbox Password / App Password",
+        "description": "SMTP/IMAP password when auth_mode is password, managed by the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "oauth_tenant_id": {
+        "type": "string",
+        "title": "Microsoft Entra Tenant ID",
+        "description": "Optional tenant ID for Microsoft 365 OAuth2 token endpoint (defaults to common)."
+      },
+      "oauth_endpoint_url": {
+        "type": "string",
+        "format": "uri",
+        "title": "Custom OAuth2 Endpoint URL",
+        "description": "Optional OAuth2 token exchange URL override (must match allowed egress domains)."
+      },
+      "oauth_client_id": {
+        "type": "string",
+        "title": "OAuth2 Client ID",
+        "description": "OAuth2 application Client ID for XOAUTH2 refresh_token exchange."
+      },
+      "oauth_client_secret": {
+        "type": "string",
+        "title": "OAuth2 Client Secret",
+        "description": "OAuth2 Client Secret managed exclusively by the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "oauth_refresh_token": {
+        "type": "string",
+        "title": "OAuth2 Refresh Token",
+        "description": "Long-lived OAuth2 refresh_token for automatic XOAUTH2 access token renewal.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "oauth_access_token": {
+        "type": "string",
+        "title": "Static OAuth2 Access Token",
+        "description": "Optional short-lived OAuth2 Bearer access token when refresh_token is omitted.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "from_address": {
+        "type": "string",
+        "title": "From Address",
+        "description": "Sender email address in outbound RFC 5322 headers (defaults to username)."
+      },
+      "default_recipient": {
+        "type": "string",
+        "title": "Default Recipient",
+        "description": "Fallback recipient address when target is omitted."
+      },
+      "poll_interval_seconds": {
+        "type": "integer",
+        "default": 30,
+        "title": "IMAP Poll Interval (Seconds)",
+        "description": "Interval between IMAP UNSEEN mailbox polling cycles."
+      },
+      "pwa_base_url": {
+        "type": "string",
+        "format": "uri",
+        "title": "FDBase Mobile PWA Base URL",
+        "description": "Base URL for signed approval action links embedded in approval emails."
+      },
+      "pwa_sign_secret": {
+        "type": "string",
+        "title": "PWA Link Signing Secret",
+        "description": "HMAC-SHA256 secret used to sign approval PWA fallback links.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "dry_run": {
+        "type": "boolean",
+        "default": false,
+        "title": "Dry-Run Mode",
+        "description": "When true, renders RFC 5322 approval emails without connecting to SMTP."
+      }
+    }
+  },
+  "contributes": {
+    "channels": [
+      {
+        "driver": "email",
+        "supportsCards": true,
+        "supportsButtons": false,
+        "maxCallbackTokenBytes": 32,
+        "unofficial": false
+      }
+    ]
+  },
+  "events": {
+    "subscribes": [
+      "approval.created",
+      "approval.decided",
+      "conv.message.created"
+    ],
+    "emits": [
+      "ext.channel-email.message.received",
+      "ext.channel-email.card.action"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "channel:send",
+      "channel:receive",
+      "approval:decide",
+      "conv:write"
+    ],
+    "egressDomains": [
+      "oauth2.googleapis.com",
+      "login.microsoftonline.com",
+      "smtp.gmail.com",
+      "imap.gmail.com",
+      "smtp.office365.com",
+      "outlook.office365.com"
+    ]
+  }
+}

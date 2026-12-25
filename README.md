@@ -1,11 +1,14 @@
 # FDBase Official Plugins (`github.com/fdbase/plugins`)
 
-Official plugins for [FDBase](https://github.com/fdbase/fdbase) — 34 standalone plugins covering IM chat channels, enterprise knowledge base & data connectors, Office document suites, official Project Management, bidirectional external PM connectors, Wave-1 & Wave-2 L2 business operations & AI governance flagship plugins, local voice/ASR & speaker diarization, and official Tier 1.5 Trusted ESM workbenches. Each plugin lives in its own folder with a manifest, an `icon.svg`, and user-facing docs (`README.md` / `README.zh-CN.md`), following the [FDBase Extension Standard](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md).
+Official plugins for [FDBase](https://github.com/fdbase/fdbase) — 39 standalone plugins covering IM chat channels, enterprise knowledge base, cloud drive & data connectors, Office document suites, official Project Management, bidirectional external PM connectors, Wave-1 & Wave-2 L2 business operations & AI governance flagship plugins, local voice/ASR & speaker diarization, and official Tier 1.5 Trusted ESM workbenches. Each plugin lives in its own folder with a manifest, an `icon.svg`, and user-facing docs (`README.md` / `README.zh-CN.md`), following the [FDBase Extension Standard](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md).
 
-## Included Plugins (34)
+## Included Plugins (39)
 
-### IM Channels (7)
-Connect your team's daily chat tool so members can ask AI questions and approve actions right inside chat:
+### IM Channels (10)
+Connect your team's daily chat tool or enterprise mailbox so members can ask AI questions and approve actions right inside chat:
+- [`channel-feishu`](channel-feishu/) — Feishu / Lark
+- [`channel-wecom`](channel-wecom/) — WeCom (Enterprise WeChat)
+- [`channel-email`](channel-email/) — Enterprise Email (SMTP/IMAP & XOAUTH2)
 - [`channel-dingtalk`](channel-dingtalk/) — DingTalk
 - [`channel-wechat-clawbot`](channel-wechat-clawbot/) — WeChat
 - [`channel-slack`](channel-slack/) — Slack
@@ -14,10 +17,12 @@ Connect your team's daily chat tool so members can ask AI questions and approve 
 - [`channel-discord`](channel-discord/) — Discord
 - [`channel-whatsapp-cloud`](channel-whatsapp-cloud/) — WhatsApp
 
-### Enterprise KB & Data Connectors (5)
-Sync documents, structured tables, and permissions from external workspaces into FDBase:
+### Enterprise KB, Cloud Drive & Data Connectors (7)
+Sync documents, cloud drives, structured tables, and permissions from external workspaces into FDBase:
 - [`ext-conn-feishu-docs`](ext-conn-feishu-docs/) — Feishu Docs
+- [`ext-conn-feishu-drive`](ext-conn-feishu-drive/) — Feishu Drive
 - [`ext-conn-feishu-bitable`](ext-conn-feishu-bitable/) — Feishu Bitable (zero-downtime projection & HITL writeback)
+- [`ext-conn-gdrive`](ext-conn-gdrive/) — Google Drive
 - [`ext-conn-notion`](ext-conn-notion/) — Notion
 - [`ext-conn-confluence`](ext-conn-confluence/) — Confluence
 - [`ext-conn-m365`](ext-conn-m365/) — Microsoft 365 (OneDrive & SharePoint)
@@ -84,8 +89,13 @@ Every plugin folder follows the same layout so FDBase and the website store can 
 - **Standalone `.fdbpkg` packages** (per OS/Arch: `linux-amd64`, `linux-arm64`, `darwin-arm64`, `<= 50 MiB`): Built by `scripts/package-tier2.sh`. Each archive includes the plugin binary, `fdbase-extension.json`, `icon.svg`, `README.md`, `README.zh-CN.md`, `LICENSE`, optional `migrations/` SQL files and compose/manifest assets, and `checksums.json`. Works without Docker.
 - **Container images (GHCR)**: Multi-arch (`linux/amd64`, `linux/arm64`) non-root (`UID 10002`) images:
   - `ghcr.io/fdbase/channel-plugin:<version>`
+  - `ghcr.io/fdbase/channel-feishu:<version>`
+  - `ghcr.io/fdbase/channel-wecom:<version>`
+  - `ghcr.io/fdbase/channel-email:<version>`
   - `ghcr.io/fdbase/ext-conn-feishu-docs:<version>`
+  - `ghcr.io/fdbase/ext-conn-feishu-drive:<version>`
   - `ghcr.io/fdbase/ext-conn-feishu-bitable:<version>`
+  - `ghcr.io/fdbase/ext-conn-gdrive:<version>`
   - `ghcr.io/fdbase/ext-conn-notion:<version>`
   - `ghcr.io/fdbase/ext-conn-confluence:<version>`
   - `ghcr.io/fdbase/ext-conn-m365:<version>`
@@ -111,8 +121,8 @@ Every plugin folder follows the same layout so FDBase and the website store can 
   - `ghcr.io/fdbase/ext-erp-sync:<version>`
 - **Tier D Linux GPU container (`ext-local-asr`)**: Built from [`ext-local-asr/Dockerfile`](ext-local-asr/Dockerfile) with [`ext-local-asr/compose.local-asr-gpu.yml`](ext-local-asr/compose.local-asr-gpu.yml) (`USER 10002:10002`, `cap_drop: [ALL]`, `no-new-privileges:true`).
 - **Release tags**:
-  - Full release (all 33 sidecar plugins + 1 Tier 1.5 ESM): `v<semver>` (e.g. `v0.10.0`)
-  - Single-plugin release: `<slug>/v<semver>` (e.g. `channel-dingtalk/v0.10.0`, `ext-pm/v0.10.0`, `ext-conn-feishu-bitable/v0.10.0`, `ext-external-portal/v0.10.0`, `ext-approval-flow/v0.10.0`, `ext-local-asr/v0.10.0`)
+  - Full release (all 38 sidecar plugins + 1 Tier 1.5 ESM): `v<semver>` (e.g. `v0.10.0`)
+  - Single-plugin release: `<slug>/v<semver>` (e.g. `channel-dingtalk/v0.10.0`, `channel-feishu/v0.10.0`, `ext-pm/v0.10.0`, `ext-conn-feishu-bitable/v0.10.0`, `ext-external-portal/v0.10.0`, `ext-approval-flow/v0.10.0`, `ext-local-asr/v0.10.0`)
 
 ## Local Development & Verification
 
