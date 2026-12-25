@@ -350,6 +350,59 @@ func TestFeishuBitable_AllFieldCodecs_Bidirectional_And_ReadOnlyStripping(t *tes
 	if len(wbAtts) != 1 || wbAtts[0]["file_token"] != "boxcnNewUpload99" {
 		t.Fatalf("Contract attachment reverse = %#v", wbPayload["Contract"])
 	}
+
+	// Verify Type 18/21 Feishu OpenAPI `link_record_ids` format (map + object array + legacy record_ids).
+	linkTests := []struct {
+		name string
+		raw  any
+		want []string
+	}{
+		{
+			name: "map link_record_ids",
+			raw:  map[string]any{"link_record_ids": []any{"recCust1", "recCust2"}},
+			want: []string{"recCust1", "recCust2"},
+		},
+		{
+			name: "array of objects with link_record_ids",
+			raw: []any{
+				map[string]any{"link_record_ids": []any{"recCust1"}, "text": "Acme"},
+				map[string]any{"link_record_ids": []any{"recCust2"}, "text": "Beta"},
+			},
+			want: []string{"recCust1", "recCust2"},
+		},
+		{
+			name: "legacy record_ids",
+			raw:  []any{map[string]any{"record_ids": []any{"recCust1"}}},
+			want: []string{"recCust1"},
+		},
+	}
+	for _, tc := range linkTests {
+		got := extractLinkRecordIDs(tc.raw)
+		if len(got) != len(tc.want) {
+			t.Fatalf("%s: extractLinkRecordIDs = %v, want %v", tc.name, got, tc.want)
+		}
+		for i := range tc.want {
+			if got[i] != tc.want[i] {
+				t.Fatalf("%s: extractLinkRecordIDs[%d] = %q, want %q", tc.name, i, got[i], tc.want[i])
+			}
+		}
+	}
+
+	// Verify NormalizeRecordFields parses Feishu Type 18/21 {"link_record_ids": [...]} via LinkRecordMap.
+	normLinkRec, _ := NormalizeRecordFields(map[string]any{
+		"Customer":  map[string]any{"link_record_ids": []any{"recCust1"}},
+		"Shipments": []any{map[string]any{"link_record_ids": []any{"recShip1", "recShip2"}}},
+	}, schemaByName, NormalizeFieldOptions{
+		LinkRecordMap: map[string]string{"recCust1": "fdb_cust_1", "recShip1": "fdb_ship_1"},
+	})
+	gotCust, _ := normLinkRec["Customer"].([]string)
+	if len(gotCust) != 1 || gotCust[0] != "fdb_cust_1" {
+		t.Fatalf("Type 18 link_record_ids normalization failed: %#v", normLinkRec["Customer"])
+	}
+	gotShip, _ := normLinkRec["Shipments"].([]string)
+	if len(gotShip) != 2 || gotShip[0] != "fdb_ship_1" || gotShip[1] != "recShip2" {
+		t.Fatalf("Type 21 link_record_ids normalization failed: %#v", normLinkRec["Shipments"])
+	}
 }
 
 func TestFeishuBitable_MediaDownload_ConcurrencyCap_Extra_Quota_And_UploadAll(t *testing.T) {
@@ -486,5 +539,104 @@ func TestFeishuBitable_MediaDownload_ConcurrencyCap_Extra_Quota_And_UploadAll(t 
 	fileTok, err := conn.UploadMedia(context.Background(), mockAPI.URL, "t-media", "bascnApp1", "../invoice.pdf", "application/pdf", []byte("SIGNED-PDF-BYTES"), 2048)
 	if err != nil || fileTok != "boxcnUploaded777" || !uploadChecked.Load() {
 		t.Fatalf("UploadMedia failed: tok=%q checked=%v err=%v", fileTok, uploadChecked.Load(), err)
+	}
+}
+
+func TestFeishuBitable_HostVFSMediaSink_CrossSpaceIsolation_And_UnconfiguredGuard(t *testing.T) {
+	var (
+		vfsUploads atomic.Int32
+		lastToken  atomic.Value
+		lastSpace  atomic.Value
+		lastBody   atomic.Value
+	)
+	mockVFS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			http.Error(w, "expected PUT", http.StatusMethodNotAllowed)
+			return
+		}
+		data, _ := io.ReadAll(r.Body)
+		vfsUploads.Add(1)
+		lastToken.Store(r.Header.Get("X-FDBase-Plugin-Token"))
+		lastSpace.Store(r.Header.Get("X-FDBase-Space-Slug"))
+		lastBody.Store(string(data))
+		sp := r.Header.Get("X-FDBase-Space-Slug")
+		ftok := r.Header.Get("X-FDBase-File-Token")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"rel_path": "attachments/" + ftok + ".pdf",
+			"sha256":   "abcd1234",
+			"vfs_uri":  "fdb://" + sp + "/vfs/file/persisted_" + sp + "_" + ftok,
+		})
+	}))
+	defer mockVFS.Close()
+
+	mockFeishu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/pdf")
+		_, _ = w.Write([]byte("REAL-ATTACHMENT-BYTES"))
+	}))
+	defer mockFeishu.Close()
+
+	// 1. Real HostVFSMediaSink wired via VFSEndpoint streams bytes and isolates dedup by spaceSlug.
+	conn, err := NewConnector(Config{
+		BaseURL:         mockFeishu.URL,
+		VFSEndpoint:     mockVFS.URL + "/api/v1/ext/vfs-stream/tkt_write_1",
+		Token:           "plug_tok_123",
+		AllowCustomBase: true,
+		MediaQPS:        1000,
+	})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	item := []FeishuAttachmentItem{
+		{FieldName: "Contract", FileToken: "tok_shared", Name: "contract.pdf", MimeType: "application/pdf", SizeBytes: 21},
+	}
+	resA, warnsA, err := conn.DownloadMediaBatch(context.Background(), "space-alpha", mockFeishu.URL, "t-1", item, 4096)
+	if err != nil || len(warnsA) != 0 || len(resA) != 1 {
+		t.Fatalf("space-alpha download failed: res=%+v warns=%+v err=%v", resA, warnsA, err)
+	}
+	if resA[0].VFSURI != "fdb://space-alpha/vfs/file/persisted_space-alpha_tok_shared" {
+		t.Fatalf("unexpected space-alpha VFSURI: %q", resA[0].VFSURI)
+	}
+	if lastToken.Load() != "plug_tok_123" || lastBody.Load() != "REAL-ATTACHMENT-BYTES" {
+		t.Fatalf("host VFS did not receive expected token/bytes: tok=%v body=%v", lastToken.Load(), lastBody.Load())
+	}
+
+	// Same file_token in a DIFFERENT space MUST NOT reuse space-alpha's VFS URI!
+	resB, warnsB, err := conn.DownloadMediaBatch(context.Background(), "space-beta", mockFeishu.URL, "t-1", item, 4096)
+	if err != nil || len(warnsB) != 0 || len(resB) != 1 {
+		t.Fatalf("space-beta download failed: res=%+v warns=%+v err=%v", resB, warnsB, err)
+	}
+	if resB[0].DedupeHit {
+		t.Fatalf("cross-space dedupe hit MUST NOT occur across space-alpha and space-beta")
+	}
+	if resB[0].VFSURI != "fdb://space-beta/vfs/file/persisted_space-beta_tok_shared" {
+		t.Fatalf("cross-space URI bleed detected: got %q", resB[0].VFSURI)
+	}
+	if vfsUploads.Load() != 2 {
+		t.Fatalf("expected 2 separate VFS uploads for 2 spaces, got %d", vfsUploads.Load())
+	}
+
+	// 2. Unconfigured HostVFSMediaSink returns explicit ErrMediaSinkUnconfigured without fabricating URI.
+	unconfSink := NewHostVFSMediaSink(HostVFSSinkConfig{})
+	if uri, sErr := unconfSink(context.Background(), MediaSinkMeta{SpaceSlug: "trade", FileToken: "tok_1"}, strings.NewReader("abc")); sErr == nil || uri != "" {
+		t.Fatalf("expected unconfigured host VFS sink error and empty URI, got uri=%q err=%v", uri, sErr)
+	}
+
+	// 3. Nil MediaSink degrades with media_sink_unconfigured warning and NEVER fabricates fdb:// URI.
+	nilSinkConn, err := NewConnector(Config{BaseURL: mockFeishu.URL, AllowCustomBase: true, MediaQPS: 1000})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer nilSinkConn.Close()
+	resNil, warnsNil, err := nilSinkConn.DownloadMediaBatch(context.Background(), "trade", mockFeishu.URL, "t-1", item, 4096)
+	if err != nil {
+		t.Fatalf("unexpected error on degraded nil sink: %v", err)
+	}
+	if !resNil[0].Skipped || resNil[0].VFSURI != "" {
+		t.Fatalf("nil MediaSink must degrade with Skipped=true and empty VFSURI, got %+v", resNil[0])
+	}
+	if len(warnsNil) != 1 || warnsNil[0].Reason != "media_sink_unconfigured" {
+		t.Fatalf("expected media_sink_unconfigured warning, got %+v", warnsNil)
 	}
 }

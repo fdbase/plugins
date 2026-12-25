@@ -20,10 +20,63 @@ import (
 const (
 	// defaultAntiLoopTTL suppresses echoed bitable_record_changed_v1 webhooks for 30s
 	// when (record_id, fields_sha256) matches a recent FDBase writeback.
-	defaultAntiLoopTTL  = 30 * time.Second
-	maxAntiLoopEntries  = 8192
+	defaultAntiLoopTTL = 30 * time.Second
+	maxAntiLoopEntries = 8192
+
+	// defaultCursorLookbackMs rewinds the incremental watermark filter by 5 seconds on page 1
+	// so records written within the same millisecond or affected by search-index lag are never skipped.
+	defaultCursorLookbackMs int64 = 5000
+	maxCursorLookbackMs     int64 = 300000
+
+	// MethodProcessCDCEvt is retained as a legacy compatibility alias; the canonical host RPC is
+	// wireclient.MethodConnectorIngestWebhook ("connector.ingest_webhook").
 	MethodProcessCDCEvt = "connector.process_cdc_event"
 )
+
+type opaquePageCursor struct {
+	PageToken   string `json:"pt"`
+	SnapshotMs  int64  `json:"snap,omitempty"`
+	HasSnapshot bool   `json:"has_snap,omitempty"`
+	MaxModMs    int64  `json:"max,omitempty"`
+}
+
+func encodeOpaquePageCursor(c opaquePageCursor) string {
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return c.PageToken
+	}
+	return string(raw)
+}
+
+func decodeOpaquePageCursor(raw string) opaquePageCursor {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return opaquePageCursor{}
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var parsed opaquePageCursor
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil && strings.TrimSpace(parsed.PageToken) != "" {
+			parsed.PageToken = strings.TrimSpace(parsed.PageToken)
+			return parsed
+		}
+	}
+	return opaquePageCursor{PageToken: trimmed}
+}
+
+func effectiveCursorLookbackMs(cfg map[string]any) int64 {
+	lookback := defaultCursorLookbackMs
+	if cfg != nil {
+		if raw, ok := cfg["cursor_lookback_ms"]; ok {
+			if v, okInt := toInt64(raw); okInt && v >= 0 {
+				lookback = v
+			}
+		}
+	}
+	if lookback > maxCursorLookbackMs {
+		lookback = maxCursorLookbackMs
+	}
+	return lookback
+}
 
 // antiLoopCache tracks recently written (record_id, fields_sha256) tuples with a 30s TTL
 // to prevent bidirectional sync infinite loops.
@@ -126,16 +179,25 @@ func (c *Connector) searchRecordsPage(
 	reqBody := map[string]any{
 		"automatic_fields": true,
 	}
-	if watermarkMs > 0 && strings.TrimSpace(cursorFieldName) != "" {
-		reqBody["filter"] = map[string]any{
-			"conjunction": "and",
-			"conditions": []map[string]any{
-				{
-					"field_name": strings.TrimSpace(cursorFieldName),
-					"operator":   "isGreater",
-					"value":      []string{"ExactDate", strconv.FormatInt(watermarkMs, 10)},
-				},
+	if cf := strings.TrimSpace(cursorFieldName); cf != "" {
+		// Sort deterministically by the modified-time column so pagination order is stable.
+		reqBody["sort"] = []map[string]any{
+			{
+				"field_name": cf,
+				"desc":       false,
 			},
+		}
+		if watermarkMs > 0 {
+			reqBody["filter"] = map[string]any{
+				"conjunction": "and",
+				"conditions": []map[string]any{
+					{
+						"field_name": cf,
+						"operator":   "isGreater",
+						"value":      []string{"ExactDate", strconv.FormatInt(watermarkMs, 10)},
+					},
+				},
+			}
 		}
 	}
 	rawReqBody, err := json.Marshal(reqBody)
@@ -278,7 +340,8 @@ func (c *Connector) handleSyncBatch(ctx context.Context, _ extsdk.Principal, req
 	if err := req.Validate(); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
 	}
-	secrets := mergeSecretsFromConfig(req.Config, nil)
+	secrets := mergeSecretsFromConfig(req.Config, req.Secrets)
+	defer extsdk.ClearSecrets(secrets)
 	secretVals := collectSecretValues(secrets)
 
 	baseURL, err := c.resolveBaseURL(req.Config)
@@ -291,6 +354,8 @@ func (c *Connector) handleSyncBatch(ctx context.Context, _ extsdk.Principal, req
 	}
 	token := tokRes.Token
 	secretVals = append(secretVals, token)
+	ctx = c.withTokenRefresher(ctx, baseURL, req.Config, secrets)
+	ctx = withMediaUploadTarget(ctx, req.Config, secrets)
 
 	appToken, tableID, err := c.resolveBitableTarget(ctx, baseURL, token, "", req.SourceTable, req.Config, secretVals...)
 	if err != nil {
@@ -305,22 +370,48 @@ func (c *Connector) handleSyncBatch(ctx context.Context, _ extsdk.Principal, req
 		return nil, errors.New(scrubSecrets(err.Error(), secretVals...))
 	}
 
-	cursorCol := modifiedFieldName
-	var watermarkMs int64
-	pageToken := ""
+	// Only use a server-side filter column that actually exists in the discovered table schema.
+	// Never fabricate "last_modified_time" when no Type 1002 field exists (which triggers Feishu error 1254045).
+	filterFieldName := modifiedFieldName
 	if req.Cursor != nil {
-		if strings.TrimSpace(req.Cursor.Column) != "" {
-			cursorCol = strings.TrimSpace(req.Cursor.Column)
-		}
-		if req.SyncMode == extsdk.SyncModeIncrementalCursor && strings.TrimSpace(req.Cursor.Value) != "" {
-			if ms, ok := iso8601ToMsTimestamp(req.Cursor.Value); ok && ms > 0 {
-				watermarkMs = ms
+		if reqCol := strings.TrimSpace(req.Cursor.Column); reqCol != "" {
+			if _, exists := schemaByName[reqCol]; exists {
+				filterFieldName = reqCol
 			}
 		}
-		pageToken = strings.TrimSpace(req.Cursor.OpaqueToken)
 	}
-	if cursorCol == "" {
-		cursorCol = "last_modified_time"
+
+	var baseWatermarkMs int64
+	var pageCursor opaquePageCursor
+	if req.Cursor != nil {
+		if req.SyncMode == extsdk.SyncModeIncrementalCursor && strings.TrimSpace(req.Cursor.Value) != "" {
+			if ms, ok := iso8601ToMsTimestamp(req.Cursor.Value); ok && ms > 0 {
+				baseWatermarkMs = ms
+			}
+		}
+		pageCursor = decodeOpaquePageCursor(req.Cursor.OpaqueToken)
+	}
+
+	// Pin the snapshot filter watermark across all pages of a pagination sequence and apply a
+	// safety lookback overlap window on page 1 so concurrent writes / clock skew never drop rows.
+	pageToken := pageCursor.PageToken
+	var snapshotFilterMs int64
+	maxModMs := baseWatermarkMs
+	if pageToken != "" {
+		if pageCursor.HasSnapshot {
+			snapshotFilterMs = pageCursor.SnapshotMs
+		} else {
+			snapshotFilterMs = baseWatermarkMs
+		}
+		if pageCursor.MaxModMs > maxModMs {
+			maxModMs = pageCursor.MaxModMs
+		}
+	} else if baseWatermarkMs > 0 {
+		lookbackMs := effectiveCursorLookbackMs(req.Config)
+		snapshotFilterMs = baseWatermarkMs - lookbackMs
+		if snapshotFilterMs < 1 {
+			snapshotFilterMs = 1
+		}
 	}
 
 	pageSize := req.BatchSize
@@ -329,7 +420,7 @@ func (c *Connector) handleSyncBatch(ctx context.Context, _ extsdk.Principal, req
 	}
 
 	rawRecords, nextPageToken, hasMore, err := c.searchRecordsPage(
-		ctx, baseURL, token, appToken, tableID, pageSize, pageToken, cursorCol, watermarkMs, secretVals...,
+		ctx, baseURL, token, appToken, tableID, pageSize, pageToken, filterFieldName, snapshotFilterMs, secretVals...,
 	)
 	if err != nil {
 		return nil, errors.New(scrubSecrets(err.Error(), secretVals...))
@@ -341,11 +432,15 @@ func (c *Connector) handleSyncBatch(ctx context.Context, _ extsdk.Principal, req
 	}
 	maxMediaBytes := c.effectiveMaxMediaBytes(req.Config)
 	now := c.now().UTC()
-	maxModMs := watermarkMs
 
 	projected := make([]extsdk.ProjectedRecord, 0, len(rawRecords))
 	for _, rec := range rawRecords {
 		if strings.TrimSpace(rec.RecordID) == "" {
+			continue
+		}
+		// When the table lacks a Type 1002 column (filterFieldName == ""), apply client-side
+		// incremental watermark filtering against automatic last_modified_time using the pinned snapshot.
+		if filterFieldName == "" && snapshotFilterMs > 0 && rec.LastModifiedTime > 0 && rec.LastModifiedTime <= snapshotFilterMs {
 			continue
 		}
 		normFields, attItems := NormalizeRecordFields(rec.Fields, schemaByName, normOpts)
@@ -385,16 +480,28 @@ func (c *Connector) handleSyncBatch(ctx context.Context, _ extsdk.Principal, req
 	}
 
 	nextCursor := &extsdk.SyncCursor{
-		Column:    cursorCol,
+		Column:    filterFieldName,
 		UpdatedAt: now,
 	}
-	if maxModMs > 0 {
-		nextCursor.Value = strconv.FormatInt(maxModMs, 10)
-	} else if req.Cursor != nil {
-		nextCursor.Value = req.Cursor.Value
-	}
 	if hasMore {
-		nextCursor.OpaqueToken = nextPageToken
+		// Keep Value pinned to baseWatermarkMs while paginating; carry snapshotFilterMs + maxModMs in OpaqueToken.
+		if baseWatermarkMs > 0 {
+			nextCursor.Value = strconv.FormatInt(baseWatermarkMs, 10)
+		} else if req.Cursor != nil {
+			nextCursor.Value = req.Cursor.Value
+		}
+		nextCursor.OpaqueToken = encodeOpaquePageCursor(opaquePageCursor{
+			PageToken:   nextPageToken,
+			SnapshotMs:  snapshotFilterMs,
+			HasSnapshot: true,
+			MaxModMs:    maxModMs,
+		})
+	} else {
+		if maxModMs > 0 {
+			nextCursor.Value = strconv.FormatInt(maxModMs, 10)
+		} else if req.Cursor != nil {
+			nextCursor.Value = req.Cursor.Value
+		}
 	}
 
 	return &extsdk.SyncBatchResponse{
@@ -492,6 +599,7 @@ func (c *Connector) ProcessRecordChangedEvent(ctx context.Context, in ProcessCDC
 	}
 
 	secrets := mergeSecretsFromConfig(in.Config, in.Secrets)
+	defer extsdk.ClearSecrets(secrets)
 	secretVals := collectSecretValues(secrets)
 
 	baseURL, err := c.resolveBaseURL(in.Config)
@@ -504,6 +612,8 @@ func (c *Connector) ProcessRecordChangedEvent(ctx context.Context, in ProcessCDC
 	}
 	token := tokRes.Token
 	secretVals = append(secretVals, token)
+	ctx = c.withTokenRefresher(ctx, baseURL, in.Config, secrets)
+	ctx = withMediaUploadTarget(ctx, in.Config, secrets)
 
 	var fetchIDs []string
 	var deletedIDs []string
@@ -599,6 +709,141 @@ func filterWritableFields(fields map[string]any, schemaByName map[string]FieldSc
 		out[k] = v
 	}
 	return out
+}
+
+// handleIngestWebhook implements the canonical host RPC `connector.ingest_webhook`.
+// It enforces fail-closed Feishu Open Platform SHA-256 signature and/or verification token checks,
+// ingests `drive.file.bitable_record_changed_v1` events via batch_get, emits tombstones for deletions,
+// and suppresses writeback echoes via the 30s anti-loop cache.
+func (c *Connector) handleIngestWebhook(
+	ctx context.Context,
+	_ extsdk.Principal,
+	req extsdk.IngestWebhookRequest,
+) (*extsdk.IngestWebhookResponse, error) {
+	secrets := mergeSecretsFromConfig(req.Config, req.Secrets)
+	defer extsdk.ClearSecrets(secrets)
+
+	encryptKey := firstNonEmptyStr(
+		secrets["webhook_encrypt_key"],
+		secrets["encrypt_key"],
+		secrets["webhook_secret"],
+	)
+	verifyToken := firstNonEmptyStr(
+		secrets["webhook_verification_token"],
+		secrets["verification_token"],
+	)
+	if encryptKey == "" && verifyToken == "" {
+		return &extsdk.IngestWebhookResponse{
+			Verified: false,
+			Rejected: true,
+			Reason:   "webhook_encrypt_key or webhook_verification_token is not configured (fail-closed)",
+		}, nil
+	}
+
+	if encryptKey != "" {
+		if ok, reason := verifyFeishuBitableWebhookSignature(req.Headers, req.Timestamp, req.RawBody, encryptKey, c.now()); !ok {
+			return &extsdk.IngestWebhookResponse{
+				Verified: false,
+				Rejected: true,
+				Reason:   reason,
+			}, nil
+		}
+	}
+
+	var env struct {
+		Schema string `json:"schema"`
+		Type   string `json:"type"`
+		Token  string `json:"token"`
+		Header struct {
+			EventID   string `json:"event_id"`
+			EventType string `json:"event_type"`
+			Token     string `json:"token"`
+		} `json:"header"`
+	}
+	if err := json.Unmarshal(req.RawBody, &env); err != nil {
+		return &extsdk.IngestWebhookResponse{
+			Verified: false,
+			Rejected: true,
+			Reason:   "malformed Feishu Bitable webhook JSON payload",
+		}, nil
+	}
+
+	if verifyToken != "" {
+		payloadTok := firstNonEmptyStr(env.Header.Token, env.Token)
+		if !constantTimeEqualString(payloadTok, verifyToken) {
+			return &extsdk.IngestWebhookResponse{
+				Verified: false,
+				Rejected: true,
+				Reason:   "invalid Feishu Bitable webhook verification token",
+			}, nil
+		}
+	}
+
+	deliveryID := firstNonEmptyStr(
+		req.DeliveryID,
+		env.Header.EventID,
+		headerValueCI(req.Headers, "X-Lark-Request-Id"),
+		headerValueCI(req.Headers, "X-Feishu-Request-Id"),
+	)
+	if strings.EqualFold(strings.TrimSpace(env.Type), "url_verification") {
+		return &extsdk.IngestWebhookResponse{
+			Verified:   true,
+			DeliveryID: deliveryID,
+			EventType:  "url_verification",
+			Ignored:    true,
+			Reason:     "url_verification challenge accepted",
+		}, nil
+	}
+
+	eventType := strings.TrimSpace(env.Header.EventType)
+	if eventType != "drive.file.bitable_record_changed_v1" {
+		return &extsdk.IngestWebhookResponse{
+			Verified:   true,
+			DeliveryID: deliveryID,
+			EventType:  eventType,
+			Ignored:    true,
+			Reason:     "unsupported Feishu Bitable webhook event ignored",
+		}, nil
+	}
+
+	cdcOut, err := c.ProcessRecordChangedEvent(ctx, ProcessCDCEventInput{
+		SpaceSlug: req.SpaceSlug,
+		Config:    req.Config,
+		Secrets:   secrets,
+		Event:     req.RawBody,
+	})
+	if err != nil {
+		secretVals := collectSecretValues(secrets)
+		return nil, errors.New(scrubSecrets(err.Error(), secretVals...))
+	}
+
+	now := c.now().UTC()
+	records := make([]extsdk.ProjectedRecord, 0, len(cdcOut.UpsertedRecords)+len(cdcOut.DeletedRecordIDs))
+	records = append(records, cdcOut.UpsertedRecords...)
+	for _, delID := range cdcOut.DeletedRecordIDs {
+		records = append(records, extsdk.ProjectedRecord{
+			SourcePK: delID,
+			Deleted:  true,
+			Lineage: extsdk.RecordLineage{
+				SourceSystem: sourceSystemFeishuBitable,
+				SourceTable:  firstNonEmptyStr(cdcOut.TableID, req.SourceTable),
+				SourcePK:     delID,
+				SyncedAt:     now,
+			},
+		})
+	}
+
+	resp := &extsdk.IngestWebhookResponse{
+		Verified:   true,
+		DeliveryID: firstNonEmptyStr(deliveryID, cdcOut.EventID),
+		EventType:  "drive.file.bitable_record_changed_v1",
+		Records:    records,
+	}
+	if len(records) == 0 && cdcOut.SuppressedCount > 0 {
+		resp.Ignored = true
+		resp.Reason = "suppressed echo from FDBase writeback anti-loop guard"
+	}
+	return resp, nil
 }
 
 func (c *Connector) handleProcessCDCEventRPC(ctx context.Context, params json.RawMessage) (json.RawMessage, error) {

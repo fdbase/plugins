@@ -14,7 +14,41 @@ import (
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 )
 
-const maxIdempotencyCacheSize = 2048
+const (
+	maxIdempotencyCacheSize       = 2048
+	maxRecordIdempotencyCacheSize = 16384
+)
+
+type committedWriteRecord struct {
+	recordID     string
+	antiLoopHash string
+}
+
+func writebackItemIdemKey(reqID string, index int, recordID string, fields map[string]any) string {
+	return fmt.Sprintf("%s\x00%d\x00%s\x00%s", strings.TrimSpace(reqID), index, strings.TrimSpace(recordID), ComputeFieldsChecksum(fields))
+}
+
+func (c *Connector) lookupCommittedWrite(key string) (committedWriteRecord, bool) {
+	c.idemMu.Lock()
+	defer c.idemMu.Unlock()
+	rec, ok := c.recordIdemCache[key]
+	return rec, ok
+}
+
+func (c *Connector) recordCommittedWrite(key string, rec committedWriteRecord) {
+	if strings.TrimSpace(key) == "" || strings.TrimSpace(rec.recordID) == "" {
+		return
+	}
+	c.idemMu.Lock()
+	defer c.idemMu.Unlock()
+	if c.recordIdemCache == nil {
+		c.recordIdemCache = make(map[string]committedWriteRecord)
+	}
+	if len(c.recordIdemCache) >= maxRecordIdempotencyCacheSize {
+		clear(c.recordIdemCache)
+	}
+	c.recordIdemCache[key] = rec
+}
 
 type writebackMediaUpload struct {
 	FieldName     string `json:"field_name"`
@@ -125,7 +159,8 @@ func (c *Connector) handleWriteback(ctx context.Context, _ extsdk.Principal, req
 	if pl.SourceURL != "" {
 		cfg["source_url"] = pl.SourceURL
 	}
-	secrets := mergeSecretsFromConfig(cfg, pl.Secrets)
+	secrets := mergeSecretsMaps(mergeSecretsFromConfig(cfg, pl.Secrets), req.Secrets)
+	defer extsdk.ClearSecrets(secrets)
 	secretVals := collectSecretValues(secrets)
 
 	baseURL, err := c.resolveBaseURL(cfg)
@@ -150,6 +185,7 @@ func (c *Connector) handleWriteback(ctx context.Context, _ extsdk.Principal, req
 	}
 	token := tokRes.Token
 	secretVals = append(secretVals, token)
+	ctx = c.withTokenRefresher(ctx, baseURL, cfg, secrets)
 
 	appToken, tableID, err := c.resolveBitableTarget(ctx, baseURL, token, pl.SourceURL, pl.SourceTable, cfg, secretVals...)
 	if err != nil || tableID == "" {
@@ -208,10 +244,25 @@ func (c *Connector) handleWriteback(ctx context.Context, _ extsdk.Principal, req
 		ReverseLinkRecordMap:   extractStringMapFromConfig(cfg, "reverse_link_record_map"),
 	}
 
-	// 1. Pre-write source_checksum conflict detection for updates.
+	// Compute deterministic per-record idempotency keys so a retry after a partial batch failure
+	// skips already-committed records and never creates duplicate rows in Feishu.
+	itemIdemKeys := make([]string, len(items))
+	committedByIndex := make(map[int]committedWriteRecord)
+	for idx, it := range items {
+		k := writebackItemIdemKey(reqID, idx, it.RecordID, it.Fields)
+		itemIdemKeys[idx] = k
+		if prev, ok := c.lookupCommittedWrite(k); ok {
+			committedByIndex[idx] = prev
+		}
+	}
+
+	// 1. Pre-write source_checksum conflict detection for pending updates only.
 	checksumChecks := make(map[string]string)
 	checkIDs := make([]string, 0)
-	for _, it := range items {
+	for idx, it := range items {
+		if _, alreadyCommitted := committedByIndex[idx]; alreadyCommitted {
+			continue
+		}
 		rid := strings.TrimSpace(it.RecordID)
 		exp := it.checksum()
 		if rid != "" && exp != "" {
@@ -271,8 +322,9 @@ func (c *Connector) handleWriteback(ctx context.Context, _ extsdk.Principal, req
 		}
 	}
 
-	// 2. Two-stage attachment upload + read-only column stripping + serialization.
+	// 2. Two-stage attachment upload + read-only column stripping + serialization (pending items only).
 	type preparedWrite struct {
+		idemKey        string
 		recordID       string
 		feishuFields   map[string]any
 		normalizedCopy map[string]any
@@ -283,7 +335,18 @@ func (c *Connector) handleWriteback(ctx context.Context, _ extsdk.Principal, req
 	maxMediaBytes := c.effectiveMaxMediaBytes(cfg)
 	opLower := strings.ToLower(strings.TrimSpace(req.Operation))
 
-	for _, it := range items {
+	writtenIDs := make([]string, 0, len(items))
+	loopHashes := make(map[string]string, len(items))
+
+	for idx, it := range items {
+		if prev, alreadyCommitted := committedByIndex[idx]; alreadyCommitted {
+			writtenIDs = append(writtenIDs, prev.recordID)
+			if prev.antiLoopHash != "" {
+				loopHashes[prev.recordID] = prev.antiLoopHash
+			}
+			continue
+		}
+
 		itemOpts := wbOptsBase
 		if len(it.MediaUploads) > 0 {
 			uploaded := make(map[string][]string)
@@ -338,6 +401,7 @@ func (c *Connector) handleWriteback(ctx context.Context, _ extsdk.Principal, req
 
 		normWritten, _ := NormalizeRecordFields(serialized, schemaByName, normOpts)
 		pw := preparedWrite{
+			idemKey:        itemIdemKeys[idx],
 			recordID:       strings.TrimSpace(it.RecordID),
 			feishuFields:   serialized,
 			normalizedCopy: filterWritableFields(normWritten, schemaByName),
@@ -350,9 +414,8 @@ func (c *Connector) handleWriteback(ctx context.Context, _ extsdk.Principal, req
 		}
 	}
 
-	// 3. Execute batch_create & batch_update in 500-row batches (`maxBatchWriteSize = 500`).
-	writtenIDs := make([]string, 0, len(creates)+len(updates))
-	loopHashes := make(map[string]string, len(creates)+len(updates))
+	// 3. Execute batch_create & batch_update in 500-row batches (`maxBatchWriteSize = 500`),
+	// persisting per-record idempotency checkpoints immediately after each committed batch.
 	createBatches := 0
 	updateBatches := 0
 
@@ -365,11 +428,18 @@ func (c *Connector) handleWriteback(ctx context.Context, _ extsdk.Principal, req
 			}
 			createdRecs, bErr := c.batchCreateRecords(ctx, baseURL, token, appToken, tableID, recs, secretVals...)
 			if bErr != nil {
+				var partialResult map[string]any
+				if len(writtenIDs) > 0 {
+					partialResult = map[string]any{
+						"partial_written_record_ids": writtenIDs,
+					}
+				}
 				return &extsdk.WritebackResponse{
 					RequestID:   reqID,
 					Status:      extsdk.WritebackStatusFailed,
 					Retryable:   true,
 					Message:     scrubSecrets(bErr.Error(), secretVals...),
+					Result:      partialResult,
 					CompletedAt: c.now().UTC(),
 				}, nil
 			}
@@ -389,6 +459,10 @@ func (c *Connector) handleWriteback(ctx context.Context, _ extsdk.Principal, req
 				c.loopGuard.Record(rid, h)
 				if i < len(chunk) {
 					c.loopGuard.Record(rid, ComputeFieldsChecksum(chunk[i].normalizedCopy))
+					c.recordCommittedWrite(chunk[i].idemKey, committedWriteRecord{
+						recordID:     rid,
+						antiLoopHash: h,
+					})
 				}
 				loopHashes[rid] = h
 			}
@@ -407,11 +481,18 @@ func (c *Connector) handleWriteback(ctx context.Context, _ extsdk.Principal, req
 			}
 			updatedRecs, bErr := c.batchUpdateRecords(ctx, baseURL, token, appToken, tableID, recs, secretVals...)
 			if bErr != nil {
+				var partialResult map[string]any
+				if len(writtenIDs) > 0 {
+					partialResult = map[string]any{
+						"partial_written_record_ids": writtenIDs,
+					}
+				}
 				return &extsdk.WritebackResponse{
 					RequestID:   reqID,
 					Status:      extsdk.WritebackStatusFailed,
 					Retryable:   true,
 					Message:     scrubSecrets(bErr.Error(), secretVals...),
+					Result:      partialResult,
 					CompletedAt: c.now().UTC(),
 				}, nil
 			}
@@ -429,6 +510,10 @@ func (c *Connector) handleWriteback(ctx context.Context, _ extsdk.Principal, req
 					c.loopGuard.Record(item.recordID, rh)
 					h = rh
 				}
+				c.recordCommittedWrite(item.idemKey, committedWriteRecord{
+					recordID:     item.recordID,
+					antiLoopHash: h,
+				})
 				loopHashes[item.recordID] = h
 			}
 		}

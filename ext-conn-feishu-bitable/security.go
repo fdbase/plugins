@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -19,8 +22,9 @@ import (
 )
 
 const (
-	defaultHTTPTimeout = 25 * time.Second
-	maxSanitizedErrLen = 512
+	defaultHTTPTimeout  = 25 * time.Second
+	maxSanitizedErrLen  = 512
+	webhookReplayWindow = 5 * time.Minute
 )
 
 var (
@@ -484,4 +488,197 @@ func readBoundedBody(r io.Reader, maxBytes int64) ([]byte, error) {
 		return nil, fmt.Errorf("upstream response exceeded %d byte limit", maxBytes)
 	}
 	return raw, nil
+}
+
+// isCloudMetadataHost returns true for cloud instance metadata endpoints that must be
+// blocked even on internal host VFS HTTP connections.
+func isCloudMetadataHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "metadata.google.internal" || h == "metadata.goog" || h == "instance-data" {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		ip = ip.Unmap()
+		if ip.IsLinkLocalUnicast() || ip == awsMetaV6 {
+			return true
+		}
+	}
+	return false
+}
+
+// validateVFSUploadURL validates a host VFS upload endpoint (permitting loopback/private
+// control-plane endpoints while blocking embedded credentials, non-http(s) schemes,
+// and cloud metadata endpoints).
+func validateVFSUploadURL(raw string) (string, error) {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return "", ErrMediaSinkUnconfigured
+	}
+	u, err := url.Parse(cleaned)
+	if err != nil || u.Hostname() == "" {
+		return "", errors.New("invalid host VFS endpoint URL")
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return "", fmt.Errorf("host VFS endpoint must use http or https scheme (got %q)", u.Scheme)
+	}
+	if u.User != nil {
+		return "", errors.New("host VFS endpoint must not embed credentials")
+	}
+	if isCloudMetadataHost(u.Hostname()) {
+		return "", fmt.Errorf("host VFS endpoint host %q is forbidden", u.Hostname())
+	}
+	return cleaned, nil
+}
+
+func newVFSHTTPClient(provided *http.Client) *http.Client {
+	checkRedirect := func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 3 {
+			return fmt.Errorf("stopped after %d redirects", len(via))
+		}
+		if req.URL == nil || req.URL.User != nil {
+			return errors.New("refusing unsafe VFS redirect")
+		}
+		if len(via) > 0 && via[0].URL != nil {
+			if !strings.EqualFold(via[0].URL.Scheme, req.URL.Scheme) || !strings.EqualFold(via[0].URL.Host, req.URL.Host) {
+				return fmt.Errorf("refusing cross-origin VFS redirect from %s to %s", via[0].URL.Host, req.URL.Host)
+			}
+		}
+		if isCloudMetadataHost(req.URL.Hostname()) {
+			return fmt.Errorf("refusing VFS redirect to forbidden host %q", req.URL.Hostname())
+		}
+		return nil
+	}
+	if provided == nil {
+		return &http.Client{
+			Timeout:       60 * time.Second,
+			Transport:     newHardenedTransport(true),
+			CheckRedirect: checkRedirect,
+		}
+	}
+	cp := *provided
+	if cp.Timeout <= 0 {
+		cp.Timeout = 60 * time.Second
+	}
+	if cp.CheckRedirect == nil {
+		cp.CheckRedirect = checkRedirect
+	}
+	return &cp
+}
+
+func headerValueCI(headers map[string]string, name string) string {
+	for k, v := range headers {
+		if strings.EqualFold(strings.TrimSpace(k), name) {
+			if s := strings.TrimSpace(v); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func constantTimeEqualString(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return hmac.Equal([]byte(a), []byte(b))
+}
+
+func parseWebhookTimestamp(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+		if n > 1_000_000_000_000 {
+			return time.UnixMilli(n).UTC(), true
+		}
+		return time.Unix(n, 0).UTC(), true
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+// verifyFeishuBitableWebhookSignature verifies inbound Feishu Open Platform Event v2
+// signatures using sha256(timestamp + nonce + encryptKey + rawBody) or HMAC-SHA256
+// and enforces a ±5 minute timestamp replay window.
+func verifyFeishuBitableWebhookSignature(
+	headers map[string]string,
+	reqTimestamp string,
+	rawBody []byte,
+	encryptKey string,
+	now time.Time,
+) (bool, string) {
+	key := strings.TrimSpace(encryptKey)
+	if key == "" {
+		return false, "webhook_encrypt_key is not configured (fail-closed)"
+	}
+
+	tsRaw := firstNonEmptyStr(
+		headerValueCI(headers, "X-Lark-Request-Timestamp"),
+		headerValueCI(headers, "X-Feishu-Request-Timestamp"),
+		reqTimestamp,
+	)
+	ts, ok := parseWebhookTimestamp(tsRaw)
+	if !ok {
+		return false, "missing or invalid Feishu webhook timestamp"
+	}
+	drift := now.UTC().Sub(ts)
+	if drift < 0 {
+		drift = -drift
+	}
+	if drift > webhookReplayWindow {
+		return false, fmt.Sprintf("webhook timestamp outside ±%ds replay window", int(webhookReplayWindow.Seconds()))
+	}
+
+	nonce := firstNonEmptyStr(
+		headerValueCI(headers, "X-Lark-Request-Nonce"),
+		headerValueCI(headers, "X-Feishu-Request-Nonce"),
+	)
+	sigHeader := firstNonEmptyStr(
+		headerValueCI(headers, "X-Lark-Signature"),
+		headerValueCI(headers, "X-Feishu-Signature"),
+	)
+	if sigHeader == "" {
+		return false, "missing Feishu webhook signature header"
+	}
+	rawHex := sigHeader
+	if strings.HasPrefix(strings.ToLower(rawHex), "sha256=") {
+		rawHex = rawHex[len("sha256="):]
+	}
+	gotSig, err := hex.DecodeString(strings.TrimSpace(rawHex))
+	if err != nil || len(gotSig) != sha256.Size {
+		return false, "malformed SHA-256 webhook signature"
+	}
+
+	// Standard Feishu Open Platform Event v2 signature: sha256(timestamp + nonce + encryptKey + rawBody).
+	h := sha256.New()
+	h.Write([]byte(tsRaw))
+	h.Write([]byte(nonce))
+	h.Write([]byte(key))
+	h.Write(rawBody)
+	if hmac.Equal(gotSig, h.Sum(nil)) {
+		return true, ""
+	}
+
+	// Also accept HMAC-SHA256(encryptKey, timestamp + nonce + rawBody) for enterprise gateway variants.
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write([]byte(tsRaw))
+	mac.Write([]byte(nonce))
+	mac.Write(rawBody)
+	if hmac.Equal(gotSig, mac.Sum(nil)) {
+		return true, ""
+	}
+
+	return false, "invalid Feishu webhook SHA-256 signature"
 }

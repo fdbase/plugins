@@ -721,6 +721,7 @@ func (c *Connector) discoverSchema(ctx context.Context, req DiscoverSchemaReques
 		return nil, err
 	}
 	secrets := mergeSecretsFromConfig(req.Config, req.Secrets)
+	defer extsdk.ClearSecrets(secrets)
 	secretVals := collectSecretValues(secrets)
 
 	baseURL, err := c.resolveBaseURL(req.Config)
@@ -733,6 +734,7 @@ func (c *Connector) discoverSchema(ctx context.Context, req DiscoverSchemaReques
 	}
 	token := tokRes.Token
 	secretVals = append(secretVals, token)
+	ctx = c.withTokenRefresher(ctx, baseURL, req.Config, secrets)
 
 	appToken, tableID, err := c.resolveBitableTarget(ctx, baseURL, token, req.SourceURL, req.SourceTable, req.Config, secretVals...)
 	if err != nil {

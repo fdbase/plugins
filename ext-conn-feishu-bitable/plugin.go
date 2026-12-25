@@ -17,6 +17,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"golang.org/x/sync/singleflight"
 )
 
 //go:embed fdbase-extension.json
@@ -43,10 +44,12 @@ type Config struct {
 	SocketPath        string
 	Token             string
 	BaseURL           string
+	VFSEndpoint       string
 	HeartbeatInterval time.Duration
 	MaxMediaSizeBytes int64
 	MediaSink         MediaTransferSink
 	HTTPClient        *http.Client
+	VFSHTTPClient     *http.Client
 	AllowCustomBase   bool // test seam for httptest loopback servers
 
 	// Optional test/tuning overrides for deterministic unit tests.
@@ -67,21 +70,24 @@ type Connector struct {
 	client     *wireclient.Client
 	httpClient *http.Client
 
-	dataLimiter  *tokenBucket
-	metaLimiter  *tokenBucket
-	mediaLimiter *tokenBucket
-	mediaSem     chan struct{}
-	retryPolicy  rateLimitPolicy
-	loopGuard    *antiLoopCache
+	globalLimiter *tokenBucket
+	dataLimiter   *tokenBucket
+	metaLimiter   *tokenBucket
+	mediaLimiter  *tokenBucket
+	mediaSem      chan struct{}
+	retryPolicy   rateLimitPolicy
+	loopGuard     *antiLoopCache
 
-	tokenMu    sync.Mutex
-	tokenCache map[string]cachedFeishuToken
+	tokenMu     sync.Mutex
+	tokenCache  map[string]cachedFeishuToken
+	tokenFlight singleflight.Group
 
 	mediaMu    sync.Mutex
 	mediaDedup map[string]cachedMediaEntry
 
-	idemMu    sync.Mutex
-	idemCache map[string]extsdk.WritebackResponse
+	idemMu          sync.Mutex
+	idemCache       map[string]extsdk.WritebackResponse
+	recordIdemCache map[string]committedWriteRecord
 }
 
 // NewConnector builds a configured Feishu Bitable connector sidecar.
@@ -115,6 +121,13 @@ func NewConnector(cfg Config) (*Connector, error) {
 	if cfg.NowFunc == nil {
 		cfg.NowFunc = func() time.Time { return time.Now().UTC() }
 	}
+	if cfg.MediaSink == nil && strings.TrimSpace(cfg.VFSEndpoint) != "" {
+		cfg.MediaSink = NewHostVFSMediaSink(HostVFSSinkConfig{
+			Endpoint:   cfg.VFSEndpoint,
+			Token:      cfg.Token,
+			HTTPClient: cfg.VFSHTTPClient,
+		})
+	}
 	dataQPS := cfg.DataQPS
 	if dataQPS <= 0 {
 		dataQPS = defaultDataQPS
@@ -126,6 +139,23 @@ func NewConnector(cfg Config) (*Connector, error) {
 	mediaQPS := cfg.MediaQPS
 	if mediaQPS <= 0 {
 		mediaQPS = defaultMediaQPS
+	}
+	dataBurst := cappedBurstForRate(dataQPS, defaultDataBurst)
+	metaBurst := cappedBurstForRate(metaQPS, defaultMetaBurst)
+	mediaBurst := cappedBurstForRate(mediaQPS, defaultMediaBurst)
+
+	globalQPS := defaultGlobalQPS
+	globalBurst := defaultGlobalBurst
+	maxConfiguredQPS := dataQPS
+	if metaQPS > maxConfiguredQPS {
+		maxConfiguredQPS = metaQPS
+	}
+	if mediaQPS > maxConfiguredQPS {
+		maxConfiguredQPS = mediaQPS
+	}
+	if maxConfiguredQPS > globalQPS {
+		globalQPS = maxConfiguredQPS
+		globalBurst = int(maxConfiguredQPS)
 	}
 
 	hc := newHardenedHTTPClient(cfg.AllowCustomBase, m.Permissions.EgressDomains, cfg.HTTPClient)
@@ -155,18 +185,20 @@ func NewConnector(cfg Config) (*Connector, error) {
 	}
 
 	c := &Connector{
-		cfg:          cfg,
-		manifest:     &mCopy,
-		httpClient:   hc,
-		dataLimiter:  newTokenBucket(dataQPS, int(dataQPS), cfg.NowFunc),
-		metaLimiter:  newTokenBucket(metaQPS, int(metaQPS), cfg.NowFunc),
-		mediaLimiter: newTokenBucket(mediaQPS, int(mediaQPS), cfg.NowFunc),
-		mediaSem:     make(chan struct{}, maxConcurrentMediaDownloads),
-		retryPolicy:  pol,
-		loopGuard:    newAntiLoopCache(cfg.AntiLoopTTL, cfg.NowFunc),
-		tokenCache:   make(map[string]cachedFeishuToken),
-		mediaDedup:   make(map[string]cachedMediaEntry),
-		idemCache:    make(map[string]extsdk.WritebackResponse),
+		cfg:             cfg,
+		manifest:        &mCopy,
+		httpClient:      hc,
+		globalLimiter:   newTokenBucket(globalQPS, globalBurst, cfg.NowFunc),
+		dataLimiter:     newTokenBucket(dataQPS, dataBurst, cfg.NowFunc),
+		metaLimiter:     newTokenBucket(metaQPS, metaBurst, cfg.NowFunc),
+		mediaLimiter:    newTokenBucket(mediaQPS, mediaBurst, cfg.NowFunc),
+		mediaSem:        make(chan struct{}, maxConcurrentMediaDownloads),
+		retryPolicy:     pol,
+		loopGuard:       newAntiLoopCache(cfg.AntiLoopTTL, cfg.NowFunc),
+		tokenCache:      make(map[string]cachedFeishuToken),
+		mediaDedup:      make(map[string]cachedMediaEntry),
+		idemCache:       make(map[string]extsdk.WritebackResponse),
+		recordIdemCache: make(map[string]committedWriteRecord),
 	}
 
 	toolSpecs := append([]extsdk.ToolSpec{}, extsdk.ConnectorToolSpecs(cfg.Slug)...)
@@ -190,8 +222,9 @@ func NewConnector(cfg Config) (*Connector, error) {
 			wireclient.MethodPluginHealth,
 			wireclient.MethodConnectorSyncBatch,
 			wireclient.MethodConnectorWriteback,
+			wireclient.MethodConnectorIngestWebhook,
 			MethodConnectorDiscoverSchema,
-			MethodProcessCDCEvt,
+			MethodProcessCDCEvt, // legacy compatibility alias for connector.ingest_webhook
 		},
 		SearchProvider:    "ext:" + cfg.Slug,
 		ResourceProviders: []string{"ext:" + cfg.Slug},
@@ -207,6 +240,7 @@ func NewConnector(cfg Config) (*Connector, error) {
 	}).HandleTools(toolSpecs, c.executeTool).
 		HandleConnectorSyncBatch(c.handleSyncBatch).
 		HandleConnectorWriteback(c.handleWriteback).
+		HandleConnectorIngestWebhook(c.handleIngestWebhook).
 		HandleMethod(MethodConnectorDiscoverSchema, c.handleDiscoverSchemaRPC).
 		HandleMethod(MethodProcessCDCEvt, c.handleProcessCDCEventRPC).
 		HandleSearch("ext:"+cfg.Slug, c.handleSearch).
@@ -242,12 +276,21 @@ func bitableToolSpecs(slug string) []extsdk.ToolSpec {
 			PluginSlug:     slug,
 			RiskLevel:      extsdk.RiskL2,
 			ReadOnly:       false,
-			RequiredScopes: []string{"tables:write"},
+			RequiredScopes: []string{"table:write"},
+		},
+		{
+			Name:           wireclient.MethodConnectorIngestWebhook,
+			Title:          "Ingest Feishu Bitable Webhook",
+			Description:    "Verify Feishu Open Platform SHA-256 webhook signature and token, ingest drive.file.bitable_record_changed_v1 CDC events, batch_get updated records, and suppress 30s anti-loop echoes.",
+			PluginSlug:     slug,
+			RiskLevel:      extsdk.RiskL0,
+			ReadOnly:       true,
+			RequiredScopes: []string{"space:read"},
 		},
 		{
 			Name:           MethodProcessCDCEvt,
-			Title:          "Process Feishu Bitable CDC Event",
-			Description:    "Parse drive.file.bitable_record_changed_v1 webhook/WS events, batch_get updated records, and suppress 30s anti-loop echoes.",
+			Title:          "Process Feishu Bitable CDC Event (Legacy Alias)",
+			Description:    "Legacy compatibility alias for connector.ingest_webhook: parse drive.file.bitable_record_changed_v1 events, batch_get updated records, and suppress 30s anti-loop echoes.",
 			PluginSlug:     slug,
 			RiskLevel:      extsdk.RiskL0,
 			ReadOnly:       true,
@@ -349,7 +392,7 @@ func (c *Connector) executeTool(ctx context.Context, inv extsdk.ToolInvocation) 
 		}
 		out, err := c.handleSyncBatch(ctx, inv.Principal, in)
 		if err != nil {
-			secrets := collectSecretValues(mergeSecretsFromConfig(in.Config, nil))
+			secrets := collectSecretValues(mergeSecretsFromConfig(in.Config, in.Secrets))
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), secrets...), IsError: true}, nil
 		}
 		raw, _ := json.Marshal(out)
@@ -362,7 +405,21 @@ func (c *Connector) executeTool(ctx context.Context, inv extsdk.ToolInvocation) 
 		}
 		out, err := c.handleWriteback(ctx, inv.Principal, in)
 		if err != nil {
-			return &extsdk.ToolResult{Content: scrubSecrets(err.Error()), IsError: true}, nil
+			secrets := collectSecretValues(mergeSecretsFromConfig(in.Payload, in.Secrets))
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), secrets...), IsError: true}, nil
+		}
+		raw, _ := json.Marshal(out)
+		return &extsdk.ToolResult{Data: raw}, nil
+
+	case wireclient.MethodConnectorIngestWebhook:
+		var in extsdk.IngestWebhookRequest
+		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
+		}
+		out, err := c.handleIngestWebhook(ctx, inv.Principal, in)
+		if err != nil {
+			secrets := collectSecretValues(mergeSecretsFromConfig(in.Config, in.Secrets))
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), secrets...), IsError: true}, nil
 		}
 		raw, _ := json.Marshal(out)
 		return &extsdk.ToolResult{Data: raw}, nil
@@ -444,7 +501,87 @@ func isFeishuReauthCode(code int) bool {
 	return code == 10003 || code == 10014 || code == 99991663 || code == 99991664
 }
 
-func (c *Connector) fetchTenantAccessToken(ctx context.Context, baseURL string, cfg map[string]any, secrets map[string]string, useCacheAndRetry bool) (feishuTokenResult, error) {
+func mergeSecretsMaps(base map[string]string, overrides ...map[string]string) map[string]string {
+	out := make(map[string]string, len(base)+4)
+	for k, v := range base {
+		if t := strings.TrimSpace(v); t != "" {
+			out[k] = t
+		}
+	}
+	for _, m := range overrides {
+		for k, v := range m {
+			if t := strings.TrimSpace(v); t != "" {
+				out[k] = t
+			}
+		}
+	}
+	return out
+}
+
+type (
+	tokenRefresherCtxKey    struct{}
+	mediaUploadTargetCtxKey struct{}
+)
+
+type tokenRefresherFunc func(ctx context.Context, failedToken string) (string, error)
+
+type mediaUploadTarget struct {
+	uploadURL   string
+	uploadToken string
+}
+
+func (c *Connector) withTokenRefresher(ctx context.Context, baseURL string, cfg map[string]any, secrets map[string]string) context.Context {
+	// Snapshot secrets so transient clearing in caller doesn't race with concurrent retry.
+	snap := extsdk.CloneSecrets(secrets)
+	return context.WithValue(ctx, tokenRefresherCtxKey{}, tokenRefresherFunc(func(reqCtx context.Context, failedToken string) (string, error) {
+		c.invalidateTenantAccessToken(baseURL, cfg, snap, failedToken)
+		res, err := c.fetchTenantAccessToken(reqCtx, baseURL, cfg, snap, true)
+		if err != nil {
+			return "", err
+		}
+		return res.Token, nil
+	}))
+}
+
+func tokenRefresherFromContext(ctx context.Context) tokenRefresherFunc {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(tokenRefresherCtxKey{}).(tokenRefresherFunc)
+	return fn
+}
+
+func withMediaUploadTarget(ctx context.Context, cfg map[string]any, secrets map[string]string) context.Context {
+	var target mediaUploadTarget
+	if cfg != nil {
+		for _, k := range []string{"vfs_upload_url", "vfs_stream_url", "vfs_endpoint"} {
+			if s, ok := cfg[k].(string); ok && strings.TrimSpace(s) != "" {
+				target.uploadURL = strings.TrimSpace(s)
+				break
+			}
+		}
+		if s, ok := cfg["vfs_plugin_token"].(string); ok && strings.TrimSpace(s) != "" {
+			target.uploadToken = strings.TrimSpace(s)
+		}
+	}
+	if target.uploadToken == "" && secrets != nil {
+		target.uploadToken = strings.TrimSpace(secrets["vfs_plugin_token"])
+	}
+	if target.uploadURL == "" && target.uploadToken == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, mediaUploadTargetCtxKey{}, target)
+}
+
+func mediaUploadTargetFromContext(ctx context.Context) (string, string) {
+	if ctx == nil {
+		return "", ""
+	}
+	t, _ := ctx.Value(mediaUploadTargetCtxKey{}).(mediaUploadTarget)
+	return t.uploadURL, t.uploadToken
+}
+
+func resolveAppCredentials(cfg map[string]any, secrets map[string]string) (string, string) {
 	var appID string
 	if cfg != nil {
 		appID, _ = cfg["app_id"].(string)
@@ -462,22 +599,77 @@ func (c *Connector) fetchTenantAccessToken(ctx context.Context, baseURL string, 
 			appSecret = strings.TrimSpace(s)
 		}
 	}
+	return appID, appSecret
+}
+
+func (c *Connector) invalidateTenantAccessToken(baseURL string, cfg map[string]any, secrets map[string]string, failedToken string) {
+	appID, appSecret := resolveAppCredentials(cfg, secrets)
+	if appID == "" || appSecret == "" {
+		return
+	}
+	cacheKey := feishuTokenCacheKey(baseURL, appID, appSecret)
+	failed := strings.TrimSpace(failedToken)
+	c.tokenMu.Lock()
+	if cached, ok := c.tokenCache[cacheKey]; ok {
+		if failed == "" || cached.token == failed {
+			delete(c.tokenCache, cacheKey)
+		}
+	}
+	c.tokenMu.Unlock()
+	c.tokenFlight.Forget(cacheKey)
+}
+
+func (c *Connector) fetchTenantAccessToken(ctx context.Context, baseURL string, cfg map[string]any, secrets map[string]string, useCacheAndRetry bool) (feishuTokenResult, error) {
+	appID, appSecret := resolveAppCredentials(cfg, secrets)
 	if appID == "" || appSecret == "" {
 		return feishuTokenResult{ReauthRequired: true}, errors.New("feishu app_id and app_secret are required")
 	}
 
-	cacheKey := ""
-	if useCacheAndRetry {
-		cacheKey = feishuTokenCacheKey(baseURL, appID, appSecret)
-		now := c.now().UTC()
+	if !useCacheAndRetry {
+		return c.fetchTenantAccessTokenUncached(ctx, baseURL, appID, appSecret, "", secrets, false)
+	}
+
+	cacheKey := feishuTokenCacheKey(baseURL, appID, appSecret)
+	now := c.now().UTC()
+	c.tokenMu.Lock()
+	if cached, ok := c.tokenCache[cacheKey]; ok && now.Before(cached.expires) {
+		c.tokenMu.Unlock()
+		return feishuTokenResult{Token: cached.token}, nil
+	}
+	c.tokenMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return feishuTokenResult{}, err
+	}
+
+	// Singleflight prevents thundering-herd token refresh storms across concurrent sync/media/writeback goroutines.
+	ch := c.tokenFlight.DoChan(cacheKey, func() (any, error) {
+		nowCheck := c.now().UTC()
 		c.tokenMu.Lock()
-		if cached, ok := c.tokenCache[cacheKey]; ok && now.Before(cached.expires) {
+		if cached, ok := c.tokenCache[cacheKey]; ok && nowCheck.Before(cached.expires) {
 			c.tokenMu.Unlock()
 			return feishuTokenResult{Token: cached.token}, nil
 		}
 		c.tokenMu.Unlock()
-	}
 
+		reqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultHTTPTimeout)
+		defer cancel()
+		return c.fetchTenantAccessTokenUncached(reqCtx, baseURL, appID, appSecret, cacheKey, secrets, true)
+	})
+
+	select {
+	case <-ctx.Done():
+		return feishuTokenResult{}, ctx.Err()
+	case sfRes := <-ch:
+		var out feishuTokenResult
+		if sfRes.Val != nil {
+			out = sfRes.Val.(feishuTokenResult)
+		}
+		return out, sfRes.Err
+	}
+}
+
+func (c *Connector) fetchTenantAccessTokenUncached(ctx context.Context, baseURL, appID, appSecret, cacheKey string, secrets map[string]string, useCacheAndRetry bool) (feishuTokenResult, error) {
 	secretVals := collectSecretValues(secrets, appSecret)
 	body, err := json.Marshal(map[string]string{
 		"app_id":     appID,
@@ -658,6 +850,7 @@ func (c *Connector) syncDeltaBridge(ctx context.Context, in extsdk.ConnectorSync
 		SyncMode:    extsdk.SyncModeIncrementalCursor,
 		BatchSize:   in.Limit,
 		Config:      cfg,
+		Secrets:     in.Secrets,
 	}
 	if strings.TrimSpace(in.Cursor) != "" {
 		batchReq.Cursor = &extsdk.SyncCursor{OpaqueToken: strings.TrimSpace(in.Cursor)}

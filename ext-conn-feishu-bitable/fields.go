@@ -813,10 +813,48 @@ func extractLinkRecordIDs(v any) []string {
 		seen[id] = struct{}{}
 		ids = append(ids, id)
 	}
+	addFromSlice := func(raw any) bool {
+		switch s := raw.(type) {
+		case []string:
+			for _, id := range s {
+				addID(id)
+			}
+			return true
+		case []any:
+			for _, item := range s {
+				if id, ok := item.(string); ok {
+					addID(id)
+				}
+			}
+			return true
+		}
+		return false
+	}
+	addFromMap := func(m map[string]any) {
+		foundArray := false
+		// Feishu Bitable Type 18/21 records/search returns {"link_record_ids": [...]};
+		// legacy/v1 payloads may return {"record_ids": [...]} or {"record_id": "..."}.
+		if addFromSlice(m["link_record_ids"]) {
+			foundArray = true
+		}
+		if addFromSlice(m["record_ids"]) {
+			foundArray = true
+		}
+		if !foundArray {
+			if rid := firstNonEmptyString(m, "record_id", "link_record_id", "id"); rid != "" {
+				addID(rid)
+			}
+		}
+	}
+
 	switch x := v.(type) {
 	case []string:
 		for _, id := range x {
 			addID(id)
+		}
+	case []map[string]any:
+		for _, m := range x {
+			addFromMap(m)
 		}
 	case []any:
 		for _, item := range x {
@@ -824,27 +862,11 @@ func extractLinkRecordIDs(v any) []string {
 			case string:
 				addID(it)
 			case map[string]any:
-				if rids, ok := it["record_ids"].([]any); ok {
-					for _, r := range rids {
-						if s, okStr := r.(string); okStr {
-							addID(s)
-						}
-					}
-				} else if rid := firstNonEmptyString(it, "record_id", "id"); rid != "" {
-					addID(rid)
-				}
+				addFromMap(it)
 			}
 		}
 	case map[string]any:
-		if rids, ok := x["record_ids"].([]any); ok {
-			for _, r := range rids {
-				if s, okStr := r.(string); okStr {
-					addID(s)
-				}
-			}
-		} else if rid := firstNonEmptyString(x, "record_id", "id"); rid != "" {
-			addID(rid)
-		}
+		addFromMap(x)
 	case string:
 		addID(x)
 	}
