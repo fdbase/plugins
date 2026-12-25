@@ -3,6 +3,8 @@ package main
 import (
 	"io/fs"
 	"net/http"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -21,6 +23,7 @@ func TestUIStaticAssets_SecurityToneUIAndGzipBudgetGate(t *testing.T) {
 		{"/apps/ext-whiteboard/index.html", "text/html"},
 		{"/apps/ext-whiteboard/styles.css", "text/css"},
 		{"/apps/ext-whiteboard/rpc.js", "text/javascript"},
+		{"/apps/ext-whiteboard/adapter.js", "text/javascript"},
 		{"/apps/ext-whiteboard/app.js", "text/javascript"},
 	} {
 		res := invokeWireHTTP(t, p, http.MethodGet, tc.path, "", nil)
@@ -54,8 +57,8 @@ func TestUIStaticAssets_SecurityToneUIAndGzipBudgetGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MeasureEmbeddedUIAssets: %v", err)
 	}
-	if len(infos) < 4 {
-		t.Fatalf("expected >= 4 embedded UI assets, got %d", len(infos))
+	if len(infos) < 5 {
+		t.Fatalf("expected >= 5 embedded UI assets, got %d", len(infos))
 	}
 	if totalGzip >= MaxUIAssetsGzipBytes {
 		t.Fatalf("embedded UI assets gzip size %d bytes must be strictly < %d bytes (35 KiB)", totalGzip, MaxUIAssetsGzipBytes)
@@ -75,6 +78,7 @@ func TestUIStaticAssets_SecurityToneUIAndGzipBudgetGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ui dir: %v", err)
 	}
+	combined := strings.Builder{}
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -84,8 +88,9 @@ func TestUIStaticAssets_SecurityToneUIAndGzipBudgetGate(t *testing.T) {
 			t.Fatalf("read ui/%s: %v", e.Name(), err)
 		}
 		text := string(raw)
+		combined.WriteString(text)
+		combined.WriteByte('\n')
 
-		// Zero forbidden APIs & patterns anywhere in ui/*
 		if strings.Contains(text, "transition-all") {
 			t.Fatalf("ui/%s contains forbidden 'transition-all'", e.Name())
 		}
@@ -110,13 +115,11 @@ func TestUIStaticAssets_SecurityToneUIAndGzipBudgetGate(t *testing.T) {
 		if m := hexColorRe.FindString(text); m != "" {
 			t.Fatalf("ui/%s contains forbidden hardcoded hex color %q (must consume --tone-* tokens)", e.Name(), m)
 		}
-		// Zero external CDN / network URLs (only standard W3C SVG XML namespace URI allowed)
 		for _, u := range externalURLRe.FindAllString(text, -1) {
 			if u != "http://www.w3.org/2000/svg" {
 				t.Fatalf("ui/%s contains forbidden external URL %q", e.Name(), u)
 			}
 		}
-		// CSS font-size >= 12px and Tone UI variable usage
 		if strings.HasSuffix(e.Name(), ".css") {
 			if !strings.Contains(text, "--tone-") {
 				t.Fatalf("ui/%s must consume Tone UI --tone-* variables", e.Name())
@@ -128,5 +131,49 @@ func TestUIStaticAssets_SecurityToneUIAndGzipBudgetGate(t *testing.T) {
 				}
 			}
 		}
+	}
+
+	// 4. Verify v2 Excalidraw & XYFlow experience + ExternalCanvasMountAdapter contracts
+	allUI := combined.String()
+	for _, token := range []string{
+		"ExternalCanvasMountAdapter",
+		"spatialBoardToXYFlow",
+		"xyFlowToSpatialBoard",
+		"wb-inspector",
+		"rng-roughness",
+		"rng-fill-opacity",
+		"btn-export-png",
+		"toDataURL",
+		"wb-minimap",
+		"btn-fit-view",
+		"wb-quick-palette",
+		"wb-port-out",
+	} {
+		if !strings.Contains(allUI, token) {
+			t.Fatalf("ext-whiteboard/ui missing expected v2 contract symbol %q", token)
+		}
+	}
+}
+
+func TestWhiteboardUI_NodeSyntaxAndAdapterUnitTests(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node binary not available in PATH")
+	}
+
+	jsFiles, err := filepath.Glob(filepath.Join("ui", "*.js"))
+	if err != nil || len(jsFiles) == 0 {
+		t.Fatalf("glob ui/*.js failed: %v", err)
+	}
+	for _, f := range jsFiles {
+		cmd := exec.Command(nodeBin, "--check", f)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("node --check %s failed: %v\n%s", f, err, string(out))
+		}
+	}
+
+	testCmd := exec.Command(nodeBin, "--test", "adapter_test.mjs")
+	if out, err := testCmd.CombinedOutput(); err != nil {
+		t.Fatalf("node --test adapter_test.mjs failed: %v\n%s", err, string(out))
 	}
 }

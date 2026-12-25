@@ -16,11 +16,13 @@
           <button type="button" class="wb-seg-btn" data-mode="spatial" role="tab" aria-selected="false">空间画布 .fdbboard.json</button>
         </div>
         <span id="wb-conn-badge" class="wb-badge">离线示例</span>
+        <span id="wb-adapter-badge" class="wb-badge">Built-in Dual</span>
       </div>
       <div class="wb-header-group">
-        <button type="button" id="btn-style-toggle" class="wb-btn" title="切换手绘感与工整矢量风">风格: 手绘感</button>
+        <button type="button" id="btn-snap-toggle" class="wb-btn is-active" title="切换 20px 网格吸附">吸附: 开</button>
         <button type="button" id="btn-mermaid-open" class="wb-btn wb-btn-accent">Mermaid 转图元</button>
-        <button type="button" id="btn-add-spatial" class="wb-btn wb-btn-accent is-hidden">+ 添加卡片/分组</button>
+        <button type="button" id="btn-add-spatial" class="wb-btn wb-btn-accent is-hidden">+ 自定义卡片</button>
+        <button type="button" id="btn-export-png" class="wb-btn">导出 .png</button>
         <button type="button" id="btn-export-svg" class="wb-btn">导出 .svg</button>
         <button type="button" id="btn-export-json" class="wb-btn">导出 JSON</button>
         <button type="button" id="btn-theme-toggle" class="wb-btn" title="切换浅色/深色主题">浅色</button>
@@ -29,28 +31,30 @@
 
     <div class="wb-toolbar-row">
       <div id="toolbar-excalidraw" class="wb-tools" role="toolbar" aria-label="自由草图工具栏">
-        <button type="button" class="wb-tool is-active" data-tool="select">选择</button>
-        <button type="button" class="wb-tool" data-tool="pan">平移</button>
+        <button type="button" class="wb-tool is-active" data-tool="select" title="选择/框选 (V)">选择 V</button>
+        <button type="button" class="wb-tool" data-tool="pan" title="平移画布 (H / Space)">平移 H</button>
         <span class="wb-divider" aria-hidden="true"></span>
-        <button type="button" class="wb-tool" data-tool="rectangle">矩形</button>
-        <button type="button" class="wb-tool" data-tool="diamond">菱形</button>
-        <button type="button" class="wb-tool" data-tool="ellipse">椭圆</button>
-        <button type="button" class="wb-tool" data-tool="arrow">箭头</button>
-        <button type="button" class="wb-tool" data-tool="line">直线</button>
-        <button type="button" class="wb-tool" data-tool="freedraw">画笔</button>
-        <button type="button" class="wb-tool" data-tool="text">文本</button>
-        <button type="button" class="wb-tool" data-tool="frame">分组 Frame</button>
+        <button type="button" class="wb-tool" data-tool="rectangle" title="矩形 (R)">矩形 R</button>
+        <button type="button" class="wb-tool" data-tool="diamond" title="菱形 (D)">菱形 D</button>
+        <button type="button" class="wb-tool" data-tool="ellipse" title="椭圆 (O)">椭圆 O</button>
+        <button type="button" class="wb-tool" data-tool="arrow" title="箭头 (A)">箭头 A</button>
+        <button type="button" class="wb-tool" data-tool="line" title="直线 (L)">直线 L</button>
+        <button type="button" class="wb-tool" data-tool="freedraw" title="画笔 (P)">画笔 P</button>
+        <button type="button" class="wb-tool" data-tool="text" title="文本 (T)">文本 T</button>
+        <button type="button" class="wb-tool" data-tool="frame" title="分组 Frame (F)">分组 F</button>
         <span class="wb-divider" aria-hidden="true"></span>
-        <button type="button" id="btn-undo" class="wb-tool">撤销</button>
-        <button type="button" id="btn-redo" class="wb-tool">重做</button>
+        <button type="button" id="btn-undo" class="wb-tool" title="撤销 (Cmd/Ctrl+Z)">撤销</button>
+        <button type="button" id="btn-redo" class="wb-tool" title="重做 (Cmd/Ctrl+Y)">重做</button>
+        <button type="button" id="btn-delete-sel" class="wb-tool wb-tool-danger" title="删除选中 (Delete)">删除</button>
         <button type="button" id="btn-clear" class="wb-tool wb-tool-danger">清空</button>
       </div>
 
       <div id="toolbar-spatial" class="wb-tools is-hidden" role="toolbar" aria-label="空间画布工具栏">
         <button type="button" class="wb-tool is-active" data-sp-tool="select">拖拽卡片</button>
-        <button type="button" class="wb-tool" data-sp-tool="connect">拖拽连线</button>
+        <button type="button" class="wb-tool" data-sp-tool="connect">点击连线</button>
         <button type="button" class="wb-tool" data-sp-tool="pan">平移画布</button>
         <span class="wb-divider" aria-hidden="true"></span>
+        <button type="button" id="btn-sp-delete" class="wb-tool wb-tool-danger">删除选中</button>
         <button type="button" id="btn-sp-reset" class="wb-tool">重置示例</button>
       </div>
 
@@ -58,18 +62,72 @@
         <button type="button" id="btn-zoom-out" class="wb-btn wb-btn-sm" aria-label="缩小">-</button>
         <button type="button" id="btn-zoom-reset" class="wb-btn wb-btn-sm">100%</button>
         <button type="button" id="btn-zoom-in" class="wb-btn wb-btn-sm" aria-label="放大">+</button>
+        <button type="button" id="btn-fit-view" class="wb-btn wb-btn-sm" title="自适应视图 (Fit View)">Fit View</button>
       </div>
     </div>
 
     <div id="wb-toast" class="wb-toast is-hidden" role="status" aria-live="polite"></div>
 
     <main id="wb-stage" class="wb-stage" tabindex="0" aria-label="双模协作白板画布">
+      <div id="wb-external-mount" class="wb-external-mount is-hidden"></div>
       <svg id="wb-svg" class="wb-canvas-svg" xmlns="http://www.w3.org/2000/svg"></svg>
       <div id="wb-spatial-layer" class="wb-spatial-layer is-hidden"></div>
+
+      <!-- Mode A floating right-side style inspector -->
+      <aside id="wb-inspector" class="wb-inspector" aria-label="图元属性面板">
+        <div class="wb-insp-head">
+          <span class="wb-insp-title">属性面板</span>
+          <span id="wb-insp-sel-count" class="wb-insp-badge">默认</span>
+        </div>
+        <div class="wb-insp-row">
+          <span class="wb-insp-label">线宽</span>
+          <div class="wb-insp-btns">
+            <button type="button" class="wb-mini-btn" data-sw="1">细 1</button>
+            <button type="button" class="wb-mini-btn is-active" data-sw="2">中 2</button>
+            <button type="button" class="wb-mini-btn" data-sw="4">粗 4</button>
+          </div>
+        </div>
+        <div class="wb-insp-row">
+          <span class="wb-insp-label">虚实线</span>
+          <div class="wb-insp-btns">
+            <button type="button" class="wb-mini-btn is-active" data-ss="solid">实线</button>
+            <button type="button" class="wb-mini-btn" data-ss="dashed">虚线</button>
+            <button type="button" class="wb-mini-btn" data-ss="dotted">点线</button>
+          </div>
+        </div>
+        <label class="wb-insp-slider">
+          <span>填充透明度 <strong id="val-fill-opacity">100%</strong></span>
+          <input id="rng-fill-opacity" type="range" min="0" max="100" step="10" value="100">
+        </label>
+        <label class="wb-insp-slider">
+          <span>手绘粗糙度 <strong id="val-roughness">1</strong></span>
+          <input id="rng-roughness" type="range" min="0" max="3" step="1" value="1">
+        </label>
+      </aside>
+
+      <!-- Mode B quick-create node palette -->
+      <aside id="wb-quick-palette" class="wb-quick-palette is-hidden" aria-label="空间节点快创面板">
+        <span class="wb-palette-title">快创节点</span>
+        <button type="button" class="wb-palette-btn" data-quick-kind="note">+ 笔记</button>
+        <button type="button" class="wb-palette-btn" data-quick-kind="doc_ref">+ fdb:// 文档卡</button>
+        <button type="button" class="wb-palette-btn" data-quick-kind="table_ref">+ 多维表卡</button>
+        <button type="button" class="wb-palette-btn" data-quick-kind="slide_ref">+ 演示卡</button>
+        <button type="button" class="wb-palette-btn" data-quick-kind="entity">+ 本体实体卡</button>
+        <button type="button" class="wb-palette-btn" data-quick-kind="frame">+ 分组 Frame</button>
+      </aside>
+
+      <!-- Mode B bottom-left interactive Minimap -->
+      <div id="wb-minimap-wrap" class="wb-minimap-wrap is-hidden" aria-label="交互式空间画布小地图">
+        <div class="wb-minimap-head">
+          <span>Minimap</span>
+          <span id="wb-minimap-zoom">100%</span>
+        </div>
+        <svg id="wb-minimap" class="wb-minimap-svg" width="196" height="124" xmlns="http://www.w3.org/2000/svg"></svg>
+      </div>
     </main>
 
     <footer class="wb-footer">
-      <span id="wb-status-text">就绪 · 滚轮缩放 · 空格拖拽平移</span>
+      <span id="wb-status-text">就绪 · V/R/D/O/A/L/P/T 快捷键 · 框选多移 · 滚轮缩放 · 空格平移</span>
       <span id="wb-counts-text">0 图元</span>
     </footer>
   </div>

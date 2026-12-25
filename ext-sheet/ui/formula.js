@@ -40,6 +40,33 @@ export function isLiveTableFormula(f) {
   return typeof f === "string" && /\bFDB_TABLE\s*\(/i.test(f);
 }
 
+export const FORMULA_CATALOG = [
+  {
+    name: "FDB_TABLE",
+    signature: 'FDB_TABLE("table", "agg", "field", "filter")',
+    summary: "实时聚合 FDBase 多维表数据 (SUM/AVG/COUNT/MIN/MAX/GET)",
+    template: '=FDB_TABLE("orders", "SUM", "amount", "status=paid")',
+    params: [
+      { label: "table", hint: '多维表 slug，如 "orders" / "expenses"' },
+      { label: "agg", hint: '聚合方式："SUM" | "AVG" | "COUNT" | "MIN" | "MAX" | "GET"' },
+      { label: "field", hint: '目标字段 key，如 "amount"' },
+      { label: "filter", hint: '可选过滤条件，如 "status=paid" 或 "region=华东"' },
+    ],
+  },
+  { name: "SUM", signature: "SUM(range, ...)", summary: "区域或数值求和", template: "=SUM(C3:C5)" },
+  { name: "AVERAGE", signature: "AVERAGE(range, ...)", summary: "区域算术平均值", template: "=AVERAGE(D3:D5)" },
+  { name: "COUNT", signature: "COUNT(range, ...)", summary: "统计数值单元格个数", template: "=COUNT(C3:C5)" },
+  { name: "MIN", signature: "MIN(range, ...)", summary: "返回最小值", template: "=MIN(C3:C5)" },
+  { name: "MAX", signature: "MAX(range, ...)", summary: "返回最大值", template: "=MAX(C3:C5)" },
+  { name: "IF", signature: "IF(cond, true_val, false_val)", summary: "条件分支判断", template: '=IF(E6>=600000, "达标", "待优化")' },
+  { name: "IFERROR", signature: "IFERROR(expr, fallback)", summary: "公式错误时返回回退值", template: "=IFERROR(C3/D3, 0)" },
+  { name: "ROUND", signature: "ROUND(number, digits)", summary: "按指定小数位四舍五入", template: "=ROUND(C3*D3, 2)" },
+  { name: "ABS", signature: "ABS(number)", summary: "返回绝对值", template: "=ABS(C3-C4)" },
+  { name: "CONCAT", signature: "CONCAT(a, b, ...)", summary: "拼接多个文本值", template: '=CONCAT(A3, "-", B3)' },
+  { name: "SUMIF", signature: "SUMIF(criteria_range, criteria, sum_range)", summary: "按条件对区域求和", template: '=SUMIF(B3:B5, "华东", C3:C5)' },
+  { name: "VLOOKUP", signature: "VLOOKUP(key, table_range, col_index)", summary: "首列查找并返回同行指定列值", template: '=VLOOKUP("企业知识引擎", A3:E5, 3)' },
+];
+
 function findSheet(wb, nameOrId) {
   if (!wb || !wb.sheets) return null;
   if (wb.sheets[nameOrId]) return wb.sheets[nameOrId];

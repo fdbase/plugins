@@ -33,25 +33,40 @@
       <button type="button" id="fmt-align-center" class="sh-tool-btn" data-align="2" title="Align center">Center</button>
       <button type="button" id="fmt-align-right" class="sh-tool-btn" data-align="3" title="Align right">Right</button>
       <span class="sh-sep" aria-hidden="true"></span>
+      <button type="button" class="sh-tool-btn" data-numfmt="¥#,##0.00" title="Currency (¥)">¥</button>
+      <button type="button" class="sh-tool-btn" data-numfmt="0.0%" title="Percent (%)">%</button>
+      <button type="button" class="sh-tool-btn" data-numfmt="#,##0" title="Thousands (1,234)">1,000</button>
+      <button type="button" class="sh-tool-btn" data-numfmt="0.00" title="Decimal (0.00)">.00</button>
       <select id="fmt-numfmt" class="sh-select" aria-label="Number format">
         <option value="">General</option>
+        <option value="#,##0">Thousands (1,234)</option>
         <option value="#,##0.00">Number (1,234.56)</option>
+        <option value="0.00">Decimal (0.00)</option>
         <option value="¥#,##0.00">Currency (¥)</option>
         <option value="$#,##0.00">Currency ($)</option>
         <option value="0.0%">Percent (%)</option>
         <option value="yyyy-mm-dd">Date (YYYY-MM-DD)</option>
       </select>
-      <button type="button" id="btn-merge" class="sh-tool-btn" title="Merge or unmerge selection">Merge</button>
-      <button type="button" id="btn-freeze" class="sh-tool-btn" title="Freeze header row">Freeze Row</button>
+      <span class="sh-sep" aria-hidden="true"></span>
+      <button type="button" id="btn-merge" class="sh-tool-btn" title="Merge or split selected cells">Merge</button>
+      <button type="button" id="btn-freeze-row" class="sh-tool-btn" title="Freeze or unfreeze top row(s)">Freeze Row</button>
+      <button type="button" id="btn-freeze-col" class="sh-tool-btn" title="Freeze or unfreeze first column(s)">Freeze Col</button>
       <span class="sh-sep" aria-hidden="true"></span>
       <span id="selection-range-label" class="sh-muted">Selection: A1</span>
+      <span id="selection-summary" class="sh-muted"></span>
     </div>
 
     <div class="sh-formula-bar">
       <span id="active-cell-ref" class="sh-cell-ref" aria-label="Active cell">A1</span>
       <span class="sh-fx-label" aria-hidden="true">fx</span>
-      <input id="formula-input" class="sh-formula-input" type="text" spellcheck="false" aria-label="Formula or cell value" placeholder="Enter value, =SUM(C3:C5), or =FDB_TABLE(&quot;orders&quot;,&quot;SUM&quot;,&quot;amount&quot;,&quot;status=paid&quot;)">
+      <input id="formula-input" class="sh-formula-input" type="text" spellcheck="false" autocomplete="off" aria-label="Formula or cell value" placeholder="Enter value, =SUM(C3:C5), or =FDB_TABLE(&quot;orders&quot;,&quot;SUM&quot;,&quot;amount&quot;,&quot;status=paid&quot;)">
       <span id="live-ref-pill" class="sh-live-pill" hidden>Live Table Ref</span>
+      <button type="button" id="btn-refresh-live" class="sh-btn sh-btn-sm" hidden title="Refresh live =FDB_TABLE() references">Refresh Live</button>
+    </div>
+
+    <div id="formula-assist" class="sh-formula-assist" hidden aria-label="Formula autocomplete and parameter guide">
+      <div id="formula-param-guide" class="sh-param-guide" hidden></div>
+      <div id="formula-suggestions" class="sh-suggest-list" role="listbox"></div>
     </div>
 
     <div id="status-bar" class="sh-status" role="status" aria-live="polite" hidden></div>
@@ -64,18 +79,38 @@
       <span id="sheet-stats" class="sh-muted sh-tab-stats"></span>
     </footer>
 
-    <aside id="promote-drawer" class="sh-drawer" hidden aria-label="Promote selection to ext-tables">
-      <div class="sh-drawer-head">
-        <h2 class="sh-drawer-title">Promote Selection to ext-tables</h2>
-        <button type="button" id="btn-close-drawer" class="sh-btn sh-btn-sm">Close</button>
+    <dialog id="promote-modal" class="sh-modal" aria-label="Promote selection to ext-tables">
+      <div class="sh-modal-card">
+        <div class="sh-drawer-head">
+          <h2 class="sh-drawer-title">晋升为多维表 · Promote Selection to ext-tables</h2>
+          <button type="button" id="btn-close-modal" class="sh-btn sh-btn-sm">Close</button>
+        </div>
+        <div id="promote-summary" class="sh-drawer-summary"></div>
+        <div class="sh-modal-meta-grid">
+          <label class="sh-field-label">
+            <span>多维表名称 (Table Name)</span>
+            <input id="promote-table-name" class="sh-input" type="text">
+          </label>
+          <label class="sh-field-label">
+            <span>标识 (Slug)</span>
+            <input id="promote-table-slug" class="sh-input" type="text">
+          </label>
+        </div>
+        <div class="sh-section-title">推断字段类型（提交前可微调）</div>
+        <div id="promote-fields" class="sh-drawer-section"></div>
+        <div class="sh-section-title">清洗后数据预览</div>
+        <div id="promote-table-wrap" class="sh-preview-table-wrap"></div>
+        <details class="sh-json-details">
+          <summary>查看 ext-tables JSON 载荷</summary>
+          <div id="promote-preview" class="sh-drawer-section"></div>
+        </details>
+        <div class="sh-drawer-actions">
+          <button type="button" id="btn-copy-promote-json" class="sh-btn">Copy JSON</button>
+          <button type="button" id="btn-cancel-promote" class="sh-btn">Cancel</button>
+          <button type="button" id="btn-confirm-promote" class="sh-btn sh-btn-primary">确认晋升并提交</button>
+        </div>
       </div>
-      <div id="promote-summary" class="sh-drawer-summary"></div>
-      <div id="promote-fields" class="sh-drawer-section"></div>
-      <div id="promote-preview" class="sh-drawer-section"></div>
-      <div class="sh-drawer-actions">
-        <button type="button" id="btn-copy-promote-json" class="sh-btn sh-btn-primary">Copy ext-tables Payload</button>
-      </div>
-    </aside>
+    </dialog>
   </div>
   <script type="module" src="./app.js"></script>
 </body>
