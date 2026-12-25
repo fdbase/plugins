@@ -137,7 +137,8 @@ bash scripts/package-tier2.sh --plugins all --targets linux/amd64,linux/arm64,da
 | :--- | :--- |
 | [`fdbase/fdbase`](https://github.com/fdbase/fdbase) | Core server, web app, SDK, and extension docs |
 | [`fdbase/desktop`](https://github.com/fdbase/desktop) | macOS, Windows, and Linux desktop app |
-| [`fdbase/mobile`](https://github.com/fdbase/mobile) | iOS and Android apps |
+| [`fdbase/ios`](https://github.com/fdbase/ios) | Pure-native iOS app (Swift 6 + SwiftUI) |
+| [`fdbase/android`](https://github.com/fdbase/android) | Pure-native Android app (Kotlin 2 + Jetpack Compose) |
 | **`fdbase/plugins`** *(this repo)* | Official IM channel, enterprise KB connector, Office suite, Project Management, PM connector, and business operations flagship plugins |
 | [`fdbase/templates`](https://github.com/fdbase/templates) | Official no-code business templates and UI themes |
 | [`fdbase/registry`](https://github.com/fdbase/registry) | Signed extension store catalog (`https://fdbase.com/registry/index.json`) |
