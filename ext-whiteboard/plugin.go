@@ -26,7 +26,23 @@ const (
 	ToolRenderToneIR = "whiteboard.render_tone_ir"
 
 	maxHTTPBodyBytes = 8 * 1024 * 1024 // 8 MiB
+
+	uiHTMLCSP = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'"
 )
+
+func canWriteSpace(p extsdk.Principal) bool {
+	if p.IsPublicChannelPrincipal() {
+		return false
+	}
+	role := strings.ToLower(strings.TrimSpace(p.Role))
+	if role == extsdk.RoleViewer {
+		return false
+	}
+	if p.HasMinRole(extsdk.RoleMember) || role == "editor" {
+		return true
+	}
+	return p.HasScope("space:write")
+}
 
 // Config configures the ext-whiteboard sidecar plugin.
 type Config struct {
@@ -303,10 +319,16 @@ func WhiteboardToolSpecs(pluginSlug string) []extsdk.ToolSpec {
 func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
 	switch inv.ToolName {
 	case ToolCreateBoard:
+		if !canWriteSpace(inv.Principal) {
+			return &extsdk.ToolResult{Content: "FORBIDDEN: space write permission required", IsError: true}, nil
+		}
 		return p.handleCreateBoard(inv.Arguments)
 	case ToolFromMermaid:
-		return p.handleFromMermaid(inv.Arguments)
+		return p.handleFromMermaid(inv.Principal, inv.Arguments)
 	case ToolUpsertNodes:
+		if !canWriteSpace(inv.Principal) {
+			return &extsdk.ToolResult{Content: "FORBIDDEN: space write permission required", IsError: true}, nil
+		}
 		return p.handleUpsertNodes(inv.Arguments)
 	case ToolExportSVG:
 		return p.handleExportSVG(inv.Arguments)
@@ -408,10 +430,14 @@ type fromMermaidReq struct {
 	Save      bool   `json:"save,omitempty"`
 }
 
-func (p *Plugin) handleFromMermaid(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleFromMermaid(principal extsdk.Principal, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in fromMermaidReq
 	if err := decodeJSON(rawArgs, &in); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: err.Error()}
+	}
+	wantSave := in.Save || strings.TrimSpace(in.BoardID) != ""
+	if wantSave && !canWriteSpace(principal) {
+		return &extsdk.ToolResult{Content: "FORBIDDEN: space write permission required to save board", IsError: true}, nil
 	}
 	roughness := 1
 	if in.Roughness != nil {
@@ -437,7 +463,7 @@ func (p *Plugin) handleFromMermaid(rawArgs json.RawMessage) (*extsdk.ToolResult,
 		"svg_metrics": svgMetrics,
 	}
 
-	if in.Save || strings.TrimSpace(in.BoardID) != "" {
+	if wantSave {
 		id := strings.TrimSpace(in.BoardID)
 		if id == "" {
 			id = p.nextBoardID("mermaid")
@@ -689,13 +715,19 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "asset not found"}), nil
 		}
 		cc := "public, max-age=300"
+		hdrs := map[string]string{
+			"X-Content-Type-Options": "nosniff",
+			"Referrer-Policy":        "no-referrer",
+		}
 		if strings.HasPrefix(ct, "text/html") {
 			cc = "no-cache"
+			hdrs["Content-Security-Policy"] = uiHTMLCSP
 		}
+		hdrs["Cache-Control"] = cc
 		if strings.HasPrefix(ct, "text/") || ct == "image/svg+xml" || ct == "application/json" {
-			return transparentTextResponse(http.StatusOK, ct, string(data), map[string]string{"Cache-Control": cc}), nil
+			return transparentTextResponse(http.StatusOK, ct, string(data), hdrs), nil
 		}
-		return transparentBytesResponse(http.StatusOK, ct, data, map[string]string{"Cache-Control": cc}), nil
+		return transparentBytesResponse(http.StatusOK, ct, data, hdrs), nil
 	}
 
 	// 2. Normalize REST API path (accept both host-stripped and full /api/v1/ext/routes/ext-whiteboard/*).
@@ -730,6 +762,9 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		}), nil
 
 	case cleanPath == "/boards" && method == http.MethodPost:
+		if !canWriteSpace(req.Principal) {
+			return wireclient.JSONResponse(http.StatusForbidden, map[string]string{"error": "FORBIDDEN", "message": "space write permission required"}), nil
+		}
 		return p.httpRunTool(p.handleCreateBoard, req.Body), nil
 
 	case strings.HasPrefix(cleanPath, "/boards/") && strings.HasSuffix(cleanPath, "/svg") && method == http.MethodGet:
@@ -770,6 +805,9 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		return wireclient.JSONResponse(http.StatusOK, rec), nil
 
 	case strings.HasPrefix(cleanPath, "/boards/") && (method == http.MethodPut || method == http.MethodPatch):
+		if !canWriteSpace(req.Principal) {
+			return wireclient.JSONResponse(http.StatusForbidden, map[string]string{"error": "FORBIDDEN", "message": "space write permission required"}), nil
+		}
 		id := strings.TrimPrefix(cleanPath, "/boards/")
 		if strings.Contains(id, "/") || !isValidSafeID(id) {
 			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "board not found"}), nil
@@ -793,9 +831,22 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		return wireclient.JSONResponse(http.StatusOK, saved), nil
 
 	case cleanPath == "/from-mermaid" && method == http.MethodPost:
-		return p.httpRunTool(p.handleFromMermaid, req.Body), nil
+		var probe struct {
+			Save    bool   `json:"save"`
+			BoardID string `json:"board_id"`
+		}
+		_ = decodeJSON(req.Body, &probe)
+		if (probe.Save || strings.TrimSpace(probe.BoardID) != "") && !canWriteSpace(req.Principal) {
+			return wireclient.JSONResponse(http.StatusForbidden, map[string]string{"error": "FORBIDDEN", "message": "space write permission required"}), nil
+		}
+		return p.httpRunTool(func(raw json.RawMessage) (*extsdk.ToolResult, error) {
+			return p.handleFromMermaid(req.Principal, raw)
+		}, req.Body), nil
 
 	case cleanPath == "/upsert-nodes" && method == http.MethodPost:
+		if !canWriteSpace(req.Principal) {
+			return wireclient.JSONResponse(http.StatusForbidden, map[string]string{"error": "FORBIDDEN", "message": "space write permission required"}), nil
+		}
 		return p.httpRunTool(p.handleUpsertNodes, req.Body), nil
 
 	case cleanPath == "/export-svg" && method == http.MethodPost:
@@ -857,6 +908,11 @@ func (p *Plugin) StandaloneHandler() http.Handler {
 		}
 
 		res, err := p.handleWireHTTP(r.Context(), wireclient.HTTPInvokeParams{
+			Principal: extsdk.Principal{
+				UserID: "standalone-preview",
+				Role:   "admin",
+				Scopes: []string{"space:read", "space:write"},
+			},
 			Method: r.Method,
 			Path:   r.URL.Path,
 			Query:  r.URL.RawQuery,

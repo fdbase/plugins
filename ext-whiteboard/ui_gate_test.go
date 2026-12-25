@@ -30,6 +30,17 @@ func TestUIStaticAssets_SecurityToneUIAndGzipBudgetGate(t *testing.T) {
 		if !strings.HasPrefix(res.Headers["Content-Type"], tc.mime) {
 			t.Fatalf("GET %s expected Content-Type %s*, got %q", tc.path, tc.mime, res.Headers["Content-Type"])
 		}
+		if res.Headers["X-Content-Type-Options"] != "nosniff" {
+			t.Fatalf("GET %s missing X-Content-Type-Options: nosniff (got %q)", tc.path, res.Headers["X-Content-Type-Options"])
+		}
+		if res.Headers["Referrer-Policy"] != "no-referrer" {
+			t.Fatalf("GET %s missing Referrer-Policy: no-referrer (got %q)", tc.path, res.Headers["Referrer-Policy"])
+		}
+		if tc.mime == "text/html" {
+			if res.Headers["Content-Security-Policy"] != uiHTMLCSP {
+				t.Fatalf("GET %s missing strict HTML CSP (got %q)", tc.path, res.Headers["Content-Security-Policy"])
+			}
+		}
 	}
 
 	// Path traversal MUST fail closed with 404

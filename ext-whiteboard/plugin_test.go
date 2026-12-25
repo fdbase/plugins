@@ -55,7 +55,15 @@ func invokeTool(t *testing.T, p *Plugin, name string, payload any) (*extsdk.Tool
 	})
 }
 
-func invokeWireHTTP(t *testing.T, p *Plugin, method, path, query string, body any) wireclient.HTTPInvokeResult {
+func viewerPrincipal() extsdk.Principal {
+	return extsdk.Principal{
+		UserID: "usr_viewer",
+		Role:   "viewer",
+		Scopes: []string{"space:read"},
+	}
+}
+
+func invokeWireHTTPWithPrincipal(t *testing.T, p *Plugin, principal extsdk.Principal, method, path, query string, body any) wireclient.HTTPInvokeResult {
 	t.Helper()
 	var raw json.RawMessage
 	if body != nil {
@@ -66,15 +74,20 @@ func invokeWireHTTP(t *testing.T, p *Plugin, method, path, query string, body an
 		raw = b
 	}
 	res, err := p.handleWireHTTP(context.Background(), wireclient.HTTPInvokeParams{
-		Method: method,
-		Path:   path,
-		Query:  query,
-		Body:   raw,
+		Principal: principal,
+		Method:    method,
+		Path:      path,
+		Query:     query,
+		Body:      raw,
 	})
 	if err != nil {
 		t.Fatalf("handleWireHTTP(%s %s) unexpected err: %v", method, path, err)
 	}
 	return res
+}
+
+func invokeWireHTTP(t *testing.T, p *Plugin, method, path, query string, body any) wireclient.HTTPInvokeResult {
+	return invokeWireHTTPWithPrincipal(t, p, testPrincipal(), method, path, query, body)
 }
 
 func TestFrameAnchorURIContract_ParityVectors(t *testing.T) {
@@ -569,7 +582,7 @@ func TestHTTPRoutes_WireAndStandalonePreview(t *testing.T) {
 		t.Fatalf("GET / expected 307 -> /apps/ext-whiteboard/, got %d %q", resp.StatusCode, resp.Header.Get("Location"))
 	}
 
-	// Standalone UI HTML serves cleanly without transparent wrapper leak
+	// Standalone UI HTML serves cleanly with strict security headers and no transparent wrapper leak
 	respUI, err := http.Get(ts.URL + "/apps/ext-whiteboard/index.html")
 	if err != nil {
 		t.Fatalf("GET standalone index.html failed: %v", err)
@@ -577,5 +590,108 @@ func TestHTTPRoutes_WireAndStandalonePreview(t *testing.T) {
 	_ = respUI.Body.Close()
 	if respUI.StatusCode != http.StatusOK || !strings.HasPrefix(respUI.Header.Get("Content-Type"), "text/html") {
 		t.Fatalf("GET standalone index.html unexpected: %d %q", respUI.StatusCode, respUI.Header.Get("Content-Type"))
+	}
+	if respUI.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options: nosniff, got %q", respUI.Header.Get("X-Content-Type-Options"))
+	}
+	if respUI.Header.Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("expected Referrer-Policy: no-referrer, got %q", respUI.Header.Get("Referrer-Policy"))
+	}
+	if respUI.Header.Get("Content-Security-Policy") != uiHTMLCSP {
+		t.Fatalf("expected strict CSP on HTML, got %q", respUI.Header.Get("Content-Security-Policy"))
+	}
+
+	// Standalone admin principal can write boards cleanly
+	createBody := strings.NewReader(`{"id":"standalone_b1","title":"Standalone Board","mode":"excalidraw"}`)
+	respCreate, err := http.Post(ts.URL+"/api/v1/ext/routes/ext-whiteboard/boards", "application/json", createBody)
+	if err != nil {
+		t.Fatalf("POST standalone /boards failed: %v", err)
+	}
+	_ = respCreate.Body.Close()
+	if respCreate.StatusCode != http.StatusOK {
+		t.Fatalf("POST standalone /boards expected 200, got %d", respCreate.StatusCode)
+	}
+}
+
+func TestHTTPWriteRoutes_RBACViewerForbidden(t *testing.T) {
+	p := newTestPlugin(t)
+	viewer := viewerPrincipal()
+	anon := extsdk.Principal{}
+	pub := extsdk.DerivePublicChannelPrincipal(testPrincipal(), "eng", nil)
+
+	writeCases := []struct {
+		name   string
+		method string
+		path   string
+		body   any
+	}{
+		{
+			name:   "POST /boards",
+			method: http.MethodPost,
+			path:   "/api/v1/ext/routes/ext-whiteboard/boards",
+			body:   map[string]any{"id": "forbidden_1", "title": "No Write", "mode": "excalidraw"},
+		},
+		{
+			name:   "PUT /boards/{id}",
+			method: http.MethodPut,
+			path:   "/api/v1/ext/routes/ext-whiteboard/boards/demo-arch",
+			body:   map[string]any{"title": "Mutated", "mode": "excalidraw"},
+		},
+		{
+			name:   "PATCH /boards/{id}",
+			method: http.MethodPatch,
+			path:   "/api/v1/ext/routes/ext-whiteboard/boards/demo-arch",
+			body:   map[string]any{"title": "Patched", "mode": "excalidraw"},
+		},
+		{
+			name:   "POST /upsert-nodes",
+			method: http.MethodPost,
+			path:   "/api/v1/ext/routes/ext-whiteboard/upsert-nodes",
+			body: map[string]any{
+				"board_id": "demo-canvas",
+				"nodes":    []map[string]any{{"id": "n_v", "kind": "note", "title": "Nope", "x": 10, "y": 10, "w": 120, "h": 80}},
+			},
+		},
+		{
+			name:   "POST /from-mermaid with save=true",
+			method: http.MethodPost,
+			path:   "/api/v1/ext/routes/ext-whiteboard/from-mermaid",
+			body:   map[string]any{"mermaid": "flowchart TD\nA --> B", "save": true},
+		},
+	}
+
+	for _, actor := range []struct {
+		label string
+		p     extsdk.Principal
+	}{
+		{"viewer", viewer},
+		{"empty_principal", anon},
+		{"public_channel_principal", pub},
+	} {
+		for _, tc := range writeCases {
+			res := invokeWireHTTPWithPrincipal(t, p, actor.p, tc.method, tc.path, "", tc.body)
+			if res.StatusCode != http.StatusForbidden {
+				t.Errorf("%s %s expected 403 FORBIDDEN, got %d (%s)", actor.label, tc.name, res.StatusCode, string(res.Body))
+			}
+			if !strings.Contains(string(res.Body), "FORBIDDEN") {
+				t.Errorf("%s %s expected FORBIDDEN body, got %s", actor.label, tc.name, string(res.Body))
+			}
+		}
+	}
+
+	// Viewer MUST still succeed on read-only endpoints (GET /boards, GET /mobile-view, POST /from-mermaid without save, POST /export-svg)
+	if r := invokeWireHTTPWithPrincipal(t, p, viewer, http.MethodGet, "/api/v1/ext/routes/ext-whiteboard/boards", "", nil); r.StatusCode != http.StatusOK {
+		t.Fatalf("viewer GET /boards expected 200, got %d", r.StatusCode)
+	}
+	if r := invokeWireHTTPWithPrincipal(t, p, viewer, http.MethodGet, "/api/v1/ext/routes/ext-whiteboard/mobile-view", "board_id=demo-canvas", nil); r.StatusCode != http.StatusOK {
+		t.Fatalf("viewer GET /mobile-view expected 200, got %d", r.StatusCode)
+	}
+	if r := invokeWireHTTPWithPrincipal(t, p, viewer, http.MethodPost, "/api/v1/ext/routes/ext-whiteboard/from-mermaid", "", map[string]any{"mermaid": "flowchart LR\nA --> B"}); r.StatusCode != http.StatusOK {
+		t.Fatalf("viewer read-only POST /from-mermaid expected 200, got %d", r.StatusCode)
+	}
+
+	// Editor principal succeeds on write routes
+	if r := invokeWireHTTPWithPrincipal(t, p, testPrincipal(), http.MethodPost, "/api/v1/ext/routes/ext-whiteboard/boards", "", map[string]any{"id": "editor_ok", "title": "OK", "mode": "excalidraw"}); r.StatusCode != http.StatusOK {
+		t.Fatalf("editor POST /boards expected 200, got %d", r.StatusCode)
 	}
 }
