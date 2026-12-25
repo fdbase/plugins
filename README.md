@@ -1,8 +1,8 @@
 # FDBase Official Plugins (`github.com/fdbase/plugins`)
 
-Official plugins for [FDBase](https://github.com/fdbase/fdbase) — 18 standalone plugins covering IM chat channels, enterprise knowledge base & data connectors, Office document suites, and official Tier 1.5 Trusted ESM workbenches. Each plugin lives in its own folder with a manifest, an `icon.svg`, and user-facing docs (`README.md` / `README.zh-CN.md`), following the [FDBase Extension Standard](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md).
+Official plugins for [FDBase](https://github.com/fdbase/fdbase) — 23 standalone plugins covering IM chat channels, enterprise knowledge base & data connectors, Office document suites, official Project Management, bidirectional external PM connectors, and official Tier 1.5 Trusted ESM workbenches. Each plugin lives in its own folder with a manifest, an `icon.svg`, and user-facing docs (`README.md` / `README.zh-CN.md`), following the [FDBase Extension Standard](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md).
 
-## Included Plugins (18)
+## Included Plugins (23)
 
 ### IM Channels (7)
 Connect your team's daily chat tool so members can ask AI questions and approve actions right inside chat:
@@ -29,6 +29,17 @@ Preview, collaboratively edit, and AI-generate Office documents (Word, Excel, Po
 - [`ext-office-wopi`](ext-office-wopi/) — Office WOPI Collaborative Editor (Collabora Online / ONLYOFFICE >= 10.0)
 - [`ext-office-wps`](ext-office-wps/) — WPS WebOffice (thin callback adapter for customer-hosted WPS server)
 - [`ext-office-yozo`](ext-office-yozo/) — Yozo DCS Office Preview (thin preview adapter for customer-hosted Yozo DCS server)
+
+### Project Management (1)
+Official AI-native project management workspace running strictly out-of-process with isolated `app_pm` schema, embedded UI, and HITL-governed approvals:
+- [`ext-pm`](ext-pm/) — Project Management (boards, cycles, milestones, Gantt timelines, intake inbox, and AI-governed rescheduling)
+
+### External PM Connectors (4)
+Bidirectionally sync work items, statuses, comments, and webhooks between external issue trackers and FDBase:
+- [`ext-conn-github`](ext-conn-github/) — GitHub Issues & Projects (two-way sync for GitHub Issues and Projects v2)
+- [`ext-conn-linear`](ext-conn-linear/) — Linear (two-way sync for Linear Issues, Cycles, Projects, and Webhooks)
+- [`ext-conn-jira`](ext-conn-jira/) — Jira (two-way sync for Jira Cloud, Data Center, and JSM issues with safe workflow writeback)
+- [`ext-conn-feishu-project`](ext-conn-feishu-project/) — Feishu Project (two-way sync for Feishu Project / Meego work items with workflow node guardrails)
 
 ### Official Frontend Workbenches (Tier 1.5 Trusted ESM) (1)
 Ed25519-signed first-party frontend workbenches hosted same-origin by `fdbased` with zero main-shell bundle bloat and zero CSP relaxation:
@@ -62,9 +73,14 @@ Every plugin folder follows the same layout so FDBase and the website store can 
   - `ghcr.io/fdbase/ext-office-wopi:<version>`
   - `ghcr.io/fdbase/ext-office-wps:<version>`
   - `ghcr.io/fdbase/ext-office-yozo:<version>`
+  - `ghcr.io/fdbase/ext-pm:<version>`
+  - `ghcr.io/fdbase/ext-conn-github:<version>`
+  - `ghcr.io/fdbase/ext-conn-linear:<version>`
+  - `ghcr.io/fdbase/ext-conn-jira:<version>`
+  - `ghcr.io/fdbase/ext-conn-feishu-project:<version>`
 - **Release tags**:
-  - Full release (all 17 plugins): `v<semver>` (e.g. `v0.9.0`)
-  - Single-plugin release: `<slug>/v<semver>` (e.g. `channel-dingtalk/v0.9.0`, `ext-office-preview/v0.9.0`)
+  - Full release (all 22 sidecar plugins + 1 Tier 1.5 ESM): `v<semver>` (e.g. `v0.10.0`)
+  - Single-plugin release: `<slug>/v<semver>` (e.g. `channel-dingtalk/v0.10.0`, `ext-pm/v0.10.0`, `ext-conn-feishu-bitable/v0.10.0`)
 
 ## Local Development & Verification
 
@@ -87,7 +103,7 @@ bash scripts/package-tier2.sh --plugins all --targets linux/amd64,linux/arm64,da
 | [`fdbase/fdbase`](https://github.com/fdbase/fdbase) | Core server, web app, SDK, and extension docs |
 | [`fdbase/desktop`](https://github.com/fdbase/desktop) | macOS, Windows, and Linux desktop app |
 | [`fdbase/mobile`](https://github.com/fdbase/mobile) | iOS and Android apps |
-| **`fdbase/plugins`** *(this repo)* | Official IM channel, enterprise KB connector, and Office suite plugins |
+| **`fdbase/plugins`** *(this repo)* | Official IM channel, enterprise KB connector, Office suite, Project Management, and PM connector plugins |
 | [`fdbase/templates`](https://github.com/fdbase/templates) | Official no-code business templates and UI themes |
 | [`fdbase/registry`](https://github.com/fdbase/registry) | Signed extension store catalog (`https://fdbase.com/registry/index.json`) |
 | [`fdbase/site`](https://github.com/fdbase/site) | Official website (`https://fdbase.com`) and download gateway |

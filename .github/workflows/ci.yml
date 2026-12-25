@@ -98,13 +98,18 @@ jobs:
           CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-office-wopi ./ext-office-wopi
           CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-office-wps ./ext-office-wps
           CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-office-yozo ./ext-office-yozo
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-pm ./ext-pm
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-github ./ext-conn-github
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-linear ./ext-conn-linear
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-jira ./ext-conn-jira
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-feishu-project ./ext-conn-feishu-project
 
       - name: Tier 2 .fdbpkg smoke & determinism gate (single on PR, double diff on main/dispatch)
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          SMOKE_PLUGINS="channel-dingtalk,ext-conn-feishu-docs,ext-conn-feishu-bitable,ext-conn-notion,ext-conn-confluence,ext-conn-m365,ext-office-preview,ext-office-tools,ext-office-wopi,ext-office-wps,ext-office-yozo"
+          SMOKE_PLUGINS="channel-dingtalk,ext-conn-feishu-docs,ext-conn-feishu-bitable,ext-conn-notion,ext-conn-confluence,ext-conn-m365,ext-office-preview,ext-office-tools,ext-office-wopi,ext-office-wps,ext-office-yozo,ext-pm,ext-conn-github,ext-conn-linear,ext-conn-jira,ext-conn-feishu-project"
           if [[ "${EVENT_NAME}" == "pull_request" ]]; then
             bash scripts/package-tier2.sh --plugins "${SMOKE_PLUGINS}" --targets linux/amd64 --version 0.0.0-ci --out-dir dist-run1
           else
@@ -121,7 +126,7 @@ jobs:
 
           out_dir = pathlib.Path("dist-run1")
           pkgs = sorted(out_dir.glob("*.fdbpkg"))
-          assert len(pkgs) == 11, f"Expected 11 smoke .fdbpkg archives, got {len(pkgs)}"
+          assert len(pkgs) == 16, f"Expected 16 smoke .fdbpkg archives, got {len(pkgs)}"
           for pkg in pkgs:
               with tarfile.open(pkg, "r:gz") as tf:
                   names = set(tf.getnames())

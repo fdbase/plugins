@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>项目管理 · FDBase</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="pm-shell">
+    <header class="pm-header">
+      <div class="pm-header-left">
+        <h1 class="pm-title">项目管理</h1>
+        <label class="sr-only" for="board-select">选择项目板</label>
+        <select id="board-select" class="pm-select" aria-label="选择项目板"></select>
+      </div>
+      <nav class="pm-tabs" role="tablist" aria-label="项目视图">
+        <button class="pm-tab is-active" role="tab" data-view="my-work" aria-selected="true">我的待办</button>
+        <button class="pm-tab" role="tab" data-view="list" aria-selected="false">列表</button>
+        <button class="pm-tab" role="tab" data-view="board" aria-selected="false">看板</button>
+        <button class="pm-tab" role="tab" data-view="timeline" aria-selected="false">时间线</button>
+        <button class="pm-tab" role="tab" data-view="cycles" aria-selected="false">迭代与里程碑</button>
+        <button class="pm-tab" role="tab" data-view="portfolio" aria-selected="false">总览</button>
+      </nav>
+      <div class="pm-header-right">
+        <button id="btn-new-board" class="pm-btn" type="button">新建项目板</button>
+        <button id="btn-new-item" class="pm-btn pm-btn-primary" type="button">新建任务</button>
+      </div>
+    </header>
+
+    <div id="status-banner" class="pm-banner is-hidden" role="status" aria-live="polite"></div>
+
+    <main id="view-root" class="pm-main" tabindex="-1"></main>
+
+    <!-- L0 <= 4 fields New Work Item Modal (HCI v2.0 Progressive Disclosure) -->
+    <dialog id="modal-new-item" class="pm-dialog" aria-labelledby="modal-new-item-title">
+      <form id="form-new-item" method="dialog" class="pm-form">
+        <div class="pm-dialog-head">
+          <h2 id="modal-new-item-title">新建任务</h2>
+          <button type="button" class="pm-icon-btn" data-close-dialog="modal-new-item" aria-label="关闭">×</button>
+        </div>
+        <div class="pm-l0-fields">
+          <label class="pm-field">
+            <span>标题</span>
+            <input name="title" type="text" required placeholder="输入一句话任务目标" autocomplete="off">
+          </label>
+          <label class="pm-field">
+            <span>所属项目板</span>
+            <select name="board_id" id="modal-board-select" required></select>
+          </label>
+          <div class="pm-field-row">
+            <label class="pm-field">
+              <span>负责人</span>
+              <input name="assignee_id" type="text" placeholder="输入成员账号">
+            </label>
+            <label class="pm-field">
+              <span>截止日</span>
+              <input name="due_date" type="date">
+            </label>
+          </div>
+        </div>
+        <details class="l2-disclosure">
+          <summary>更多设置（类型、优先级、开始日、关联依据）</summary>
+          <div class="pm-l2-body">
+            <div class="pm-field-row">
+              <label class="pm-field">
+                <span>优先级</span>
+                <select name="priority">
+                  <option value="P2" selected>P2 · 常规</option>
+                  <option value="P0">P0 · 紧急</option>
+                  <option value="P1">P1 · 高优</option>
+                  <option value="P3">P3 · 低优</option>
+                </select>
+              </label>
+              <label class="pm-field">
+                <span>类型</span>
+                <select name="kind">
+                  <option value="task" selected>任务</option>
+                  <option value="story">需求</option>
+                  <option value="bug">缺陷</option>
+                  <option value="epic">史诗</option>
+                  <option value="risk">风险项</option>
+                </select>
+              </label>
+            </div>
+            <div class="pm-field-row">
+              <label class="pm-field">
+                <span>开始日</span>
+                <input name="start_date" type="date">
+              </label>
+              <label class="pm-field">
+                <span>父任务 ID</span>
+                <input name="parent_id" type="text" placeholder="可选：挂载到父任务">
+              </label>
+            </div>
+            <label class="pm-field">
+              <span>关联依据链接</span>
+              <input name="linked_uri" type="text" placeholder="例如文档或会议依据地址">
+            </label>
+          </div>
+        </details>
+        <div class="pm-dialog-foot">
+          <button type="button" class="pm-btn" data-close-dialog="modal-new-item">取消</button>
+          <button type="submit" class="pm-btn pm-btn-primary">创建任务</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- New Board Modal -->
+    <dialog id="modal-new-board" class="pm-dialog" aria-labelledby="modal-new-board-title">
+      <form id="form-new-board" method="dialog" class="pm-form">
+        <div class="pm-dialog-head">
+          <h2 id="modal-new-board-title">新建项目板</h2>
+          <button type="button" class="pm-icon-btn" data-close-dialog="modal-new-board" aria-label="关闭">×</button>
+        </div>
+        <label class="pm-field">
+          <span>项目名称</span>
+          <input name="name" type="text" required placeholder="例如：Q2 客户交付计划">
+        </label>
+        <div class="pm-field-row">
+          <label class="pm-field">
+            <span>项目代号</span>
+            <input name="key_prefix" type="text" required maxlength="10" placeholder="例如：Q2D">
+          </label>
+          <label class="pm-field">
+            <span>可见范围</span>
+            <select name="visibility">
+              <option value="space" selected>空间内公开</option>
+              <option value="private">仅受邀成员</option>
+            </select>
+          </label>
+        </div>
+        <div class="pm-dialog-foot">
+          <button type="button" class="pm-btn" data-close-dialog="modal-new-board">取消</button>
+          <button type="submit" class="pm-btn pm-btn-primary">创建项目板</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Reschedule Proposal (HITL) Modal -->
+    <dialog id="modal-reschedule" class="pm-dialog" aria-labelledby="modal-reschedule-title">
+      <form id="form-reschedule" method="dialog" class="pm-form">
+        <div class="pm-dialog-head">
+          <h2 id="modal-reschedule-title">提交调期提案（需审批）</h2>
+          <button type="button" class="pm-icon-btn" data-close-dialog="modal-reschedule" aria-label="关闭">×</button>
+        </div>
+        <input type="hidden" name="target_type" value="work_item">
+        <input type="hidden" name="target_id" value="">
+        <p id="reschedule-target-label" class="pm-muted"></p>
+        <label class="pm-field">
+          <span>建议新截止日</span>
+          <input name="new_due_date" type="date" required>
+        </label>
+        <label class="pm-field">
+          <span>调期原因</span>
+          <input name="reason" type="text" required placeholder="说明依赖阻塞或范围调整原因">
+        </label>
+        <div class="pm-dialog-foot">
+          <button type="button" class="pm-btn" data-close-dialog="modal-reschedule">取消</button>
+          <button type="submit" class="pm-btn pm-btn-primary">送审调期</button>
+        </div>
+      </form>
+    </dialog>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
