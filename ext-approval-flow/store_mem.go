@@ -483,7 +483,7 @@ func (s *MemStore) appendAuditLocked(requestID, requestNo, actor, action string,
 		TargetUser: targetUser,
 		Comment:    comment,
 		Details:    canonicalizeJSONMap(details),
-		CreatedAt:  ts.UTC(),
+		CreatedAt:  ts.UTC().Truncate(time.Microsecond),
 		PrevHash:   prevHash,
 	}
 	entry.EntryHash = ComputeAuditEntryHash(entry)

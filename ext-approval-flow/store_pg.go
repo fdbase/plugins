@@ -229,7 +229,7 @@ func scanAuditRow(row pgx.Row) (AuditEntry, error) {
 	if err != nil {
 		return AuditEntry{}, err
 	}
-	e.CreatedAt = e.CreatedAt.UTC()
+	e.CreatedAt = e.CreatedAt.UTC().Truncate(time.Microsecond)
 	if len(detailsRaw) > 0 {
 		_ = json.Unmarshal(detailsRaw, &e.Details)
 	}
@@ -856,7 +856,7 @@ func (s *PGStore) appendAuditTx(ctx context.Context, tx pgx.Tx, requestID, reque
 		TargetUser: targetUser,
 		Comment:    comment,
 		Details:    canonicalizeJSONMap(details),
-		CreatedAt:  ts.UTC(),
+		CreatedAt:  ts.UTC().Truncate(time.Microsecond),
 		PrevHash:   prevHash,
 	}
 	entry.EntryHash = ComputeAuditEntryHash(entry)

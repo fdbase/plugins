@@ -550,11 +550,11 @@ func ActivePendingApprovers(req *ApprovalRequest) []string {
 	}
 	voted := make(map[string]bool, len(st.Votes))
 	for _, v := range st.Votes {
-		voted[v.Approver] = true
+		voted[strings.ToLower(strings.TrimSpace(v.Approver))] = true
 	}
 	if st.Mode == ModeSerial {
 		for _, u := range st.Approvers {
-			if !voted[u] {
+			if !voted[strings.ToLower(strings.TrimSpace(u))] {
 				return []string{u}
 			}
 		}
@@ -562,7 +562,7 @@ func ActivePendingApprovers(req *ApprovalRequest) []string {
 	}
 	out := make([]string, 0, len(st.Approvers))
 	for _, u := range st.Approvers {
-		if !voted[u] {
+		if !voted[strings.ToLower(strings.TrimSpace(u))] {
 			out = append(out, u)
 		}
 	}
@@ -897,7 +897,7 @@ func ComputeAuditEntryHash(e AuditEntry) string {
 		TargetUser: e.TargetUser,
 		Comment:    e.Comment,
 		Details:    string(detBytes),
-		CreatedAt:  e.CreatedAt.UTC().Format(time.RFC3339Nano),
+		CreatedAt:  e.CreatedAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano),
 		PrevHash:   e.PrevHash,
 	}
 	raw, _ := json.Marshal(payload)

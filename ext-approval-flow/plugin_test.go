@@ -751,3 +751,85 @@ func TestWireV2AllSixToolsAndHealthDispatch(t *testing.T) {
 		t.Fatalf("unexpected check_sla_and_audit output: %+v", rep)
 	}
 }
+
+func TestAuditHashMicrosecondPrecisionAndCaseInsensitiveApprover(t *testing.T) {
+	// Clock with sub-microsecond nanoseconds (123456789 ns) to simulate PG17 TIMESTAMPTZ truncation.
+	nanoTime := time.Date(2026, 12, 25, 15, 30, 45, 123456789, time.UTC)
+	p := newTestPlugin(t, newFakeClock(nanoTime))
+
+	req, _, err := p.Store().Submit(SubmitApprovalInput{
+		TemplateCode: "procurement_payment",
+		Title:        "PG17 微秒精度与大小写一致测试",
+		Applicant:    "emp_case",
+		AmountCents:  2000000, // triggers dept_lead/ops_mgr (any) -> finance_mgr+legal_mgr (all)
+	}, "emp_case")
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+
+	// Stage 0 (any): approve with uppercase actor ("DEPT_LEAD" vs template "dept_lead")
+	req, _, err = p.Store().Decide(DecideApprovalInput{
+		RequestID: req.RequestID,
+		Action:    ActionApprove,
+		Actor:     "DEPT_LEAD",
+		Comment:   "大小写容错通过",
+	}, "DEPT_LEAD")
+	if err != nil {
+		t.Fatalf("stage 0 approve with uppercase actor: %v", err)
+	}
+	if req.CurrentStageIndex != 1 {
+		t.Fatalf("expected stage 1 active, got %d", req.CurrentStageIndex)
+	}
+
+	// Stage 1 (all: finance_mgr, legal_mgr): approve with uppercase "FINANCE_MGR"
+	// ActivePendingApprovers must recognize FINANCE_MGR already voted and list ONLY legal_mgr!
+	req, _, err = p.Store().Decide(DecideApprovalInput{
+		RequestID: req.RequestID,
+		Action:    ActionApprove,
+		Actor:     "FINANCE_MGR",
+	}, "FINANCE_MGR")
+	if err != nil {
+		t.Fatalf("stage 1 FINANCE_MGR approve: %v", err)
+	}
+	if len(req.PendingApprovers) != 1 || req.PendingApprovers[0] != "legal_mgr" {
+		t.Fatalf("expected ONLY legal_mgr pending after FINANCE_MGR voted, got %v", req.PendingApprovers)
+	}
+
+	// Verify audit entries survive PG17 TIMESTAMPTZ microsecond truncation round-trip identically
+	det, err := p.Store().GetDetail(req.RequestID)
+	if err != nil {
+		t.Fatalf("GetDetail: %v", err)
+	}
+	if !det.AuditVerification.Verified || len(det.AuditTrail) != 3 {
+		t.Fatalf("expected verified chain with 3 entries, got verified=%v len=%d", det.AuditVerification.Verified, len(det.AuditTrail))
+	}
+	simulatedPGRows := make([]AuditEntry, len(det.AuditTrail))
+	for i, e := range det.AuditTrail {
+		// Simulate scanning back from PG17 TIMESTAMPTZ (microsecond precision)
+		e.CreatedAt = e.CreatedAt.UTC().Truncate(time.Microsecond)
+		if e.CreatedAt.Nanosecond()%1000 != 0 {
+			t.Fatalf("expected stored CreatedAt to have zero sub-microsecond ns, got %v", e.CreatedAt)
+		}
+		simulatedPGRows[i] = e
+	}
+	if ver := VerifyAuditChain(simulatedPGRows); !ver.Verified {
+		t.Fatalf("audit chain failed after PG17 TIMESTAMPTZ microsecond round-trip: %+v", ver)
+	}
+
+	// Also verify ComputeAuditEntryHash directly produces identical digest for raw nanoTime vs truncated microsecond time
+	rawEntry := AuditEntry{
+		Seq:       99,
+		EntryID:   "aud_000099",
+		RequestID: req.RequestID,
+		RequestNo: req.RequestNo,
+		Actor:     "tester",
+		Action:    ActionApprove,
+		CreatedAt: nanoTime,
+		PrevHash:  AuditGenesisPrevHash,
+	}
+	truncEntry := rawEntry
+	truncEntry.CreatedAt = nanoTime.UTC().Truncate(time.Microsecond)
+	if ComputeAuditEntryHash(rawEntry) != ComputeAuditEntryHash(truncEntry) {
+		t.Fatalf("ComputeAuditEntryHash diverged between nanosecond and PG17 microsecond timestamps")
+	}
+}
