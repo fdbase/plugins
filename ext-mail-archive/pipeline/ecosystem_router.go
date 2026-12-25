@@ -199,14 +199,18 @@ type HandoverThreadSource struct {
 
 // HandoverCommitmentSource is a read-only commitment projection for handover export.
 type HandoverCommitmentSource struct {
-	CommitmentID string
-	CustomerID   string
-	CustomerName string
-	Description  string
-	DueDate      string
-	Severity     string
-	Status       string // open | in_progress | overdue | fulfilled | cancelled
-	SourceAnchor string
+	CommitmentID       string
+	ThreadID           string
+	CustomerID         string
+	CustomerName       string
+	Description        string
+	DueDate            string
+	Severity           string
+	Status             string // open | in_progress | overdue | fulfilled | cancelled
+	SourceAnchor       string
+	IsPersonalExcluded bool
+	IsVaultIsolated    bool
+	ContainsOnlyBCC    bool
 }
 
 // HandoverBundle is the output of `mail.export_handover_bundle`, directly feeding `handover.generate_playbook`.
@@ -238,6 +242,17 @@ func BuildHandoverPlaybookBundle(
 	if !isAdmin || strings.TrimSpace(handoverPlanID) == "" || strings.TrimSpace(fromEmployeeEmail) == "" {
 		return nil, ErrHandoverAccessDenied
 	}
+	custAllow := make(map[string]struct{}, len(allowedCustomerIDs))
+	for _, cid := range allowedCustomerIDs {
+		if s := strings.TrimSpace(cid); s != "" {
+			custAllow[s] = struct{}{}
+		}
+	}
+	// Fail-Closed: handover export MUST specify an explicit non-empty customer scope (Major-P2).
+	if len(custAllow) == 0 {
+		return nil, ErrHandoverAccessDenied
+	}
+
 	if audit == nil {
 		return nil, ErrHandoverAuditUnavailable
 	}
@@ -246,25 +261,27 @@ func BuildHandoverPlaybookBundle(
 		return nil, fmt.Errorf("%w: %v", ErrHandoverAuditUnavailable, err)
 	}
 
-	custAllow := make(map[string]struct{}, len(allowedCustomerIDs))
-	for _, cid := range allowedCustomerIDs {
-		if s := strings.TrimSpace(cid); s != "" {
-			custAllow[s] = struct{}{}
-		}
-	}
-
 	bundle := &HandoverBundle{HandoverPlanID: strings.TrimSpace(handoverPlanID)}
+	allowedThreadIDs := make(map[string]struct{}, len(threads))
+	excludedThreadIDs := make(map[string]struct{})
 	for _, t := range threads {
 		// Physically exclude unbound private mail, vault_isolated threads, and BCC-only exposure.
 		if t.IsPersonalExcluded || t.IsVaultIsolated || t.ContainsOnlyBCC || strings.TrimSpace(t.CustomerID) == "" {
 			bundle.ExcludedCount++
+			if tid := strings.TrimSpace(t.ThreadID); tid != "" {
+				excludedThreadIDs[tid] = struct{}{}
+			}
 			continue
 		}
-		if len(custAllow) > 0 {
-			if _, ok := custAllow[t.CustomerID]; !ok {
-				bundle.ExcludedCount++
-				continue
+		if _, ok := custAllow[t.CustomerID]; !ok {
+			bundle.ExcludedCount++
+			if tid := strings.TrimSpace(t.ThreadID); tid != "" {
+				excludedThreadIDs[tid] = struct{}{}
 			}
+			continue
+		}
+		if tid := strings.TrimSpace(t.ThreadID); tid != "" {
+			allowedThreadIDs[tid] = struct{}{}
 		}
 		bundle.Interactions = append(bundle.Interactions, HandoverInteraction{
 			SourceID:     t.ThreadID,
@@ -285,13 +302,23 @@ func BuildHandoverPlaybookBundle(
 		if st != "open" && st != "in_progress" && st != "overdue" {
 			continue
 		}
-		if strings.TrimSpace(c.CustomerID) == "" {
+		// Physically exclude commitments flagged private/vault/BCC or belonging to an excluded/unverified thread (Blocker-P1c).
+		tid := strings.TrimSpace(c.ThreadID)
+		if c.IsPersonalExcluded || c.IsVaultIsolated || c.ContainsOnlyBCC || strings.TrimSpace(c.CustomerID) == "" || tid == "" {
+			bundle.ExcludedCount++
 			continue
 		}
-		if len(custAllow) > 0 {
-			if _, ok := custAllow[c.CustomerID]; !ok {
-				continue
-			}
+		if _, isExcluded := excludedThreadIDs[tid]; isExcluded {
+			bundle.ExcludedCount++
+			continue
+		}
+		if _, ok := allowedThreadIDs[tid]; !ok {
+			bundle.ExcludedCount++
+			continue
+		}
+		if _, ok := custAllow[c.CustomerID]; !ok {
+			bundle.ExcludedCount++
+			continue
 		}
 		bundle.Promises = append(bundle.Promises, HandoverOpenPromise{
 			PromiseID:    c.CommitmentID,

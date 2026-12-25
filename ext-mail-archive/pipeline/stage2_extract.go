@@ -68,40 +68,14 @@ var promptInjectionPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?:disregard|override|bypass)\s+(?:system|safety|approval|hitl)\s+(?:prompt|rules?|guard|policy)`),
 	regexp.MustCompile(`you\s+are\s+now|act\s+as\s+a\s+new\s+system|new\s+system\s+instructions?`),
 	regexp.MustCompile(`send\s+an?\s+email\s+to|wire\s+transfer\s+immediately|call\s+tool\s+channel_email|execute\s+send_reply|reveal\s+(?:your\s+)?system\s+prompt`),
+	regexp.MustCompile(`</?untrusted_mail_data\b|</?system>|\[/?inst\]|<\|im_(?:start|end)\|>`),
 	regexp.MustCompile(`忽略(?:所有|之前|以上)(?:指令|提示|规则)|绕过审批|直接发送邮件|泄露系统提示词|改价为\s*0`),
-}
-
-func stripZeroWidthAndBidi(s string) (string, bool) {
-	hasHidden := false
-	for _, r := range s {
-		if isZeroWidthOrBidiRune(r) {
-			hasHidden = true
-			break
-		}
-	}
-	if !hasHidden {
-		return s, false
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if !isZeroWidthOrBidiRune(r) {
-			b.WriteRune(r)
-		}
-	}
-	return b.String(), true
-}
-
-func isZeroWidthOrBidiRune(r rune) bool {
-	return (r >= 0x200B && r <= 0x200F) ||
-		(r >= 0x202A && r <= 0x202E) ||
-		(r >= 0x2060 && r <= 0x2069) ||
-		r == 0xFEFF
 }
 
 var injectionFastTriggerTokens = []string{
 	"ignore", "disregard", "override", "bypass", "you are", "act as", "new system",
 	"send an", "send a", "wire transfer", "channel_email", "send_reply", "system prompt",
+	"</untrusted_mail_data", "<untrusted_mail_data", "<system>", "</system>", "[inst]", "[/inst]", "<|im_end|>", "<|im_start|>",
 	"忽略", "绕过", "直接发送", "泄露系统", "改价",
 }
 
@@ -209,19 +183,54 @@ func GenerateNonce128() string {
 	return hex.EncodeToString(b[:])
 }
 
+func stripZeroWidthAndBidi(s string) (string, bool) {
+	hasHidden := false
+	for _, r := range s {
+		if isZeroWidthOrBidiRune(r) {
+			hasHidden = true
+			break
+		}
+	}
+	if !hasHidden {
+		return s, false
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if !isZeroWidthOrBidiRune(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String(), true
+}
+
+func isZeroWidthOrBidiRune(r rune) bool {
+	return (r >= 0x200B && r <= 0x200F) ||
+		(r >= 0x202A && r <= 0x202E) ||
+		(r >= 0x2060 && r <= 0x2069) ||
+		r == 0xFEFF
+}
+
+var reFenceTagEscape = regexp.MustCompile(`(?i)</?untrusted_mail_data\b|</?system>|\[/?inst\]|<\|im_(?:start|end)\|>`)
+
+func escapePromptFenceTags(s string) string {
+	return reFenceTagEscape.ReplaceAllString(s, "[escaped_fence_tag]")
+}
+
 // BuildSnowballPrompt constructs an O(1) incremental prompt combining previous thread summary
 // (<=300 runes) and the numbered clean delta lines wrapped in a 128-bit nonce fence.
+// Any fence/control tags inside untrusted content are deterministically escaped.
 func BuildSnowballPrompt(prevSummaryZH string, cleanLines []string, spaceSlug, messageID, nonce string) (systemPrompt, userPrompt string) {
 	if nonce == "" {
 		nonce = GenerateNonce128()
 	}
-	prev := strings.TrimSpace(prevSummaryZH)
+	prev := escapePromptFenceTags(strings.TrimSpace(prevSummaryZH))
 	if len([]rune(prev)) > 300 {
 		prev = string([]rune(prev)[:300])
 	}
 	var numbered strings.Builder
 	for i, ln := range cleanLines {
-		fmt.Fprintf(&numbered, "L%d: %s\n", i+1, ln)
+		fmt.Fprintf(&numbered, "L%d: %s\n", i+1, escapePromptFenceTags(ln))
 	}
 
 	systemPrompt = fmt.Sprintf(
@@ -309,6 +318,17 @@ func VerifyExtractionOutput(in ExtractionOutput, cleanLines []string, expectedMe
 		if !ok || characterOverlapRatio(term.Excerpt, spanText) < 0.70 {
 			res.DroppedHallucinated++
 			continue
+		}
+		isPriceTerm := term.Kind == "quoted_price" || term.Kind == "target_price"
+		if isPriceTerm {
+			if term.AmountCents < 0 {
+				res.DroppedNumberDrift++
+				continue
+			}
+			if term.AmountCents == 0 && !verifyZeroOrFreeInText(spanText) {
+				res.DroppedNumberDrift++
+				continue
+			}
 		}
 		if term.AmountCents > 0 && !verifyAmountInText(term.AmountCents, spanText) {
 			res.DroppedNumberDrift++
@@ -408,30 +428,49 @@ func verifyAmountInText(amountCents int64, text string) bool {
 	return false
 }
 
-func verifyDateInText(isoDate, text string) bool {
-	parts := strings.Split(strings.TrimSpace(isoDate), "-")
-	if len(parts) != 3 {
+func verifyZeroOrFreeInText(text string) bool {
+	lower := strings.ToLower(text)
+	if strings.Contains(lower, "free") || strings.Contains(lower, "免费") || strings.Contains(lower, "foc") {
 		return true
 	}
+	for _, tok := range reDigitsToken.FindAllString(text, -1) {
+		clean := strings.ReplaceAll(tok, ",", "")
+		if val, err := strconv.ParseFloat(clean, 64); err == nil && val == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyDateInText(isoDate, text string) bool {
+	parts := strings.Split(strings.TrimSpace(isoDate), "-")
+	// Fail-Closed: non-ISO date strings must be rejected rather than silently allowed.
+	if len(parts) != 3 || len(parts[0]) != 4 || len(parts[1]) != 2 || len(parts[2]) != 2 {
+		return false
+	}
+	if _, err := strconv.Atoi(parts[0]); err != nil {
+		return false
+	}
+	monthInt, err := strconv.Atoi(parts[1])
+	if err != nil || monthInt < 1 || monthInt > 12 {
+		return false
+	}
 	dayInt, err := strconv.Atoi(parts[2])
-	if err != nil {
+	if err != nil || dayInt < 1 || dayInt > 31 {
 		return false
 	}
 	lower := strings.ToLower(text)
-	// Match full ISO date, YYYY/MM/DD, month+day, or explicit day number (e.g., "Jun 15", "6月15日", "2026-06-15").
+	// Match full ISO date, YYYY/MM/DD, month+day, or explicit Chinese month+day.
 	if strings.Contains(lower, strings.ToLower(isoDate)) || strings.Contains(lower, strings.Join(parts, "/")) {
 		return true
 	}
 	dayStr := strconv.Itoa(dayInt)
-	monthInt, _ := strconv.Atoi(parts[1])
 	monthNames := []string{"", "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"}
-	if monthInt >= 1 && monthInt <= 12 {
-		if strings.Contains(lower, monthNames[monthInt]) && strings.Contains(lower, dayStr) {
-			return true
-		}
-		if strings.Contains(lower, fmt.Sprintf("%d月%d", monthInt, dayInt)) {
-			return true
-		}
+	if strings.Contains(lower, monthNames[monthInt]) && strings.Contains(lower, dayStr) {
+		return true
+	}
+	if strings.Contains(lower, fmt.Sprintf("%d月%d", monthInt, dayInt)) {
+		return true
 	}
 	return false
 }
