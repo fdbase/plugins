@@ -29,6 +29,19 @@
       </div>
     </header>
 
+    <div id="collab-statusbar" class="doc-collab-bar" role="status" aria-live="polite">
+      <div class="doc-collab-bar-left">
+        <span id="collab-dot" class="doc-dot" data-state="offline"></span>
+        <span id="collab-bar-text" class="doc-collab-bar-text">Mode A · Offline Ready</span>
+        <span id="collab-seq-pill" class="doc-meta-pill">seq #0</span>
+      </div>
+      <div class="doc-collab-bar-right">
+        <span id="collab-engine-pill" class="doc-meta-pill">engine: builtin-blocks</span>
+        <button type="button" id="btn-collab-mount" class="doc-btn doc-btn-sm hidden">Mount @lexical/yjs</button>
+        <button type="button" id="btn-collab-reconnect" class="doc-btn doc-btn-sm hidden">Reconnect</button>
+      </div>
+    </div>
+
     <div id="conflict-banner" class="doc-conflict-banner hidden" role="alert">
       <div class="doc-conflict-head">
         <strong id="conflict-summary">Block merge conflicts detected</strong>

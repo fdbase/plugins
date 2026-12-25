@@ -215,6 +215,8 @@ type CollabFlushEvent struct {
 
 // CollabHubConfig configures the pure Go y-protocols collaboration hub.
 type CollabHubConfig struct {
+	NodeID                  string
+	ClusterBus              CollabClusterBus
 	IdleTimeout             time.Duration
 	MaxFrameBytes           int
 	MaxBufferedUpdates      int
@@ -407,10 +409,17 @@ type collabRoom struct {
 // CollabHub coordinates Hot CRDT / Cold .fdbdoc.md collaboration rooms in pure Go.
 type CollabHub struct {
 	cfg    CollabHubConfig
+	nodeID string
 	mu     sync.RWMutex
 	rooms  map[string]*collabRoom
 	closed bool
 	seqGen atomic.Uint64
+
+	// subMu strictly precedes mu in lock hierarchy (never acquire subMu while holding mu).
+	subMu      sync.Mutex
+	subClosed  bool
+	ctrlUnsub  func()
+	roomUnsubs map[string]func()
 }
 
 // NewCollabHub creates a new collaboration hub with safe bounded defaults.
@@ -433,11 +442,26 @@ func NewCollabHub(cfg CollabHubConfig) *CollabHub {
 	if cfg.RevocationCheckInterval <= 0 {
 		cfg.RevocationCheckInterval = DefaultRevocationCheckInterval
 	}
-	return &CollabHub{
-		cfg:   cfg,
-		rooms: make(map[string]*collabRoom),
+	nodeID := strings.TrimSpace(cfg.NodeID)
+	if nodeID == "" {
+		nodeID = generateCollabNodeID()
 	}
+	h := &CollabHub{
+		cfg:        cfg,
+		nodeID:     nodeID,
+		rooms:      make(map[string]*collabRoom),
+		roomUnsubs: make(map[string]func()),
+	}
+	if cfg.ClusterBus != nil {
+		if unsub, err := cfg.ClusterBus.Subscribe(CollabClusterControlRoom, h.handleClusterMessage); err == nil {
+			h.ctrlUnsub = unsub
+		}
+	}
+	return h
 }
+
+// NodeID returns this hub replica's unique cluster node identifier.
+func (h *CollabHub) NodeID() string { return h.nodeID }
 
 // Close shuts down all active rooms, cancels idle timers, and disconnects all members cleanly.
 func (h *CollabHub) Close() {
@@ -482,6 +506,7 @@ func (h *CollabHub) Close() {
 	for _, s := range sessions {
 		s.terminate(false, websocket.StatusGoingAway, "collab hub shutting down")
 	}
+	h.unsubscribeAllClusterRooms()
 	if flushCB != nil {
 		ctx := context.Background()
 		for _, ev := range events {
@@ -553,6 +578,9 @@ func (h *CollabHub) Join(ctx context.Context, p JoinParams) (*CollabSession, Col
 	}
 
 	now := time.Now().UTC()
+
+	// Ensure cluster subscription is active before inserting room so no cross-node frame is missed.
+	h.ensureClusterRoomSubscribed(roomID)
 
 	h.mu.Lock()
 	if h.closed {
@@ -740,13 +768,17 @@ func (h *CollabHub) ProcessFrame(roomID, clientID string, frame []byte) (ParsedY
 	if err != nil {
 		return ParsedYFrame{}, 0, err
 	}
+	if parsed.MsgType == YMsgClusterControl {
+		return parsed, 0, ErrFrameMalformed
+	}
 
 	var (
-		targets   []*CollabSession
-		replySelf [][]byte
-		seq       uint64
-		deniedCB  func(roomID, clientID, userID string, frame ParsedYFrame)
-		senderUID string
+		targets        []*CollabSession
+		replySelf      [][]byte
+		seq            uint64
+		deniedCB       func(roomID, clientID, userID string, frame ParsedYFrame)
+		senderUID      string
+		publishCluster bool
 	)
 
 	h.mu.Lock()
@@ -784,16 +816,18 @@ func (h *CollabHub) ProcessFrame(roomID, clientID string, frame []byte) (ParsedY
 		seq = r.updateSeq
 		h.mu.Unlock()
 
-		// Inform offending viewer using standard y-protocols Auth permission-denied frame.
-		sender.enqueue(EncodeYAuthPermissionDenied(ErrViewerWriteForbidden.Error()))
+		// Invoke audit callback before enqueuing the Auth frame so observers see the denial deterministically.
 		if deniedCB != nil {
 			deniedCB(roomID, clientID, senderUID, parsed)
 		}
+		// Inform offending viewer using standard y-protocols Auth permission-denied frame.
+		sender.enqueue(EncodeYAuthPermissionDenied(ErrViewerWriteForbidden.Error()))
 		return parsed, seq, ErrViewerWriteForbidden
 	}
 
 	switch parsed.MsgType {
 	case YMsgSync:
+		publishCluster = true
 		switch parsed.SyncSub {
 		case YSyncUpdate, YSyncStep2:
 			r.updateSeq++
@@ -834,6 +868,7 @@ func (h *CollabHub) ProcessFrame(roomID, clientID string, frame []byte) (ParsedY
 		}
 
 	case YMsgAwareness:
+		publishCluster = true
 		seq = r.updateSeq
 		cp := make([]byte, len(frame))
 		copy(cp, frame)
@@ -863,6 +898,7 @@ func (h *CollabHub) ProcessFrame(roomID, clientID string, frame []byte) (ParsedY
 
 	default:
 		// Transparent relay for future extension message types (read-only safe).
+		publishCluster = true
 		seq = r.updateSeq
 		for id, m := range r.members {
 			if id != clientID {
@@ -878,19 +914,34 @@ func (h *CollabHub) ProcessFrame(roomID, clientID string, frame []byte) (ParsedY
 	for _, rf := range replySelf {
 		sender.enqueue(rf)
 	}
+	if publishCluster && h.cfg.ClusterBus != nil {
+		_ = h.cfg.ClusterBus.Publish(context.Background(), roomID, h.nodeID, frame)
+	}
 	return parsed, seq, nil
 }
 
 // RevokeMember immediately kicks and disconnects all active sessions for userID in roomID
-// (or across all rooms if roomID is empty), re-electing the room Leader if needed.
-// Returns the number of disconnected sessions.
+// (or across all rooms if roomID is empty), re-electing the room Leader if needed, and
+// broadcasts a cross-node revoke control event when a CollabClusterBus is configured.
+// Returns the number of locally disconnected sessions.
 func (h *CollabHub) RevokeMember(roomID, userID string) int {
 	uid := strings.TrimSpace(userID)
 	if uid == "" {
 		return 0
 	}
 	rid := strings.TrimSpace(roomID)
+	kicked := h.revokeMemberLocal(rid, uid)
+	if h.cfg.ClusterBus != nil {
+		pubRoom := rid
+		if pubRoom == "" {
+			pubRoom = CollabClusterControlRoom
+		}
+		_ = h.cfg.ClusterBus.Publish(context.Background(), pubRoom, h.nodeID, EncodeClusterRevokeFrame(rid, uid, "permission revoked"))
+	}
+	return kicked
+}
 
+func (h *CollabHub) revokeMemberLocal(rid, uid string) int {
 	var kicked []*CollabSession
 	h.mu.Lock()
 	for id, r := range h.rooms {
@@ -919,6 +970,143 @@ func (h *CollabHub) RevokeMember(roomID, userID string) int {
 		s.terminate(true, WSClosePolicyRevoked, "permission revoked")
 	}
 	return len(kicked)
+}
+
+func (h *CollabHub) ensureClusterRoomSubscribed(roomID string) {
+	if h.cfg.ClusterBus == nil {
+		return
+	}
+	h.subMu.Lock()
+	defer h.subMu.Unlock()
+	if h.subClosed {
+		return
+	}
+	if _, exists := h.roomUnsubs[roomID]; exists {
+		return
+	}
+	unsub, err := h.cfg.ClusterBus.Subscribe(roomID, h.handleClusterMessage)
+	if err == nil && unsub != nil {
+		h.roomUnsubs[roomID] = unsub
+	}
+}
+
+func (h *CollabHub) maybeUnsubscribeClusterRoom(roomID string) {
+	if h.cfg.ClusterBus == nil {
+		return
+	}
+	h.subMu.Lock()
+	unsub, exists := h.roomUnsubs[roomID]
+	if !exists {
+		h.subMu.Unlock()
+		return
+	}
+	// Lock order: subMu -> mu (never inverted).
+	h.mu.RLock()
+	_, stillActive := h.rooms[roomID]
+	h.mu.RUnlock()
+	if stillActive {
+		h.subMu.Unlock()
+		return
+	}
+	delete(h.roomUnsubs, roomID)
+	h.subMu.Unlock()
+	unsub()
+}
+
+func (h *CollabHub) unsubscribeAllClusterRooms() {
+	if h.cfg.ClusterBus == nil {
+		return
+	}
+	h.subMu.Lock()
+	h.subClosed = true
+	unsubs := make([]func(), 0, len(h.roomUnsubs)+1)
+	if h.ctrlUnsub != nil {
+		unsubs = append(unsubs, h.ctrlUnsub)
+		h.ctrlUnsub = nil
+	}
+	for id, fn := range h.roomUnsubs {
+		if fn != nil {
+			unsubs = append(unsubs, fn)
+		}
+		delete(h.roomUnsubs, id)
+	}
+	h.subMu.Unlock()
+
+	for _, fn := range unsubs {
+		fn()
+	}
+}
+
+// handleClusterMessage applies frames and revoke events received from remote HA replicas
+// without re-publishing them back to the cluster bus (zero broadcast storms).
+func (h *CollabHub) handleClusterMessage(roomID, originNodeID string, frame []byte) {
+	if originNodeID == h.nodeID {
+		return
+	}
+	if ctrl, ok := DecodeClusterControlFrame(frame); ok {
+		if ctrl.Op == "revoke" && ctrl.UserID != "" {
+			h.revokeMemberLocal(ctrl.RoomID, ctrl.UserID)
+		}
+		return
+	}
+	parsed, err := ParseYProtocolFrame(frame)
+	if err != nil || parsed.MsgType == YMsgClusterControl {
+		return
+	}
+
+	var targets []*CollabSession
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	r, ok := h.rooms[roomID]
+	if !ok {
+		h.mu.Unlock()
+		return
+	}
+	switch parsed.MsgType {
+	case YMsgSync:
+		switch parsed.SyncSub {
+		case YSyncUpdate, YSyncStep2:
+			r.updateSeq++
+			r.dirty = true
+			r.appendUpdateLocked(r.updateSeq, frame, h.cfg.MaxBufferedUpdates, h.cfg.MaxBufferedBytes)
+			for _, m := range r.members {
+				targets = append(targets, m)
+			}
+		case YSyncStep1:
+			if r.leaderID != "" {
+				if leader, ok := r.members[r.leaderID]; ok {
+					targets = append(targets, leader)
+				}
+			}
+			if len(targets) == 0 {
+				for _, m := range r.members {
+					if m.Role() == CollabRoleEditor {
+						targets = append(targets, m)
+					}
+				}
+			}
+		default:
+			for _, m := range r.members {
+				targets = append(targets, m)
+			}
+		}
+	case YMsgAwareness:
+		for _, m := range r.members {
+			targets = append(targets, m)
+		}
+	default:
+		for _, m := range r.members {
+			targets = append(targets, m)
+		}
+	}
+	h.mu.Unlock()
+
+	for _, t := range targets {
+		t.enqueue(frame)
+	}
 }
 
 // MarkMaterialized records that a Hot room has flushed its snapshot back to cold .fdbdoc.md storage.
@@ -1251,6 +1439,8 @@ func (h *CollabHub) evictIfIdle(roomID string, expectedGen uint64) {
 	r.idleTimer = nil
 	delete(h.rooms, roomID)
 	h.mu.Unlock()
+
+	h.maybeUnsubscribeClusterRoom(roomID)
 
 	if flushCB != nil && ev != nil {
 		flushCB(context.Background(), *ev)

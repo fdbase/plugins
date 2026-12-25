@@ -307,6 +307,7 @@ func TestPlugin_HTTPAssetsSecurityAndToneUIGates(t *testing.T) {
 		{"/apps/ext-doc/index.html", "text/html"},
 		{"/apps/ext-doc/styles.css", "text/css"},
 		{"/apps/ext-doc/rpc.js", "text/javascript"},
+		{"/apps/ext-doc/collab.js", "text/javascript"},
 		{"/apps/ext-doc/codec.js", "text/javascript"},
 		{"/apps/ext-doc/app.js", "text/javascript"},
 	} {

@@ -6,17 +6,29 @@
 
 import {
   DocHostClient,
-  Y_MSG_AWARENESS,
+  base64ToBytes,
+  bytesToBase64,
+} from "./rpc.js";
+import {
+  CollabReconnectController,
+  CollabStateTracker,
+  LexicalYjsMountAdapter,
   Y_MSG_AUTH,
+  Y_MSG_AWARENESS,
+  Y_MSG_QUERY_AWARENESS,
   Y_MSG_SYNC,
   Y_SYNC_STEP1,
   Y_SYNC_STEP2,
   Y_SYNC_UPDATE,
-  base64ToBytes,
-  bytesToBase64,
-  decodeYFrame,
-  encodeYFrame,
-} from "./rpc.js";
+  decodeYProtocolMessage,
+  encodeAwarenessUpdate,
+  encodeQueryAwareness,
+  encodeSyncStep1,
+  encodeSyncStep2,
+  encodeSyncUpdate,
+  hashClientNum,
+  registerLexicalYjsFactory,
+} from "./collab.js";
 import {
   buildBlockAnchorURI,
   countBlocks,
@@ -122,6 +134,7 @@ const SLASH_COMMANDS = [
 ];
 
 const host = new DocHostClient();
+const initialClientId = `cli_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 const state = {
   doc: parseFdbDocMarkdown(defaultSampleMarkdown()),
   baseMarkdown: defaultSampleMarkdown(),
@@ -136,19 +149,28 @@ const state = {
   sourceTimer: null,
   collab: {
     mode: "mode_a", // "mode_a" | "channel" | "http_relay"
+    connState: "offline", // "offline" | "connected" | "reconnecting" | "revoked"
+    barText: "Mode A · Offline Ready",
     roomId: "default",
     channelId: "",
-    clientId: `cli_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    clientId: initialClientId,
+    tracker: new CollabStateTracker(initialClientId),
     userId: "local",
     displayName: "You",
     role: "editor",
     isLeader: false,
     members: [],
+    peerCursors: new Map(),
+    activeBlockId: "",
+    activeOffset: 0,
     updateSeq: 0,
     applyingRemote: false,
     broadcastTimer: null,
+    awarenessTimer: null,
     materializeTimer: null,
     pollTimer: null,
+    cursorPruneTimer: null,
+    adapter: null,
   },
 };
 
@@ -157,6 +179,12 @@ const els = {
   versionPill: document.getElementById("doc-version-pill"),
   collabModePill: document.getElementById("collab-mode-pill"),
   collabPresence: document.getElementById("collab-presence"),
+  collabDot: document.getElementById("collab-dot"),
+  collabBarText: document.getElementById("collab-bar-text"),
+  collabSeqPill: document.getElementById("collab-seq-pill"),
+  collabEnginePill: document.getElementById("collab-engine-pill"),
+  btnCollabReconnect: document.getElementById("btn-collab-reconnect"),
+  btnCollabMount: document.getElementById("btn-collab-mount"),
   syncStatus: document.getElementById("doc-sync-status"),
   workspace: document.getElementById("doc-workspace"),
   visualPane: document.getElementById("visual-pane"),
@@ -235,7 +263,10 @@ function scrollToBlock(blkID) {
 function renderAll({ skipSource = false, broadcast = true } = {}) {
   els.titleInput.value = state.doc.title || "";
   els.versionPill.textContent = `v${state.doc.version || 1}`;
-  els.canvas.replaceChildren(...renderBlockList(state.doc.blocks, state.doc.blocks));
+  if (!state.collab.adapter || !state.collab.adapter.getEngineInfo().active) {
+    els.canvas.replaceChildren(...renderBlockList(state.doc.blocks, state.doc.blocks));
+    renderPeerCursors();
+  }
   renderTOC();
   if (!skipSource) syncSourceFromModel({ broadcast });
 }
@@ -914,10 +945,31 @@ document.getElementById("btn-save-doc").addEventListener("click", async () => {
   }
 });
 
-// --- Realtime Collaboration (L2 collab_channel + graceful Mode A fallback) ---
+// --- Realtime Collaboration (y-protocols binary codec, backoff reconnect, peer cursors & LexicalYjsMountAdapter) ---
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+
+function renderCollabBar() {
+  const c = state.collab;
+  if (els.collabDot) els.collabDot.dataset.state = c.connState;
+  if (els.collabBarText) els.collabBarText.textContent = c.barText;
+  if (els.collabSeqPill) els.collabSeqPill.textContent = `seq #${c.updateSeq}`;
+  if (els.collabEnginePill) {
+    const info = c.adapter ? c.adapter.getEngineInfo() : { engine: "builtin-blocks" };
+    els.collabEnginePill.textContent = `engine: ${info.engine}`;
+  }
+  if (els.btnCollabReconnect) {
+    const showRetry = host.isConnected() && c.mode === "mode_a" && c.connState !== "revoked";
+    els.btnCollabReconnect.classList.toggle("hidden", !showRetry);
+  }
+  if (els.btnCollabMount && c.adapter) {
+    const canMount = c.adapter.canMount();
+    const isMounted = c.adapter.getEngineInfo().active;
+    els.btnCollabMount.classList.toggle("hidden", !canMount && !isMounted);
+    els.btnCollabMount.textContent = isMounted ? "Use Built-in Blocks" : "Mount @lexical/yjs";
+  }
+}
 
 function renderPresence() {
   if (!els.collabModePill || !els.collabPresence) return;
@@ -929,7 +981,7 @@ function renderPresence() {
     const roleTag = c.isLeader ? "Leader" : c.role;
     els.collabModePill.textContent = `HOT · ${count || 1} online (${roleTag})`;
   } else {
-    els.collabModePill.textContent = "Mode A";
+    els.collabModePill.textContent = c.connState === "revoked" ? "Revoked (4403)" : "Mode A";
   }
 
   els.collabPresence.replaceChildren();
@@ -951,6 +1003,46 @@ function renderPresence() {
       el("span", { class: "doc-meta-pill", text: `+${c.members.length - 5}` })
     );
   }
+  renderCollabBar();
+}
+
+function renderPeerCursors() {
+  const c = state.collab;
+  if (!els.canvas || (c.adapter && c.adapter.getEngineInfo().active)) return;
+  const now = Date.now();
+  const byBlock = new Map();
+  for (const [cid, peer] of c.peerCursors.entries()) {
+    if (now - peer.updatedAt > 30000) {
+      c.peerCursors.delete(cid);
+      continue;
+    }
+    if (!peer.blockId) continue;
+    if (!byBlock.has(peer.blockId)) byBlock.set(peer.blockId, []);
+    byBlock.get(peer.blockId).push(peer);
+  }
+
+  const blocks = els.canvas.querySelectorAll(".doc-block[data-block-id]");
+  blocks.forEach((node) => {
+    const bid = node.dataset.blockId;
+    const peers = byBlock.get(bid);
+    const existing = node.querySelector(":scope > .doc-peer-cursors");
+    if (!peers || !peers.length) {
+      node.classList.remove("doc-block-remote-active");
+      if (existing) existing.remove();
+      return;
+    }
+    node.classList.add("doc-block-remote-active");
+    const holder = existing || el("div", { class: "doc-peer-cursors" });
+    holder.replaceChildren(
+      ...peers.slice(0, 3).map((p) =>
+        el("span", {
+          class: `doc-peer-tag doc-peer-slot-${p.colorSlot % 4}`,
+          text: p.offset > 0 ? `${p.displayName} :${p.offset}` : p.displayName,
+        })
+      )
+    );
+    if (!existing) node.appendChild(holder);
+  });
 }
 
 function updateRoomPresenceFromStatus(status) {
@@ -963,26 +1055,65 @@ function updateRoomPresenceFromStatus(status) {
 }
 
 function encodeDocSyncFrame(syncSub, markdown) {
+  const c = state.collab;
+  const clock = c.tracker.bumpLocal();
   const payload = textEncoder.encode(JSON.stringify({
-    v: 1,
-    client_id: state.collab.clientId,
+    v: 2,
+    client_id: c.clientId,
+    client_num: c.tracker.clientNum,
+    clock,
     doc_id: state.doc.doc_id || "default",
     version: state.doc.version || 1,
     markdown,
   }));
-  return encodeYFrame(Y_MSG_SYNC, syncSub, payload);
+  return syncSub === Y_SYNC_STEP2 ? encodeSyncStep2(payload) : encodeSyncUpdate(payload);
 }
 
-function encodeAwarenessFrame(activeBlockId) {
-  const payload = textEncoder.encode(JSON.stringify({
-    client_id: state.collab.clientId,
-    user_id: state.collab.userId,
-    display_name: state.collab.displayName,
-    role: state.collab.role,
-    block_id: activeBlockId || "",
-  }));
-  return encodeYFrame(Y_MSG_AWARENESS, null, payload);
+function encodeLocalAwarenessFrame(activeBlockId, offset = 0) {
+  const c = state.collab;
+  const clock = c.tracker.bumpAwareness();
+  return encodeAwarenessUpdate([
+    {
+      clientNum: c.tracker.clientNum,
+      clock,
+      state: {
+        client_id: c.clientId,
+        user_id: c.userId,
+        display_name: c.displayName,
+        role: c.role,
+        block_id: activeBlockId || "",
+        offset: Number(offset) || 0,
+        color_slot: c.tracker.clientNum % 4,
+      },
+    },
+  ]);
 }
+
+function scheduleLocalAwareness(blockId, offset) {
+  const c = state.collab;
+  c.activeBlockId = blockId || "";
+  c.activeOffset = Number(offset) || 0;
+  if (c.mode === "mode_a") return;
+  clearTimeout(c.awarenessTimer);
+  c.awarenessTimer = setTimeout(() => {
+    sendCollabBytes(encodeLocalAwarenessFrame(c.activeBlockId, c.activeOffset)).catch(() => {});
+  }, 140);
+}
+
+function trackCursorFromTarget(target) {
+  const blkEl = target && target.closest ? target.closest(".doc-block[data-block-id]") : null;
+  if (!blkEl) return;
+  let offset = 0;
+  const sel = window.getSelection ? window.getSelection() : null;
+  if (sel && sel.rangeCount > 0) offset = sel.anchorOffset || 0;
+  scheduleLocalAwareness(blkEl.dataset.blockId || "", offset);
+}
+
+els.canvas.addEventListener("focusin", (ev) => trackCursorFromTarget(ev.target));
+els.canvas.addEventListener("mouseup", (ev) => trackCursorFromTarget(ev.target));
+els.canvas.addEventListener("keyup", (ev) => {
+  if (!state.composing) trackCursorFromTarget(ev.target);
+});
 
 async function sendCollabBytes(bytes) {
   const c = state.collab;
@@ -1008,6 +1139,14 @@ async function sendCollabBytes(bytes) {
   }
 }
 
+async function dispatchInitialSyncHandshake() {
+  const c = state.collab;
+  const sv = c.tracker.encodeStateVector();
+  await sendCollabBytes(encodeSyncStep1(sv)).catch(() => {});
+  await sendCollabBytes(encodeQueryAwareness()).catch(() => {});
+  await sendCollabBytes(encodeLocalAwarenessFrame(c.activeBlockId, c.activeOffset)).catch(() => {});
+}
+
 function scheduleCollabBroadcast(markdown) {
   const c = state.collab;
   if (c.mode === "mode_a" || c.role !== "editor") return;
@@ -1015,10 +1154,14 @@ function scheduleCollabBroadcast(markdown) {
   c.broadcastTimer = setTimeout(async () => {
     try {
       await sendCollabBytes(encodeDocSyncFrame(Y_SYNC_UPDATE, markdown));
+      c.updateSeq += 1;
+      renderCollabBar();
       if (c.isLeader) scheduleLeaderMaterialize();
     } catch (err) {
       if (err && err.status === 403) {
         c.role = "viewer";
+        if (c.adapter) c.adapter.setReadOnly(true);
+        c.barText = "Read-only viewer · write rejected";
         renderPresence();
         setStatus("Read-only viewer: edits not broadcast");
       }
@@ -1032,7 +1175,9 @@ function scheduleLeaderMaterialize() {
   clearTimeout(c.materializeTimer);
   c.materializeTimer = setTimeout(async () => {
     try {
-      const md = serializeFdbDocMarkdown(state.doc);
+      const md = c.adapter && c.adapter.getEngineInfo().active
+        ? c.adapter.exportMarkdown()
+        : serializeFdbDocMarkdown(state.doc);
       const res = await host.api("POST", "/collab/materialize", {
         body: {
           room_id: c.roomId,
@@ -1058,41 +1203,72 @@ function scheduleLeaderMaterialize() {
 }
 
 function handleIncomingYFrame(bytes) {
-  const parsed = decodeYFrame(bytes);
-  if (!parsed) return;
   const c = state.collab;
+  if (c.adapter && c.adapter.getEngineInfo().active) {
+    c.adapter.applyRemoteFrame(bytes);
+  }
+  const parsed = decodeYProtocolMessage(bytes);
+  if (!parsed) return;
 
   if (parsed.msgType === Y_MSG_AUTH) {
-    setStatus("Permission notice: read-only collaboration session");
+    c.role = "viewer";
+    c.isLeader = false;
+    if (c.adapter) c.adapter.setReadOnly(true);
+    c.barText = `Permission denied: ${parsed.authReason || "read-only"}`;
+    renderPresence();
+    setStatus(`Auth notice: ${parsed.authReason || "read-only session"}`);
+    return;
+  }
+
+  if (parsed.msgType === Y_MSG_QUERY_AWARENESS) {
+    sendCollabBytes(encodeLocalAwarenessFrame(c.activeBlockId, c.activeOffset)).catch(() => {});
     return;
   }
 
   if (parsed.msgType === Y_MSG_AWARENESS) {
-    try {
-      const info = JSON.parse(textDecoder.decode(parsed.payload));
-      if (info && info.client_id && info.client_id !== c.clientId) {
-        const idx = c.members.findIndex((m) => m.client_id === info.client_id);
-        const entry = {
-          client_id: info.client_id,
-          user_id: info.user_id || info.client_id,
-          display_name: info.display_name || info.user_id || "Peer",
-          role: info.role || "editor",
-          is_leader: false,
-        };
-        if (idx >= 0) c.members[idx] = { ...c.members[idx], ...entry };
-        else c.members.push(entry);
-        renderPresence();
-      }
-    } catch (_) {
-      // Non-JSON opaque Yjs Awareness frame from another client: ignore gracefully.
+    const updates = Array.isArray(parsed.awarenessStates) ? parsed.awarenessStates : [];
+    let presenceChanged = false;
+    let cursorsChanged = false;
+    for (const item of updates) {
+      const info = item && item.state;
+      if (!info || typeof info !== "object") continue;
+      const cid = String(info.client_id || (item.clientNum ? `y_${item.clientNum}` : ""));
+      if (!cid || cid === c.clientId) continue;
+      const entry = {
+        client_id: cid,
+        user_id: info.user_id || cid,
+        display_name: info.display_name || info.user_id || "Peer",
+        role: info.role || "editor",
+        is_leader: false,
+      };
+      const idx = c.members.findIndex((m) => m.client_id === cid);
+      if (idx >= 0) c.members[idx] = { ...c.members[idx], ...entry };
+      else c.members.push(entry);
+      presenceChanged = true;
+
+      c.peerCursors.set(cid, {
+        clientId: cid,
+        userId: entry.user_id,
+        displayName: entry.display_name,
+        role: entry.role,
+        blockId: String(info.block_id || ""),
+        offset: Number(info.offset || 0),
+        colorSlot: typeof info.color_slot === "number" ? info.color_slot : hashClientNum(cid) % 4,
+        updatedAt: Date.now(),
+      });
+      cursorsChanged = true;
     }
+    if (presenceChanged) renderPresence();
+    if (cursorsChanged) renderPeerCursors();
     return;
   }
 
   if (parsed.msgType === Y_MSG_SYNC) {
     if (parsed.syncSub === Y_SYNC_STEP1) {
       if (c.isLeader && c.role === "editor") {
-        const md = serializeFdbDocMarkdown(state.doc);
+        const md = c.adapter && c.adapter.getEngineInfo().active
+          ? c.adapter.exportMarkdown()
+          : serializeFdbDocMarkdown(state.doc);
         sendCollabBytes(encodeDocSyncFrame(Y_SYNC_STEP2, md)).catch(() => {});
       }
       return;
@@ -1101,21 +1277,51 @@ function handleIncomingYFrame(bytes) {
       try {
         const msg = JSON.parse(textDecoder.decode(parsed.payload));
         if (!msg || msg.client_id === c.clientId || typeof msg.markdown !== "string") return;
+        if (msg.client_num && msg.clock) c.tracker.observePeer(msg.client_num, msg.clock);
         const nextDoc = parseFdbDocMarkdown(msg.markdown);
         nextDoc.version = Math.max(state.doc.version || 1, Number(msg.version || 1));
+        c.updateSeq += 1;
         c.applyingRemote = true;
         state.doc = nextDoc;
         renderAll({ broadcast: false });
         c.applyingRemote = false;
+        renderCollabBar();
         setStatus(`Live synced (v${state.doc.version})`);
       } catch (_) {
-        // Opaque raw Yjs CRDT binary update (handled by native Yjs runtime when attached).
+        // Opaque raw Yjs CRDT binary update (consumed directly by mounted @lexical/yjs engine).
       }
     }
   }
 }
 
-function degradeToModeA(reason) {
+const reconnectCtrl = new CollabReconnectController({
+  baseDelayMs: 800,
+  maxDelayMs: 15000,
+  maxAttempts: 8,
+  onAttempt: () => {
+    if (host.isConnected()) connectCollab(state.collab.roomId, { isReconnect: true });
+  },
+  onStateChange: (ev) => {
+    const c = state.collab;
+    if (ev.state === "revoked") {
+      c.connState = "revoked";
+      c.barText = "Access revoked (4403) · Read-only Mode A";
+      c.role = "viewer";
+      if (c.adapter) c.adapter.setReadOnly(true);
+      renderPresence();
+    } else if (ev.state === "reconnecting") {
+      c.connState = "reconnecting";
+      c.barText = `Reconnecting (${ev.attempt}/${ev.maxAttempts} in ${(ev.delayMs / 1000).toFixed(1)}s)...`;
+      renderCollabBar();
+    } else if (ev.state === "exhausted") {
+      c.connState = "offline";
+      c.barText = "Mode A · Snapshot fallback (click Reconnect)";
+      renderCollabBar();
+    }
+  },
+});
+
+function degradeToModeA(reason, { scheduleReconnect = false, closeCode = 0 } = {}) {
   const c = state.collab;
   clearInterval(c.pollTimer);
   c.pollTimer = null;
@@ -1123,11 +1329,22 @@ function degradeToModeA(reason) {
   c.channelId = "";
   c.isLeader = false;
   c.members = [];
+  c.peerCursors.clear();
+  renderPeerCursors();
+  if (closeCode === 4403) {
+    reconnectCtrl.schedule(4403, reason);
+  } else if (scheduleReconnect && host.isConnected()) {
+    c.connState = "reconnecting";
+    reconnectCtrl.schedule(closeCode, reason);
+  } else {
+    c.connState = "offline";
+    c.barText = reason || "Mode A · Snapshot sync";
+  }
   renderPresence();
   if (reason) setStatus(reason);
 }
 
-async function connectCollab(roomId) {
+async function connectCollab(roomId, { isReconnect = false } = {}) {
   const c = state.collab;
   c.roomId = roomId || "default";
 
@@ -1142,7 +1359,9 @@ async function connectCollab(roomId) {
       });
       const chanId = opened && (opened.channelId || opened.channel_id);
       if (chanId) {
+        reconnectCtrl.reset();
         c.mode = "channel";
+        c.connState = "connected";
         c.channelId = chanId;
         c.roomId = ticket.room_id || opened.roomId || c.roomId;
         c.role = (ticket.role || opened.role) === "viewer" ? "viewer" : "editor";
@@ -1154,8 +1373,13 @@ async function connectCollab(roomId) {
           is_leader: c.role === "editor",
         }];
         c.isLeader = c.role === "editor";
+        if (c.adapter) c.adapter.setReadOnly(c.role !== "editor");
+        c.barText = isReconnect
+          ? `Reconnected · y-protocols WS (${c.role})`
+          : `Connected · y-protocols WS (${c.role})`;
         renderPresence();
         setStatus(`Realtime collab (${c.role})`);
+        await dispatchInitialSyncHandshake();
         return;
       }
     }
@@ -1175,13 +1399,19 @@ async function connectCollab(roomId) {
       },
     });
     if (joined && joined.status) {
+      reconnectCtrl.reset();
       c.mode = "http_relay";
+      c.connState = "connected";
       c.role = joined.role === "viewer" ? "viewer" : "editor";
+      if (c.adapter) c.adapter.setReadOnly(c.role !== "editor");
+      c.barText = isReconnect
+        ? `Reconnected · y-protocols HTTP Relay (${c.role})`
+        : `Connected · y-protocols HTTP Relay (${c.role})`;
       updateRoomPresenceFromStatus(joined.status);
       if (Array.isArray(joined.frames_base64)) {
         for (const b64 of joined.frames_base64) handleIncomingYFrame(base64ToBytes(b64));
       }
-      sendCollabBytes(encodeAwarenessFrame("")).catch(() => {});
+      await dispatchInitialSyncHandshake();
       c.pollTimer = setInterval(async () => {
         if (!host.isConnected() || c.mode !== "http_relay") return;
         try {
@@ -1197,8 +1427,11 @@ async function connectCollab(roomId) {
           if (polled && Array.isArray(polled.frames_base64)) {
             for (const b64 of polled.frames_base64) handleIncomingYFrame(base64ToBytes(b64));
           }
-        } catch (_) {
-          degradeToModeA("Mode A · Snapshot sync");
+        } catch (err) {
+          degradeToModeA("Relay interrupted · retrying...", {
+            scheduleReconnect: true,
+            closeCode: err && err.status === 403 ? 4403 : 1006,
+          });
         }
       }, 3000);
       setStatus(`Collab room active (${c.role})`);
@@ -1208,14 +1441,14 @@ async function connectCollab(roomId) {
     // Clean silent fallback to Mode A snapshot + three-way merge.
   }
 
-  degradeToModeA("Synced · Mode A");
+  degradeToModeA("Mode A · Snapshot sync", { scheduleReconnect: isReconnect });
 }
 
 host.onCollabEvent((eventName, params) => {
   // Align with host L2 IFRAME_RPC_COLLAB_EVENT ("collab_channel_event") + legacy per-type event names.
   if (eventName === "collab_channel_event") {
     if (params.type === "open") {
-      sendCollabBytes(encodeAwarenessFrame("")).catch(() => {});
+      dispatchInitialSyncHandshake().catch(() => {});
       return;
     }
     if (params.type === "frame") {
@@ -1231,7 +1464,12 @@ host.onCollabEvent((eventName, params) => {
       return;
     }
     if (params.type === "close" || params.type === "error") {
-      degradeToModeA(params.code === 4403 ? "Access revoked · Mode A" : "Mode A · Snapshot fallback");
+      const code = Number(params.code || 1006);
+      const isRevoked = code === 4403;
+      degradeToModeA(
+        isRevoked ? "Access revoked (4403) · Mode A" : "Connection dropped · reconnecting...",
+        { scheduleReconnect: !isRevoked, closeCode: code }
+      );
     }
     return;
   }
@@ -1244,13 +1482,95 @@ host.onCollabEvent((eventName, params) => {
     return;
   }
   if (eventName === "collab_channel_close" || eventName === "collab_channel_error") {
-    degradeToModeA("Mode A · Snapshot fallback");
+    const code = Number((params && params.code) || 1006);
+    degradeToModeA(code === 4403 ? "Access revoked (4403) · Mode A" : "Connection dropped · reconnecting...", {
+      scheduleReconnect: code !== 4403,
+      closeCode: code,
+    });
   }
 });
 
+// Initialize LexicalYjsMountAdapter (zero-dependency default; external MIT @lexical/yjs + yjs optional takeover).
+state.collab.adapter = new LexicalYjsMountAdapter({
+  container: els.canvas,
+  sendFrame: (bytes) => sendCollabBytes(bytes),
+  getMarkdown: () => serializeFdbDocMarkdown(state.doc),
+  onRemoteMarkdown: (md) => {
+    try {
+      const parsed = parseFdbDocMarkdown(md);
+      parsed.version = state.doc.version;
+      state.doc = parsed;
+      els.sourceEditor.value = md;
+      renderTOC();
+      if (state.collab.isLeader) scheduleLeaderMaterialize();
+    } catch (_) {}
+  },
+  onStatus: (msg) => {
+    setStatus(msg);
+    renderCollabBar();
+  },
+});
+
+if (els.btnCollabReconnect) {
+  els.btnCollabReconnect.addEventListener("click", () => reconnectCtrl.retryNow());
+}
+
+if (els.btnCollabMount) {
+  els.btnCollabMount.addEventListener("click", async () => {
+    const adapter = state.collab.adapter;
+    if (!adapter) return;
+    if (adapter.getEngineInfo().active) {
+      const md = adapter.exportMarkdown();
+      adapter.unmount();
+      try { state.doc = parseFdbDocMarkdown(md); } catch (_) {}
+      renderAll({ broadcast: false });
+      renderCollabBar();
+      setStatus("Switched to built-in block editor");
+      return;
+    }
+    try {
+      const res = await adapter.mount({
+        docId: state.doc.doc_id || "default",
+        roomId: state.collab.roomId,
+        role: state.collab.role,
+        initialMarkdown: serializeFdbDocMarkdown(state.doc),
+      });
+      renderCollabBar();
+      if (!res.mounted) setStatus(res.reason);
+    } catch (err) {
+      setStatus(`Adapter mount failed: ${err.message}`);
+    }
+  });
+}
+
+// Public host/build hook for mounting external MIT @lexical/yjs + yjs runtime without mutating ext-doc assets.
+window.__FDBASE_EXT_DOC_ADAPTERS__ = {
+  registerLexicalYjsFactory: (fn) => {
+    registerLexicalYjsFactory(fn);
+    renderCollabBar();
+  },
+  mountLexicalYjs: (opts) => state.collab.adapter.mount(opts || {
+    docId: state.doc.doc_id || "default",
+    roomId: state.collab.roomId,
+    role: state.collab.role,
+    initialMarkdown: serializeFdbDocMarkdown(state.doc),
+  }),
+  unmountLexicalYjs: () => {
+    state.collab.adapter.unmount();
+    renderAll({ broadcast: false });
+    renderCollabBar();
+  },
+  getEngineInfo: () => state.collab.adapter.getEngineInfo(),
+};
+
+state.collab.cursorPruneTimer = setInterval(renderPeerCursors, 10000);
+
 window.addEventListener("pagehide", () => {
   const c = state.collab;
+  reconnectCtrl.cancel();
   clearInterval(c.pollTimer);
+  clearInterval(c.cursorPruneTimer);
+  if (c.adapter) c.adapter.unmount();
   if (c.mode === "channel" && c.channelId && host.isConnected()) {
     host.closeCollabChannel(c.channelId).catch(() => {});
   }
