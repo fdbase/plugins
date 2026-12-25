@@ -1373,6 +1373,15 @@ func (r *Runtime) handleWebhookHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	if len(inbounds) == 0 {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":    true,
+			"count": 0,
+		})
+		return
+	}
+
 	deliveryID := strings.TrimSpace(req.Header.Get(HeaderFDBaseDeliveryID))
 	if deliveryID != "" && !r.reserveDeliveryID(deliveryID, time.Now().UTC()) {
 		w.Header().Set("Content-Type", "application/json")

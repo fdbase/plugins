@@ -10,7 +10,7 @@
 
 ## 2. Layout
 - `internal/channelkit/`: Shared `ext/wire` v2 single-channel runtime & CLI library (zero provider bundling).
-- `channel-{slack,telegram,dingtalk,wechat-clawbot,discord,whatsapp-cloud,teams,feishu,wecom,email}/`: 10 standalone IM & enterprise email channel sidecars over `fdbase.ext/v2` + `/api/v1/ext/wire/ws` (one integration = one plugin; `cmd/fdbase-channel-plugin/` is a zero-provider deprecation shim pending workflow cleanup).
+- `channel-{slack,telegram,dingtalk,wechat-clawbot,discord,whatsapp-cloud,teams,feishu,wecom,email}/`: 10 standalone IM & enterprise email channel sidecars over `fdbase.ext/v2` + `/api/v1/ext/wire/ws` (one integration = one plugin).
 - `ext-conn-{feishu-docs,feishu-drive,feishu-bitable,gdrive,notion,confluence,m365}/`: 7 KB, Cloud Drive & Bitable connectors (`cap.kb.connector/v1`).
 - `ext-office-{preview,tools,wopi,wps,yozo}/`: 5 Office sidecars (PDF preview, offline OOXML tools, WOPI, WPS WebOffice, Yozo DCS).
 - `ext-pm/`: Project Management sidecar (`app_pm` isolated schema, embedded `web/` UI, `cap.wire.ontology_provider/v1`, boards/cycles/milestones/Gantt/HITL).
@@ -37,7 +37,7 @@ for m in */fdbase-extension.json; do fdbase-conformance manifest "$m"; done
 ## 4. Release
 ```bash
 bash scripts/package-tier2.sh --plugins all --targets linux/amd64,linux/arm64,darwin/arm64 --version 0.10.0
-git tag -a v<semver> -m "Release v<semver>" && git push origin v<semver>                           # Full 40-sidecar .fdbpkg + 34 OCI release (incl. Tier D ext-dify-runtime)
+git tag -a v<semver> -m "Release v<semver>" && git push origin v<semver>                           # Full 45-sidecar .fdbpkg + 45 OCI release (incl. Tier D ext-dify-runtime)
 git tag -a <plugin-slug>/v<semver> -m "Release <plugin-slug>/v<semver>" && git push origin <plugin-slug>/v<semver>  # Single plugin (e.g. channel-dingtalk/v0.10.0, channel-feishu/v0.10.0, ext-pm/v0.10.0, ext-external-portal/v0.10.0, ext-approval-flow/v0.10.0, ext-local-asr/v0.10.0, ext-webhook-ingest/v0.10.0, ext-dify-runtime/v0.1.0)
 ```
 Tier 3 / Tier D OCI publishes to `ghcr.io/fdbase/{channel-slack,channel-telegram,channel-dingtalk,channel-wechat-clawbot,channel-discord,channel-whatsapp-cloud,channel-teams,channel-feishu,channel-wecom,channel-email,ext-conn-feishu-docs,ext-conn-feishu-drive,ext-conn-feishu-bitable,ext-conn-gdrive,ext-conn-notion,ext-conn-confluence,ext-conn-m365,ext-office-preview,ext-office-tools,ext-office-wopi,ext-office-wps,ext-office-yozo,ext-pm,ext-conn-github,ext-conn-linear,ext-conn-jira,ext-conn-feishu-project,ext-external-portal,ext-matrix-extractor,ext-ambient-capture,ext-atomic-handover,ext-ceo-cockpit,ext-scenario-sandbox,ext-approval-flow,ext-ai-exam-bench,ext-ai-ledger,ext-erp-sync,ext-tencent-meeting,ext-webhook-ingest,ext-dify-runtime}` with provenance + SBOM (`workflow_dispatch` supported).

@@ -13,13 +13,13 @@ RUN go mod download
 
 COPY . .
 
-# Generic parameterized builder (used by runtime and runtime-plugin targets)
+# Generic parameterized builder (used by runtime-plugin target)
 FROM builder-base AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 ARG VERSION=0.9.0
-ARG PLUGIN_PKG=./cmd/fdbase-channel-plugin
-ARG PLUGIN_BIN=fdbase-channel-plugin
+ARG PLUGIN_PKG=./channel-slack
+ARG PLUGIN_BIN=fdbase-plugin
 
 RUN mkdir -p /out && \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
@@ -39,17 +39,6 @@ COPY --from=builder /out/fdbase-plugin /usr/local/bin/fdbase-plugin
 
 USER 10002:10002
 ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
-
-FROM scratch AS runtime
-LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
-      org.opencontainers.image.licenses="Apache-2.0" \
-      org.opencontainers.image.description="FDBase official Tier C channel sidecar plugin (UID 10002)"
-
-COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=builder /out/fdbase-channel-plugin /usr/local/bin/fdbase-channel-plugin
-
-USER 10002:10002
-ENTRYPOINT ["/usr/local/bin/fdbase-channel-plugin"]
 
 # ==============================================================================
 # Dedicated multi-arch targets for Office Suite & M365 sidecar plugins

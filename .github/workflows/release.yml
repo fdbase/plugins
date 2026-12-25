@@ -86,11 +86,47 @@ jobs:
           owner = os.environ.get("GITHUB_REPOSITORY_OWNER", "fdbase").lower()
 
           all_oci = {
-              "channel-plugin": {
-                  "image": "channel-plugin",
-                  "pkg": "./cmd/fdbase-channel-plugin",
-                  "bin": "fdbase-channel-plugin",
-                  "target": "runtime",
+              "channel-slack": {
+                  "image": "channel-slack",
+                  "pkg": "./channel-slack",
+                  "bin": "channel-slack",
+                  "target": "channel-slack",
+              },
+              "channel-telegram": {
+                  "image": "channel-telegram",
+                  "pkg": "./channel-telegram",
+                  "bin": "channel-telegram",
+                  "target": "channel-telegram",
+              },
+              "channel-dingtalk": {
+                  "image": "channel-dingtalk",
+                  "pkg": "./channel-dingtalk",
+                  "bin": "channel-dingtalk",
+                  "target": "channel-dingtalk",
+              },
+              "channel-wechat-clawbot": {
+                  "image": "channel-wechat-clawbot",
+                  "pkg": "./channel-wechat-clawbot",
+                  "bin": "channel-wechat-clawbot",
+                  "target": "channel-wechat-clawbot",
+              },
+              "channel-discord": {
+                  "image": "channel-discord",
+                  "pkg": "./channel-discord",
+                  "bin": "channel-discord",
+                  "target": "channel-discord",
+              },
+              "channel-whatsapp-cloud": {
+                  "image": "channel-whatsapp-cloud",
+                  "pkg": "./channel-whatsapp-cloud",
+                  "bin": "channel-whatsapp-cloud",
+                  "target": "channel-whatsapp-cloud",
+              },
+              "channel-teams": {
+                  "image": "channel-teams",
+                  "pkg": "./channel-teams",
+                  "bin": "channel-teams",
+                  "target": "channel-teams",
               },
               "ext-conn-feishu-docs": {
                   "image": "ext-conn-feishu-docs",
@@ -361,7 +397,7 @@ jobs:
               seen = set()
               oci_list = []
               for slug in selected:
-                  key = slug if slug in all_oci else ("channel-plugin" if slug.startswith("channel-") else slug)
+                  key = slug
                   if key in all_oci and all_oci[key]["image"] not in seen:
                       seen.add(all_oci[key]["image"])
                       oci_list.append(all_oci[key])

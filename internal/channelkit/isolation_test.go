@@ -141,26 +141,9 @@ func TestChannelPlugins_OneIntegrationOnePlugin_And_WireV2Only(t *testing.T) {
 		}
 	}
 
-	// 3. Verify cmd/fdbase-channel-plugin deprecation shim bundles zero channel providers.
+	// 3. Verify retired 7-in-1 cmd/fdbase-channel-plugin directory has been removed.
 	shimDir := filepath.Join(repoRoot, "cmd", "fdbase-channel-plugin")
-	shimEntries, err := os.ReadDir(shimDir)
-	if err != nil {
-		t.Fatalf("readdir cmd/fdbase-channel-plugin: %v", err)
-	}
-	for _, entry := range shimEntries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
-			continue
-		}
-		full := filepath.Join(shimDir, entry.Name())
-		pf, err := parser.ParseFile(fset, full, nil, parser.ImportsOnly)
-		if err != nil {
-			t.Fatalf("parse shim %s: %v", full, err)
-		}
-		for _, imp := range pf.Imports {
-			impPath := strings.Trim(imp.Path.Value, `"`)
-			if strings.Contains(impPath, "fdbase/plugins") {
-				t.Errorf("cmd/fdbase-channel-plugin/%s must not bundle internal or channel packages: %s", entry.Name(), impPath)
-			}
-		}
+	if _, err := os.Stat(shimDir); !os.IsNotExist(err) {
+		t.Errorf("retired cmd/fdbase-channel-plugin directory must not exist (stat err=%v)", err)
 	}
 }

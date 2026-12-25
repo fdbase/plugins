@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"flag"
 	"io"
 	"math"
 	"net"
@@ -23,6 +24,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
+	"github.com/fdbase/plugins/internal/wireenv"
 )
 
 type stubAdapter struct {
@@ -502,5 +504,99 @@ func TestSecurityHelpers_And_CLI(t *testing.T) {
 	}, []string{"--version"}, &stdout, &stderr)
 	if code != 0 || strings.TrimSpace(stdout.String()) != "channel-stub 0.10.0-test" {
 		t.Fatalf("RunCLI --version: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestResolveCLIWireTarget_RespectsReverseWSOverride(t *testing.T) {
+	t.Run("FDBASE_WIRE_SOCKET alone selects unix_socket", func(t *testing.T) {
+		t.Setenv(wireenv.EnvWireSocket, "/tmp/fdbase-host.sock")
+		t.Setenv(wireenv.EnvWireTransport, "")
+		t.Setenv(wireenv.EnvWireURL, "")
+		t.Setenv(wireenv.EnvWireEndpoint, "")
+
+		fs := flag.NewFlagSet("channel-test", flag.ContinueOnError)
+		wf := wireenv.RegisterFlags(fs, wireenv.TransportReverseWS)
+		if err := fs.Parse(nil); err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		_, sock := resolveCLIWireTarget(fs, wf.Resolve(), "", "", os.Getenv)
+		if sock != "/tmp/fdbase-host.sock" {
+			t.Fatalf("expected UDS socket /tmp/fdbase-host.sock, got %q", sock)
+		}
+	})
+
+	t.Run("explicit --transport reverse_ws ignores FDBASE_WIRE_SOCKET", func(t *testing.T) {
+		t.Setenv(wireenv.EnvWireSocket, "/tmp/fdbase-host.sock")
+		t.Setenv(wireenv.EnvWireTransport, "")
+		t.Setenv(wireenv.EnvWireURL, "")
+		t.Setenv(wireenv.EnvWireEndpoint, "")
+
+		fs := flag.NewFlagSet("channel-test", flag.ContinueOnError)
+		wf := wireenv.RegisterFlags(fs, wireenv.TransportReverseWS)
+		if err := fs.Parse([]string{"--transport", "reverse_ws", "--endpoint", "ws://127.0.0.1:8080/api/v1/ext/wire/ws"}); err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		ep, sock := resolveCLIWireTarget(fs, wf.Resolve(), "http://127.0.0.1:9999", "", os.Getenv)
+		if sock != "" {
+			t.Fatalf("expected empty UDS socket when --transport=reverse_ws, got %q", sock)
+		}
+		if ep != "ws://127.0.0.1:8080/api/v1/ext/wire/ws" {
+			t.Fatalf("expected explicit --endpoint to win over --server-url, got %q", ep)
+		}
+	})
+
+	t.Run("explicit --uds-socket still wins when passed", func(t *testing.T) {
+		t.Setenv(wireenv.EnvWireSocket, "")
+		t.Setenv(wireenv.EnvWireTransport, "reverse_ws")
+
+		fs := flag.NewFlagSet("channel-test", flag.ContinueOnError)
+		wf := wireenv.RegisterFlags(fs, wireenv.TransportReverseWS)
+		if err := fs.Parse(nil); err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		_, sock := resolveCLIWireTarget(fs, wf.Resolve(), "", "/tmp/explicit.sock", os.Getenv)
+		if sock != "/tmp/explicit.sock" {
+			t.Fatalf("expected explicit --uds-socket /tmp/explicit.sock, got %q", sock)
+		}
+	})
+}
+
+type emptyBatchStubAdapter struct {
+	*stubAdapter
+}
+
+func (e *emptyBatchStubAdapter) ParseWebhookBatch(_ map[string]string, _ []byte) ([]InboundParams, error) {
+	return nil, nil
+}
+
+func TestHandleWebhookHTTP_EmptyBatchReturnsZeroCount(t *testing.T) {
+	adp := &emptyBatchStubAdapter{
+		stubAdapter: &stubAdapter{
+			key:       "empty",
+			slug:      "channel-empty",
+			driver:    "empty",
+			hasSecret: true,
+		},
+	}
+	rt, err := NewRuntime(RuntimeConfig{
+		Version:  "0.10.0-test",
+		Adapter:  adp,
+		Endpoint: "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/webhook", strings.NewReader(`{"entry":[]}`))
+	rt.WebhookHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for empty webhook batch, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if resp["ok"] != true || resp["count"] != float64(0) {
+		t.Fatalf("unexpected response body: %v", resp)
 	}
 }
