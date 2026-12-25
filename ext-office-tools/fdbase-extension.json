@@ -2,14 +2,14 @@
   "schemaVersion": "fdbase.ext/v2",
   "id": "fdbase.ext-office-tools",
   "slug": "ext-office-tools",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "name": {
     "en": "Office Tools",
     "zh-CN": "Office 文档工具集"
   },
   "description": {
-    "en": "Offline OOXML template inspection, Word template filling, Excel report rendering, and PowerPoint deck generation for AI Agents.",
-    "zh-CN": "纯离线 OOXML 模板变量提取、Word 模板套打、Excel 报表渲染与 PowerPoint 演示文稿生成工具集。"
+    "en": "Offline bidirectional OOXML & PDF engine for FDBase AI Agents: 90/10 fidelity triage, Word/PowerPoint corporate master injection, excelize-backed Excel rendering & fdb.docir/v2 workbook IR extraction, and safe Typst PDF publishing.",
+    "zh-CN": "纯离线双向 Office 与 PDF 转换引擎：提供 90/10 保真分诊探针、Word/PPT 企业母版注入、基于 excelize 的 Excel 模板渲染与 fdb.docir/v2 工作簿 IR 抽取，以及安全 Typst 出版级 PDF 桥接。"
   },
   "license": "Apache-2.0",
   "runtime": {
@@ -52,21 +52,56 @@
         "maximum": 500,
         "title": "Max Compression Ratio",
         "description": "Zip-Bomb guardrail rejecting entries whose uncompressed-to-compressed ratio exceeds this threshold."
+      },
+      "typst_bin": {
+        "type": "string",
+        "default": "",
+        "title": "Typst CLI Binary Path",
+        "description": "Optional explicit path to the Apache-2.0 Typst CLI binary (auto-detected via PATH when empty)."
+      },
+      "typst_font_dir": {
+        "type": "string",
+        "default": "",
+        "title": "Typst Font Directory",
+        "description": "Optional CJK/corporate font directory passed to Typst via --font-path."
+      },
+      "typst_timeout_sec": {
+        "type": "integer",
+        "default": 15,
+        "minimum": 1,
+        "maximum": 120,
+        "title": "Typst Compile Timeout (Seconds)",
+        "description": "Maximum wall-clock timeout per Typst PDF compilation."
       }
     }
   },
   "provides": [
     "cap.office.tools/v1",
+    "cap.office.converter/v2",
     "tool.office.inspect_template",
+    "tool.office.inspect_fidelity",
     "tool.office.fill_docx_template",
     "tool.office.render_xlsx_report",
-    "tool.office.build_pptx"
+    "tool.office.extract_workbook_ir",
+    "tool.office.build_pptx",
+    "tool.office.fill_pptx_template",
+    "tool.office.render_pdf_typst"
   ],
   "tools": [
     {
       "name": "office.inspect_template",
       "title": "Inspect Office Template",
-      "description": "Extract deduplicated {{var}} and {{#rows}}...{{/rows}} placeholders from .docx, .xlsx, or .pptx templates.",
+      "description": "Extract deduplicated {{var}}, {{#rows}}...{{/rows}}, {{#if flag}}, and {{{slot}}} placeholders from .docx, .xlsx, or .pptx templates.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "office.inspect_fidelity",
+      "title": "Inspect Office Fidelity (90/10 Triage)",
+      "description": "Deterministically detect VBA macros, digital signatures, ActiveX/OLE embeddings, SmartArt/DrawingML complexity, and high merged-cell/formula density to recommend wash_and_live vs wopi_fallback.",
       "risk_level": "L0",
       "read_only": true,
       "required_scopes": [
@@ -76,7 +111,7 @@
     {
       "name": "office.fill_docx_template",
       "title": "Fill Word (.docx) Template",
-      "description": "Fill .docx templates (body, headers, footers, and repeating table rows) while preserving styles and formatting.",
+      "description": "Fill .docx corporate master templates (body, headers, footers, repeating table rows, {{#if flag}} conditional blocks, and structured paragraph/list/callout blocks inheriting styles.xml).",
       "risk_level": "L1",
       "read_only": false,
       "required_scopes": [
@@ -85,8 +120,8 @@
     },
     {
       "name": "office.render_xlsx_report",
-      "title": "Render Excel (.xlsx) Report",
-      "description": "Generate multi-sheet OOXML .xlsx spreadsheets with bold headers, frozen header rows, numbers, text, and formulas.",
+      "title": "Render Excel (.xlsx) Report or Template",
+      "description": "Generate or template-fill multi-sheet OOXML .xlsx workbooks via excelize/v2 with preserved master styles, typed values, custom number formats, formulas, merged cells, and frozen headers.",
       "risk_level": "L1",
       "read_only": false,
       "required_scopes": [
@@ -94,9 +129,39 @@
       ]
     },
     {
+      "name": "office.extract_workbook_ir",
+      "title": "Extract Excel (.xlsx) Workbook IR",
+      "description": "Extract .xlsx workbooks into the fdb.docir/v2 Workbook JSON envelope with sheets, freeze panes, merges, typed cells, formulas, cached values, and number formats.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
       "name": "office.build_pptx",
       "title": "Build PowerPoint (.pptx) Deck",
       "description": "Generate OOXML .pptx slide decks with a cover slide, bullet-point content slides, and speaker notes.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "office.fill_pptx_template",
+      "title": "Fill PowerPoint (.pptx) Master Template",
+      "description": "Replace {{placeholder}} tokens across slides/notes in a corporate .pptx master template and append semantic card slides reusing the master's theme and slideLayouts.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "office.render_pdf_typst",
+      "title": "Render Publication PDF via Safe Typst Bridge",
+      "description": "Deterministically transpile Markdown or fdb.docir/v2 Document IR into injection-hardened Typst source and compile to PDF when Typst CLI is available (graceful source fallback otherwise).",
       "risk_level": "L1",
       "read_only": false,
       "required_scopes": [

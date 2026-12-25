@@ -1,0 +1,205 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-scenario-sandbox",
+  "slug": "ext-scenario-sandbox",
+  "version": "1.0.0",
+  "name": {
+    "en": "Business Scenario Sandbox",
+    "zh-CN": "经营模拟沙盘"
+  },
+  "description": {
+    "en": "Run exact integer-cent what-if simulations before making pricing, discount, freight, FX, hiring, payment-term, or inventory decisions, with 12-week rolling cash-flow stress testing, break-even analysis, sensitivity ranking, and side-by-side plan comparison.",
+    "zh-CN": "在调价、打折、海运涨价、汇率波动、扩招加人、拉长账期或大额备货之前先做一轮沙盘推演，使用纯整数分精确测算预计净利、盈亏平衡线、未来 12 周滚动现金流与断流风险，支持多方案横向对比与一键导出决策简报。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "unix_socket",
+    "healthcheck": "/healthz"
+  },
+  "storage": {
+    "pgIsolation": "app_schema",
+    "schemaName": "app_scenario_sandbox",
+    "migrationsDir": "./migrations"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "default_currency": {
+        "type": "string",
+        "enum": [
+          "CNY",
+          "USD",
+          "EUR",
+          "GBP",
+          "HKD",
+          "JPY"
+        ],
+        "default": "CNY",
+        "title": "默认结算币种",
+        "description": "沙盘推演与简报展示使用的默认结算币种，例如 CNY、USD、EUR。"
+      },
+      "healthy_margin_bps": {
+        "type": "integer",
+        "default": 1200,
+        "minimum": 0,
+        "maximum": 10000,
+        "title": "稳健净利率门槛（万分比）",
+        "description": "预计净利率达到或超过该门槛且现金流安全时判定为「稳健可干」。例如 1200 表示 12.00%。"
+      },
+      "caution_margin_bps": {
+        "type": "integer",
+        "default": 500,
+        "minimum": 0,
+        "maximum": 10000,
+        "title": "谨慎微调净利率底线（万分比）",
+        "description": "预计净利率低于稳健门槛但高于 0 时提示「谨慎微调」，低于此底线将重点提醒利润过薄风险。例如 500 表示 5.00%。"
+      },
+      "min_cash_buffer_weeks": {
+        "type": "integer",
+        "default": 4,
+        "minimum": 1,
+        "maximum": 26,
+        "title": "最低安全现金垫周数",
+        "description": "12 周预测期内最低现金槽位低于该周数对应的固定开销时发出现金垫偏薄提醒，默认 4 周。"
+      },
+      "max_snapshots": {
+        "type": "integer",
+        "default": 300,
+        "minimum": 20,
+        "maximum": 5000,
+        "title": "历史方案快照保留上限",
+        "description": "工作区保留的命名模拟快照上限，默认 300 条。"
+      }
+    }
+  },
+  "provides": [
+    "cap.scenario.sandbox/v1",
+    "http.invoke",
+    "http.assets",
+    "fdb.tool.provider",
+    "tool.sandbox.create_baseline",
+    "tool.sandbox.simulate",
+    "tool.sandbox.compare_scenarios",
+    "tool.sandbox.cashflow_stress",
+    "tool.sandbox.sensitivity_grid",
+    "tool.sandbox.export_brief"
+  ],
+  "tools": [
+    {
+      "name": "sandbox.create_baseline",
+      "title": "创建或保存经营基线",
+      "description": "录入企业月度或季度营收、单位成本、海运物流、退货返点、固定开销、外币敞口、应收应付账期、账面现金与授信额度，保存为可复用的沙盘推演基线。",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "sandbox.simulate",
+      "title": "经营方案沙盘推演",
+      "description": "在指定经营基线上叠加调价、销量变化、原材料涨跌、运费波动、汇率变动、固定费用增减、回款账期变化与备货投入，按纯整数分测算净利、盈亏平衡线、12 周现金流和风险结论，可选保存不可变快照。",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "sandbox.compare_scenarios",
+      "title": "多方案横向对比与优选",
+      "description": "同时对比 2 至 5 个经营方案的净利差额、净利率变化、最低现金槽位与盈亏平衡线变化，自动按风险收益比排序并给出推荐方案。",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "sandbox.cashflow_stress",
+      "title": "12 周现金流抗压测试",
+      "description": "针对回款拉长、集中备货、销量腰斩或运费暴涨等极端冲击，逐周输出 12 周收支、期末现金、最低现金槽位、断流预警周与授信穿底预警。",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "sandbox.sensitivity_grid",
+      "title": "核心经营杠杆敏感度分析",
+      "description": "逐项测算调价、销量、原材料成本、运费、汇率、账期与固定费用单因子波动对净利和最低现金的影响，排序找出最影响赚钱的关键杠杆，并输出价量二维盈亏矩阵。",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "sandbox.export_brief",
+      "title": "导出经营沙盘决策简报",
+      "description": "将基线与多个备选方案的推演结论汇总为大白话 Markdown 决策简报或可导入表格的 CSV 清单，方便直接发给合伙人与财务复核。",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    }
+  ],
+  "declaredScopes": [
+    "space:read",
+    "space:write"
+  ],
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": []
+  },
+  "uiSlots": [
+    {
+      "id": "scenario-sandbox-nav",
+      "slot": "nav.workspace",
+      "title": {
+        "en": "Scenario Sandbox",
+        "zh-CN": "经营模拟沙盘"
+      },
+      "icon": "sliders-horizontal",
+      "path": "/apps/ext-scenario-sandbox",
+      "order": 50,
+      "required_role": "member",
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "id": "scenario-sandbox-workspace",
+      "slot": "view.route",
+      "title": {
+        "en": "Business Scenario Sandbox",
+        "zh-CN": "经营模拟沙盘"
+      },
+      "icon": "sliders-horizontal",
+      "path": "/apps/ext-scenario-sandbox",
+      "entry": "/apps/ext-scenario-sandbox/index.html",
+      "order": 50,
+      "required_role": "member",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "summary_card",
+        "api_base": "/api/v1/ext/routes/ext-scenario-sandbox",
+        "static_base": "/apps/ext-scenario-sandbox"
+      }
+    }
+  ]
+}

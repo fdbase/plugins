@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fdbase-ext-local-asr"
+version = "0.9.0"
+description = "FDBase official ext/wire v2 local ASR, 192d CAM++ diarization, 0.1s zero-GPU reprocess, and glossary evolution plugin"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+# Core inference engine `local-asr` (`local_asr.service` / `local_asr.backends`)
+# is distributed separately from PyPI; install it alongside this plugin via
+# `pip install -e ./local-asr` (or an internal wheel/VCS URL).
+gpu = [
+    "numpy>=1.26",
+    "pypinyin>=0.51",
+    "soundfile>=0.12",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+fdbase-ext-local-asr = "ext_local_asr.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ext_local_asr*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

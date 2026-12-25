@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>经营模拟沙盘 · FDBase</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="sb-shell">
+    <header class="sb-header">
+      <div class="sb-header-left">
+        <h1 class="sb-title">经营模拟沙盘</h1>
+        <label class="sr-only" for="baseline-select">选择经营基线</label>
+        <select id="baseline-select" class="sb-select" aria-label="选择经营基线">
+          <option value="">暂无经营基线</option>
+        </select>
+      </div>
+      <nav class="sb-tabs" role="tablist" aria-label="沙盘视图">
+        <button class="sb-tab is-active" role="tab" data-view="simulate" aria-selected="true">推演工作台</button>
+        <button class="sb-tab" role="tab" data-view="cashflow" aria-selected="false">12 周现金流</button>
+        <button class="sb-tab" role="tab" data-view="compare" aria-selected="false">多方案对比</button>
+        <button class="sb-tab" role="tab" data-view="sensitivity" aria-selected="false">敏感度与设置</button>
+      </nav>
+      <div class="sb-header-right">
+        <button id="btn-demo" class="sb-btn" type="button">载入示例企业</button>
+        <button id="btn-new-baseline" class="sb-btn sb-btn-primary" type="button">新建经营基线</button>
+      </div>
+    </header>
+
+    <div id="status-banner" class="sb-banner is-hidden" role="status" aria-live="polite"></div>
+
+    <main id="view-root" class="sb-main" tabindex="-1"></main>
+
+    <!-- L0 <= 4 core fields Baseline Entry Dialog (Progressive Disclosure) -->
+    <dialog id="modal-baseline" class="sb-dialog" aria-labelledby="modal-baseline-title">
+      <form id="form-baseline" method="dialog" class="sb-form">
+        <div class="sb-dialog-head">
+          <h2 id="modal-baseline-title">新建经营基线</h2>
+          <button type="button" class="sb-icon-btn" data-close-dialog="modal-baseline" aria-label="关闭">×</button>
+        </div>
+        <div class="sb-l0-fields">
+          <div class="sb-field-row">
+            <label class="sb-field">
+              <span>基线名称</span>
+              <input name="name" type="text" required placeholder="例如：2026Q2 主力产线月度基线" autocomplete="off">
+            </label>
+            <label class="sb-field">
+              <span>当前营收（元）</span>
+              <input name="revenue" type="text" inputmode="decimal" required placeholder="例如：1200000.00" autocomplete="off">
+            </label>
+          </div>
+          <div class="sb-field-row">
+            <label class="sb-field">
+              <span>采购与制造成本（元）</span>
+              <input name="unit_cost" type="text" inputmode="decimal" required placeholder="例如：720000.00" autocomplete="off">
+            </label>
+            <label class="sb-field">
+              <span>账面可用现金（元）</span>
+              <input name="starting_cash" type="text" inputmode="decimal" required placeholder="例如：350000.00" autocomplete="off">
+            </label>
+          </div>
+        </div>
+
+        <details class="l2-disclosure">
+          <summary>展开填写运费、固定开销、外币敞口、账期与授信（选填）</summary>
+          <div class="sb-l2-body">
+            <div class="sb-field-row">
+              <label class="sb-field">
+                <span>公司或业务线名称</span>
+                <input name="company_name" type="text" placeholder="例如：华东精工制造有限公司">
+              </label>
+              <label class="sb-field">
+                <span>核算周期</span>
+                <select name="period_type">
+                  <option value="monthly">按月核算</option>
+                  <option value="quarterly">按季核算</option>
+                </select>
+              </label>
+              <label class="sb-field">
+                <span>结算币种</span>
+                <select name="currency">
+                  <option value="CNY">CNY 人民币</option>
+                  <option value="USD">USD 美元</option>
+                  <option value="EUR">EUR 欧元</option>
+                  <option value="GBP">GBP 英镑</option>
+                  <option value="HKD">HKD 港币</option>
+                </select>
+              </label>
+            </div>
+            <div class="sb-field-row">
+              <label class="sb-field">
+                <span>周期销量件数</span>
+                <input name="volume_units" type="number" min="0" value="1000">
+              </label>
+              <label class="sb-field">
+                <span>海运与物流费（元）</span>
+                <input name="freight_cost" type="text" inputmode="decimal" placeholder="0.00">
+              </label>
+              <label class="sb-field">
+                <span>退货与客户返点（元）</span>
+                <input name="returns_rebates" type="text" inputmode="decimal" placeholder="0.00">
+              </label>
+            </div>
+            <div class="sb-field-row">
+              <label class="sb-field">
+                <span>固定开销含房租工资（元）</span>
+                <input name="fixed_overhead" type="text" inputmode="decimal" placeholder="例如：180000.00">
+              </label>
+              <label class="sb-field">
+                <span>外币结算敞口（元）</span>
+                <input name="fx_exposure" type="text" inputmode="decimal" placeholder="0.00">
+              </label>
+              <label class="sb-field">
+                <span>银行可用授信（元）</span>
+                <input name="credit_limit" type="text" inputmode="decimal" placeholder="0.00">
+              </label>
+            </div>
+            <div class="sb-field-row">
+              <label class="sb-field">
+                <span>客户应收账期（天）</span>
+                <input name="ar_days" type="number" min="0" max="365" value="30">
+              </label>
+              <label class="sb-field">
+                <span>供应商应付账期（天）</span>
+                <input name="ap_days" type="number" min="0" max="365" value="30">
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <div class="sb-dialog-foot">
+          <button type="button" class="sb-btn" data-close-dialog="modal-baseline">取消</button>
+          <button type="submit" class="sb-btn sb-btn-primary">保存并进入推演</button>
+        </div>
+      </form>
+    </dialog>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,117 @@
+{
+  "schemaVersion": "fdbase.ext/v1",
+  "id": "fdbase.channel-feishu",
+  "slug": "channel-feishu",
+  "version": "0.9.0",
+  "name": {
+    "en": "Feishu / Lark",
+    "zh-CN": "飞书"
+  },
+  "description": {
+    "en": "Chat with FDBase AI, send interactive approval cards, and receive button callbacks inside Feishu and Lark.",
+    "zh-CN": "在飞书与 Lark 中直接向 AI 提问、发送交互审批卡片并回传审批按钮动作。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/channels/channel-feishu/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "app_id",
+      "app_secret"
+    ],
+    "properties": {
+      "app_id": {
+        "type": "string",
+        "title": "Feishu App ID",
+        "description": "Feishu/Lark enterprise self-built application App ID (cli_xxx)."
+      },
+      "app_secret": {
+        "type": "string",
+        "title": "Feishu App Secret",
+        "description": "Feishu/Lark enterprise application App Secret managed by the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "verification_token": {
+        "type": "string",
+        "title": "Event Verification Token",
+        "description": "Optional Feishu Event Subscription Verification Token for webhook payload verification.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "encrypt_key": {
+        "type": "string",
+        "title": "Callback Encrypt Key",
+        "description": "Feishu Event Subscription Encrypt Key used for X-Lark-Signature SHA256 verification and AES-256-CBC event decryption.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "api_base_url": {
+        "type": "string",
+        "default": "https://open.feishu.cn/open-apis",
+        "title": "OpenAPI Base URL",
+        "description": "Feishu (https://open.feishu.cn/open-apis) or Lark (https://open.larksuite.com/open-apis) OpenAPI endpoint."
+      },
+      "default_receive_id": {
+        "type": "string",
+        "title": "Default Receive ID",
+        "description": "Fallback chat_id (oc_...), open_id (ou_...), union_id (on_...), or email when target is omitted."
+      },
+      "pwa_base_url": {
+        "type": "string",
+        "format": "uri",
+        "title": "FDBase Mobile PWA Base URL",
+        "description": "Base URL used for fallback approval links in Interactive Card footers."
+      },
+      "dry_run": {
+        "type": "boolean",
+        "default": false,
+        "title": "Dry-Run Mode",
+        "description": "When true, renders Feishu Interactive Cards and returns synthetic receipts without calling external APIs."
+      }
+    }
+  },
+  "contributes": {
+    "channels": [
+      {
+        "driver": "feishu",
+        "supportsCards": true,
+        "supportsButtons": true,
+        "maxCallbackTokenBytes": 32,
+        "unofficial": false
+      }
+    ]
+  },
+  "events": {
+    "subscribes": [
+      "approval.created",
+      "approval.decided",
+      "conv.message.created"
+    ],
+    "emits": [
+      "ext.channel-feishu.message.received",
+      "ext.channel-feishu.card.action"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "channel:send",
+      "channel:receive",
+      "approval:decide",
+      "conv:write"
+    ],
+    "egressDomains": [
+      "open.feishu.cn",
+      "open.larksuite.com"
+    ]
+  }
+}
