@@ -39,6 +39,22 @@ const (
 	maxWebhookBodyBytes = 2 << 20 // 2 MiB
 )
 
+var (
+	// ErrWebhookUnauthorized indicates a missing/unconfigured webhook secret or invalid signature.
+	ErrWebhookUnauthorized = errors.New("webhook unauthorized")
+	// ErrWebhookBadRequest indicates malformed query/body/base64/ciphertext input.
+	ErrWebhookBadRequest = errors.New("webhook bad request")
+)
+
+// WebhookPushResult summarizes a verified, decrypted, deduplicated POST webhook push.
+type WebhookPushResult struct {
+	Event     string
+	TraceID   string
+	Duplicate bool
+	Supported bool
+	AckBody   string
+}
+
 // IsSupportedWebhookEvent reports whether event is one of the 4 official events handled by Mode 1.
 func IsSupportedWebhookEvent(event string) bool {
 	switch strings.TrimSpace(event) {
@@ -264,32 +280,75 @@ func (h *WebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *WebhookHandler) extractSigParams(r *http.Request) (timestamp, nonce, signature string) {
-	timestamp = strings.TrimSpace(r.Header.Get("timestamp"))
+func lookupMapCI(m map[string]string, key string) string {
+	if len(m) == 0 {
+		return ""
+	}
+	if v, ok := m[key]; ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	for k, v := range m {
+		if strings.EqualFold(strings.TrimSpace(k), key) && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func extractSigParamsFromMaps(query, headers map[string]string, fallbackTimestamp string) (timestamp, nonce, signature string) {
+	timestamp = lookupMapCI(headers, "timestamp")
 	if timestamp == "" {
-		timestamp = strings.TrimSpace(r.URL.Query().Get("timestamp"))
+		timestamp = lookupMapCI(query, "timestamp")
 	}
-	nonce = strings.TrimSpace(r.Header.Get("nonce"))
+	if timestamp == "" {
+		timestamp = strings.TrimSpace(fallbackTimestamp)
+	}
+	nonce = lookupMapCI(headers, "nonce")
 	if nonce == "" {
-		nonce = strings.TrimSpace(r.URL.Query().Get("nonce"))
+		nonce = lookupMapCI(query, "nonce")
 	}
-	signature = strings.TrimSpace(r.Header.Get("signature"))
+	signature = lookupMapCI(headers, "signature")
 	if signature == "" {
-		signature = strings.TrimSpace(r.URL.Query().Get("signature"))
+		signature = lookupMapCI(query, "signature")
 	}
 	return timestamp, nonce, signature
 }
 
-func (h *WebhookHandler) handleChallenge(w http.ResponseWriter, r *http.Request) {
-	checkStr := r.URL.Query().Get("check_str")
-	if strings.TrimSpace(checkStr) == "" {
-		http.Error(w, "missing check_str", http.StatusBadRequest)
-		return
+func httpMapsFromRequest(r *http.Request) (query, headers map[string]string) {
+	rawQuery := r.URL.Query()
+	query = make(map[string]string, len(rawQuery))
+	for k, vals := range rawQuery {
+		if len(vals) > 0 {
+			query[k] = vals[0]
+		}
 	}
-	ts, nonce, sig := h.extractSigParams(r)
-	if !VerifyWebhookSignature(h.cfg.Token, ts, nonce, checkStr, sig) {
-		http.Error(w, "invalid signature", http.StatusUnauthorized)
-		return
+	headers = make(map[string]string, len(r.Header))
+	for k, vals := range r.Header {
+		if len(vals) > 0 {
+			headers[k] = vals[0]
+		}
+	}
+	return query, headers
+}
+
+// ProcessChallenge verifies a Tencent Meeting GET verification challenge handshake and returns
+// the Base64-decoded plaintext string. overrideToken optionally overrides h.cfg.Token per call.
+func (h *WebhookHandler) ProcessChallenge(query, headers map[string]string, fallbackTimestamp, overrideToken string) (string, error) {
+	token := strings.TrimSpace(overrideToken)
+	if token == "" && h != nil {
+		token = strings.TrimSpace(h.cfg.Token)
+	}
+	if token == "" {
+		return "", fmt.Errorf("%w: webhook token not configured", ErrWebhookUnauthorized)
+	}
+
+	checkStr := lookupMapCI(query, "check_str")
+	if checkStr == "" {
+		return "", fmt.Errorf("%w: missing check_str", ErrWebhookBadRequest)
+	}
+	ts, nonce, sig := extractSigParamsFromMaps(query, headers, fallbackTimestamp)
+	if !VerifyWebhookSignature(token, ts, nonce, checkStr, sig) {
+		return "", fmt.Errorf("%w: invalid signature", ErrWebhookUnauthorized)
 	}
 
 	decoded, err := base64.StdEncoding.DecodeString(checkStr)
@@ -302,65 +361,81 @@ func (h *WebhookHandler) handleChallenge(w http.ResponseWriter, r *http.Request)
 			decoded, err = base64.RawStdEncoding.DecodeString(fixed)
 		}
 		if err != nil {
-			http.Error(w, "invalid check_str base64", http.StatusBadRequest)
-			return
+			return "", fmt.Errorf("%w: invalid check_str base64", ErrWebhookBadRequest)
 		}
 	}
-	w.Header().Set("Content-Type", "text/plain")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(decoded)
+	return string(decoded), nil
 }
 
-func (h *WebhookHandler) handleEventPush(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookBodyBytes))
-	if err != nil {
-		http.Error(w, "failed to read body", http.StatusBadRequest)
-		return
+// ProcessEventPush verifies signature, AES-256-CBC decrypts the payload, deduplicates trace_id via store,
+// and enqueues asynchronous processing for supported Tencent Meeting events.
+func (h *WebhookHandler) ProcessEventPush(
+	ctx context.Context,
+	query, headers map[string]string,
+	fallbackTimestamp string,
+	rawBody []byte,
+	overrideToken, overrideAESKey string,
+) (*WebhookPushResult, error) {
+	token := strings.TrimSpace(overrideToken)
+	aesKey := strings.TrimSpace(overrideAESKey)
+	if h != nil {
+		if token == "" {
+			token = strings.TrimSpace(h.cfg.Token)
+		}
+		if aesKey == "" {
+			aesKey = strings.TrimSpace(h.cfg.EncodingAESKey)
+		}
 	}
+	if token == "" || aesKey == "" {
+		return nil, fmt.Errorf("%w: webhook credentials not configured", ErrWebhookUnauthorized)
+	}
+
 	var reqEnv struct {
 		Data string `json:"data"`
 	}
-	if err := json.Unmarshal(body, &reqEnv); err != nil || strings.TrimSpace(reqEnv.Data) == "" {
-		http.Error(w, "invalid webhook json envelope", http.StatusBadRequest)
-		return
+	if err := json.Unmarshal(rawBody, &reqEnv); err != nil || strings.TrimSpace(reqEnv.Data) == "" {
+		return nil, fmt.Errorf("%w: invalid webhook json envelope", ErrWebhookBadRequest)
 	}
 
-	ts, nonce, sig := h.extractSigParams(r)
-	if !VerifyWebhookSignature(h.cfg.Token, ts, nonce, reqEnv.Data, sig) {
-		http.Error(w, "invalid signature", http.StatusUnauthorized)
-		return
+	ts, nonce, sig := extractSigParamsFromMaps(query, headers, fallbackTimestamp)
+	if !VerifyWebhookSignature(token, ts, nonce, reqEnv.Data, sig) {
+		return nil, fmt.Errorf("%w: invalid signature", ErrWebhookUnauthorized)
 	}
 
-	plainBytes, err := DecryptWebhookPayload(h.cfg.EncodingAESKey, reqEnv.Data)
+	plainBytes, err := DecryptWebhookPayload(aesKey, reqEnv.Data)
 	if err != nil {
-		http.Error(w, "failed to decrypt payload", http.StatusBadRequest)
-		return
+		return nil, fmt.Errorf("%w: failed to decrypt payload", ErrWebhookBadRequest)
 	}
 
 	var env WebhookEnvelope
 	if err := json.Unmarshal(plainBytes, &env); err != nil {
-		http.Error(w, "invalid decrypted event json", http.StatusBadRequest)
-		return
+		return nil, fmt.Errorf("%w: invalid decrypted event json", ErrWebhookBadRequest)
 	}
 	env.Raw = append(json.RawMessage(nil), plainBytes...)
 
 	shouldDispatch := true
-	if h.store != nil && strings.TrimSpace(env.TraceID) != "" {
-		inserted, dedupErr := h.store.RecordWebhookEvent(r.Context(), env.TraceID, env.Event)
+	duplicate := false
+	if h != nil && h.store != nil && strings.TrimSpace(env.TraceID) != "" {
+		inserted, dedupErr := h.store.RecordWebhookEvent(ctx, env.TraceID, env.Event)
 		if dedupErr != nil {
-			http.Error(w, "failed to record webhook event", http.StatusInternalServerError)
-			return
+			return nil, fmt.Errorf("failed to record webhook event: %w", dedupErr)
 		}
 		if !inserted {
 			shouldDispatch = false
+			duplicate = true
 		}
 	}
 
-	if shouldDispatch && IsSupportedWebhookEvent(env.Event) && h.onEvent != nil {
+	supported := IsSupportedWebhookEvent(env.Event)
+	if h != nil && shouldDispatch && supported && h.onEvent != nil {
+		asyncTimeout := h.cfg.AsyncTimeout
+		if asyncTimeout <= 0 {
+			asyncTimeout = 2 * time.Minute
+		}
 		h.wg.Add(1)
-		go func(ev WebhookEnvelope) {
+		go func(ev WebhookEnvelope, tok, key string) {
 			defer h.wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), h.cfg.AsyncTimeout)
+			bgCtx, cancel := context.WithTimeout(context.Background(), asyncTimeout)
 			defer cancel()
 
 			var cbErr error
@@ -370,24 +445,69 @@ func (h *WebhookHandler) handleEventPush(w http.ResponseWriter, r *http.Request)
 						cbErr = fmt.Errorf("webhook callback panic: %v", rec)
 					}
 				}()
-				cbErr = h.onEvent(ctx, ev)
+				cbErr = h.onEvent(bgCtx, ev)
 			}()
 
 			if h.store != nil && strings.TrimSpace(ev.TraceID) != "" {
 				if cbErr != nil {
-					scrubbed := security.ScrubSecrets(cbErr.Error(), h.cfg.Token, h.cfg.EncodingAESKey)
-					_ = h.store.UpdateWebhookEventStatus(ctx, ev.TraceID, "failed", scrubbed)
+					scrubbed := security.ScrubSecrets(cbErr.Error(), tok, key)
+					_ = h.store.UpdateWebhookEventStatus(bgCtx, ev.TraceID, "failed", scrubbed)
 				} else {
-					_ = h.store.UpdateWebhookEventStatus(ctx, ev.TraceID, "processed", "")
+					_ = h.store.UpdateWebhookEventStatus(bgCtx, ev.TraceID, "processed", "")
 				}
 			}
-		}(env)
-	} else if shouldDispatch && !IsSupportedWebhookEvent(env.Event) && h.store != nil && strings.TrimSpace(env.TraceID) != "" {
-		_ = h.store.UpdateWebhookEventStatus(r.Context(), env.TraceID, "processed", "ignored_unsupported_event")
+		}(env, token, aesKey)
+	} else if h != nil && shouldDispatch && !supported && h.store != nil && strings.TrimSpace(env.TraceID) != "" {
+		_ = h.store.UpdateWebhookEventStatus(ctx, env.TraceID, "processed", "ignored_unsupported_event")
+	}
+
+	return &WebhookPushResult{
+		Event:     env.Event,
+		TraceID:   env.TraceID,
+		Duplicate: duplicate,
+		Supported: supported,
+		AckBody:   WebhookAckBody,
+	}, nil
+}
+
+func (h *WebhookHandler) handleChallenge(w http.ResponseWriter, r *http.Request) {
+	query, headers := httpMapsFromRequest(r)
+	decoded, err := h.ProcessChallenge(query, headers, "", "")
+	if err != nil {
+		if errors.Is(err, ErrWebhookUnauthorized) {
+			http.Error(w, "invalid signature", http.StatusUnauthorized)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, decoded)
+}
+
+func (h *WebhookHandler) handleEventPush(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookBodyBytes))
+	if err != nil {
+		http.Error(w, "failed to read body", http.StatusBadRequest)
+		return
+	}
+	query, headers := httpMapsFromRequest(r)
+	res, err := h.ProcessEventPush(r.Context(), query, headers, "", body, "", "")
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrWebhookUnauthorized):
+			http.Error(w, "invalid signature", http.StatusUnauthorized)
+		case errors.Is(err, ErrWebhookBadRequest):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		default:
+			http.Error(w, "failed to record webhook event", http.StatusInternalServerError)
+		}
+		return
 	}
 
 	// Immediately return EXACT plaintext acknowledgment with NO quotes and NO trailing newline.
 	w.Header().Set("Content-Type", "text/plain")
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, WebhookAckBody)
+	_, _ = io.WriteString(w, res.AckBody)
 }
