@@ -1,0 +1,146 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-external-portal",
+  "slug": "ext-external-portal",
+  "version": "0.9.0",
+  "name": {
+    "en": "External Partner Portal",
+    "zh-CN": "客户与供应商免登录对账页"
+  },
+  "description": {
+    "en": "Generate secure, login-free reconciliation links with expiry and instant revocation for customers and suppliers. Automatically strips confidential cost and margin fields, isolates internal notes, and supports line-item disputes, receipt notes, and tamper-evident e-signoff.",
+    "zh-CN": "为客户和供应商一键生成免登录、有有效期、可随时撤销的安全对账链接，自动隐藏成本底价与毛利，内外沟通完全隔离，支持逐行提争议、传回执与一键电子签认存证。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "signing_secret": {
+        "type": "string",
+        "title": "Link Signing Secret",
+        "description": "High-entropy secret (>= 16 bytes, >= 32 bytes recommended) used to sign and verify tamper-proof HMAC-SHA256 portal tokens and signoff proofs.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "public_base_url": {
+        "type": "string",
+        "format": "uri",
+        "default": "http://127.0.0.1:8080/api/v1/ext/ext-external-portal",
+        "title": "Public Portal Base URL",
+        "description": "Base URL used to assemble shareable reconciliation links returned to customers and suppliers."
+      },
+      "default_ttl_hours": {
+        "type": "integer",
+        "default": 168,
+        "minimum": 1,
+        "maximum": 8760,
+        "title": "Default Link Expiry (Hours)",
+        "description": "Default validity window in hours for newly issued external reconciliation links (default 168 hours / 7 days)."
+      },
+      "data_dir": {
+        "type": "string",
+        "default": "",
+        "title": "Local Persistence Directory",
+        "description": "Optional local directory for atomic JSON state persistence. When empty, runs purely in memory."
+      },
+      "extra_strip_fields": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "title": "Additional Confidential Fields to Strip",
+        "description": "Optional list of extra field names to physically remove from partner-facing documents in addition to default cost/margin/internal note fields."
+      }
+    }
+  },
+  "provides": [
+    "cap.external.portal/v1",
+    "tool.portal.create_link",
+    "tool.portal.revoke_link",
+    "tool.portal.get_status",
+    "tool.portal.add_internal_whisper",
+    "tool.portal.list_disputes",
+    "tool.portal.export_proof"
+  ],
+  "tools": [
+    {
+      "name": "portal.create_link",
+      "title": "Create Partner Reconciliation Link",
+      "description": "Strip confidential cost/margin fields and generate a time-limited, HMAC-SHA256 signed login-free reconciliation link for a quotation, purchase order, delivery note, or monthly statement.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "portal.revoke_link",
+      "title": "Revoke Partner Reconciliation Link",
+      "description": "Immediately revoke an external reconciliation link so future guest requests are rejected while preserving historical audit and signoff records.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "portal.get_status",
+      "title": "Get Reconciliation Portal Status",
+      "description": "Inspect full internal reconciliation status, access logs, line-item disputes, external comments, internal-only notes, and signoff certificate.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "portal.add_internal_whisper",
+      "title": "Add Internal-Only Note",
+      "description": "Append an internal-only collaboration note to a reconciliation record that is physically isolated and never exposed to external partners.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "portal.list_disputes",
+      "title": "List Line-Item Disputes",
+      "description": "List line-item disputes submitted by customers or suppliers for a single portal or across all active portals, optionally filtered by status.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "portal.export_proof",
+      "title": "Export E-Signoff Proof Bundle",
+      "description": "Export a tamper-evident reconciliation and e-signoff proof bundle with canonical SHA-256 document snapshot, signer metadata, source IP, timestamp, and HMAC verification signature.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    }
+  ],
+  "declaredScopes": [
+    "space:read",
+    "space:write"
+  ],
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": []
+  }
+}

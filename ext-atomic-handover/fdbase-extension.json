@@ -1,0 +1,128 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-atomic-handover",
+  "slug": "ext-atomic-handover",
+  "version": "0.9.0",
+  "name": {
+    "en": "One-Click Employee Handover",
+    "zh-CN": "员工离职一键交接"
+  },
+  "description": {
+    "en": "Inventory and atomically hand over customer accounts, active orders, open receivables, external reconciliation pages, pending approvals, and AI assistants during employee offboarding or role transfer, with dry-run risk checks, one-click rollback, and auto-compiled customer handover playbooks.",
+    "zh-CN": "员工离职或转岗时，一键盘点并批量交接名下客户档案、在途订单、未结应收账款、外部对账页、待办审批与 AI 助手；支持交接前预演查漏、原子执行与误操作一键回滚，并自动汇编《客户交接手册》和接任人下周最紧迫待办清单。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "state_file": {
+        "type": "string",
+        "default": "",
+        "title": "Local Persistence File Path",
+        "description": "Optional local JSON file path for atomic crash-safe persistence of handover plans, snapshots, and audit trails. Leave empty for in-memory mode."
+      },
+      "high_value_threshold_cents": {
+        "type": "integer",
+        "default": 5000000,
+        "minimum": 100,
+        "maximum": 100000000000,
+        "title": "High-Value Risk Threshold (Cents)",
+        "description": "Monetary threshold in smallest currency units (e.g. 5000000 = 50,000.00) above which overdue or unassigned orders and receivables trigger high-value risk alerts."
+      },
+      "max_assets_per_plan": {
+        "type": "integer",
+        "default": 2000,
+        "minimum": 10,
+        "maximum": 50000,
+        "title": "Max Assets Per Handover Plan",
+        "description": "Safety cap on the maximum number of business assets processed in a single handover plan."
+      },
+      "max_playbook_todos": {
+        "type": "integer",
+        "default": 10,
+        "minimum": 1,
+        "maximum": 50,
+        "title": "Default Top Urgent Todos",
+        "description": "Default number of top urgent next-week tasks included in the auto-compiled customer handover playbook."
+      }
+    }
+  },
+  "provides": [
+    "cap.handover.atomic/v1",
+    "tool.handover.create_plan",
+    "tool.handover.execute",
+    "tool.handover.rollback",
+    "tool.handover.generate_playbook",
+    "tool.handover.get_audit_report"
+  ],
+  "tools": [
+    {
+      "name": "handover.create_plan",
+      "title": "Create Dry-Run Handover Plan",
+      "description": "Inventory a departing or transferring employee's business assets and generate a dry-run handover plan with automated risk detection.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "handover.execute",
+      "title": "Execute Atomic Handover",
+      "description": "Idempotently execute a dry-run handover plan, capturing immutable pre-handover snapshots, item-level change records, and a SHA-256 handover receipt.",
+      "risk_level": "L2",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "handover.rollback",
+      "title": "One-Click Atomic Rollback",
+      "description": "Atomically roll back an executed handover to its pre-handover snapshot state while preserving the full tamper-evident audit trail.",
+      "risk_level": "L2",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "handover.generate_playbook",
+      "title": "Compile Customer Handover Playbook",
+      "description": "Aggregate historical emails, meeting notes, order remarks, open promises, and receivables into a prioritized Markdown customer handover playbook with source citations and next-week top todos.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "handover.get_audit_report",
+      "title": "Get Handover Audit Report",
+      "description": "Retrieve complete handover audit reports, SHA-256 receipts, rollback history, live asset ownership states, and hash-chain verification status.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    }
+  ],
+  "declaredScopes": [
+    "space:read",
+    "space:write"
+  ],
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": []
+  }
+}
