@@ -148,22 +148,7 @@ func RunCLI(ctx context.Context, spec CLISpec, args []string, stdout, stderr io.
 	}
 
 	wireCfg := wireFlags.Resolve()
-	resolvedSocket := strings.TrimSpace(wireCfg.SocketPath)
-	if resolvedSocket == "" {
-		resolvedSocket = strings.TrimSpace(udsSocket)
-	}
-	resolvedEndpoint := strings.TrimSpace(wireCfg.Endpoint)
-	if strings.TrimSpace(serverURL) != "" {
-		endpointExplicit := false
-		fs.Visit(func(f *flag.Flag) {
-			if f.Name == "endpoint" {
-				endpointExplicit = true
-			}
-		})
-		if !endpointExplicit {
-			resolvedEndpoint = strings.TrimSpace(serverURL)
-		}
-	}
+	resolvedEndpoint, resolvedSocket := resolveCLIWireTarget(fs, wireCfg, serverURL, udsSocket, os.Getenv)
 
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	rt, err := NewRuntime(RuntimeConfig{
@@ -202,4 +187,38 @@ func RunMain(spec CLISpec) {
 	if code := RunCLI(ctx, spec, os.Args[1:], os.Stdout, os.Stderr); code != 0 {
 		os.Exit(code)
 	}
+}
+
+// resolveCLIWireTarget derives the final ext/wire v2 endpoint URL and UDS socket path,
+// ensuring wireCfg.SocketPath (e.g. FDBASE_WIRE_SOCKET) is only inherited when
+// wireCfg.Transport actually resolves to unix_socket.
+func resolveCLIWireTarget(
+	fs *flag.FlagSet,
+	wireCfg wireenv.Config,
+	serverURL string,
+	udsSocket string,
+	getenv func(string) string,
+) (resolvedEndpoint, resolvedSocket string) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	resolvedSocket = strings.TrimSpace(udsSocket)
+	if resolvedSocket == "" && wireCfg.Transport == wireenv.TransportUnixSocket {
+		resolvedSocket = strings.TrimSpace(wireCfg.SocketPath)
+	}
+	resolvedEndpoint = strings.TrimSpace(wireCfg.Endpoint)
+	if strings.TrimSpace(serverURL) != "" {
+		endpointExplicit := false
+		if fs != nil {
+			fs.Visit(func(f *flag.Flag) {
+				if f.Name == "endpoint" {
+					endpointExplicit = true
+				}
+			})
+		}
+		if !endpointExplicit && strings.TrimSpace(getenv(wireenv.EnvWireURL)) == "" && strings.TrimSpace(getenv(wireenv.EnvWireEndpoint)) == "" {
+			resolvedEndpoint = strings.TrimSpace(serverURL)
+		}
+	}
+	return resolvedEndpoint, resolvedSocket
 }

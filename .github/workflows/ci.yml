@@ -104,7 +104,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p bin
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/fdbase-channel-plugin ./cmd/fdbase-channel-plugin
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-slack ./channel-slack
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-telegram ./channel-telegram
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-dingtalk ./channel-dingtalk
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-wechat-clawbot ./channel-wechat-clawbot
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-discord ./channel-discord
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-whatsapp-cloud ./channel-whatsapp-cloud
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-teams ./channel-teams
           CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-feishu ./channel-feishu
           CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-wecom ./channel-wecom
           CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-email ./channel-email
@@ -142,13 +148,14 @@ jobs:
           CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-doc ./ext-doc
           CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-whiteboard ./ext-whiteboard
           CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-sheet ./ext-sheet
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-mail-archive ./ext-mail-archive
 
       - name: Tier 2 .fdbpkg smoke & determinism gate (single on PR, double diff on main/dispatch)
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          SMOKE_PLUGINS="channel-dingtalk,channel-feishu,channel-wecom,channel-email,ext-conn-feishu-docs,ext-conn-feishu-drive,ext-conn-feishu-bitable,ext-conn-gdrive,ext-conn-notion,ext-conn-confluence,ext-conn-m365,ext-office-preview,ext-office-tools,ext-office-wopi,ext-office-wps,ext-office-yozo,ext-pm,ext-conn-github,ext-conn-linear,ext-conn-jira,ext-conn-feishu-project,ext-external-portal,ext-matrix-extractor,ext-ambient-capture,ext-atomic-handover,ext-ceo-cockpit,ext-scenario-sandbox,ext-approval-flow,ext-ai-exam-bench,ext-ai-ledger,ext-erp-sync,ext-tencent-meeting,ext-local-asr,ext-webhook-ingest,ext-slides,ext-doc,ext-whiteboard,ext-sheet"
+          SMOKE_PLUGINS="channel-slack,channel-telegram,channel-dingtalk,channel-wechat-clawbot,channel-discord,channel-whatsapp-cloud,channel-teams,channel-feishu,channel-wecom,channel-email,ext-conn-feishu-docs,ext-conn-feishu-drive,ext-conn-feishu-bitable,ext-conn-gdrive,ext-conn-notion,ext-conn-confluence,ext-conn-m365,ext-office-preview,ext-office-tools,ext-office-wopi,ext-office-wps,ext-office-yozo,ext-pm,ext-conn-github,ext-conn-linear,ext-conn-jira,ext-conn-feishu-project,ext-external-portal,ext-matrix-extractor,ext-ambient-capture,ext-atomic-handover,ext-ceo-cockpit,ext-scenario-sandbox,ext-approval-flow,ext-ai-exam-bench,ext-ai-ledger,ext-erp-sync,ext-tencent-meeting,ext-local-asr,ext-webhook-ingest,ext-slides,ext-doc,ext-whiteboard,ext-sheet,ext-mail-archive"
           if [[ "${EVENT_NAME}" == "pull_request" ]]; then
             bash scripts/package-tier2.sh --plugins "${SMOKE_PLUGINS}" --targets linux/amd64 --version 0.0.0-ci --out-dir dist-run1
           else
@@ -165,10 +172,11 @@ jobs:
 
           out_dir = pathlib.Path("dist-run1")
           pkgs = sorted(out_dir.glob("*.fdbpkg"))
-          assert len(pkgs) == 38, f"Expected 38 smoke .fdbpkg archives, got {len(pkgs)}"
+          assert len(pkgs) == 45, f"Expected 45 smoke .fdbpkg archives, got {len(pkgs)}"
           for pkg in pkgs:
               with tarfile.open(pkg, "r:gz") as tf:
                   names = set(tf.getnames())
+                  assert "sidecar/bin/fdbase-channel-plugin" not in names, f"{pkg.name}: legacy 7-in-1 binary must not be packaged"
                   assert "checksums.json" in names, f"{pkg.name}: missing checksums.json"
                   assert "fdbase-extension.json" in names, f"{pkg.name}: missing fdbase-extension.json"
                   assert "icon.svg" in names, f"{pkg.name}: missing icon.svg"
