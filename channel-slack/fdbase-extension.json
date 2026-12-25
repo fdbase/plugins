@@ -2,7 +2,7 @@
   "schemaVersion": "fdbase.ext/v1",
   "id": "fdbase.channel-slack",
   "slug": "channel-slack",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "name": {
     "en": "Slack",
     "zh-CN": "Slack"
@@ -109,7 +109,9 @@
     "egressDomains": [
       "slack.com",
       "hooks.slack.com",
-      "files.slack.com"
+      "files.slack.com",
+      "wss-primary.slack.com",
+      "wss-backup.slack.com"
     ]
   }
 }

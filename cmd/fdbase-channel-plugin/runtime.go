@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -646,14 +647,37 @@ func (r *PluginRuntime) WaitConnected(ctx context.Context) error {
 	}
 }
 
-// Run starts the optional webhook HTTP server and maintains the Reverse WS session with
-// exponential-backoff reconnection until ctx is cancelled or the server closes with a terminal code.
+// Run starts the optional webhook HTTP server, any adapter-native background ingress
+// (e.g. Slack Socket Mode when app_token is configured), and maintains the Reverse WS session
+// with exponential-backoff reconnection until ctx is cancelled or the server closes with a terminal code.
 func (r *PluginRuntime) Run(ctx context.Context) error {
 	if strings.TrimSpace(r.cfg.WebhookListen) != "" {
 		if err := r.startWebhookServer(r.cfg.WebhookListen); err != nil {
 			return fmt.Errorf("start webhook server: %w", err)
 		}
 		defer r.stopWebhookServer()
+	}
+
+	ingressCtx, ingressCancel := context.WithCancel(ctx)
+	var ingressWG sync.WaitGroup
+	defer func() {
+		ingressCancel()
+		ingressWG.Wait()
+	}()
+	for _, key := range r.adapterOrder {
+		adp := r.adapters[key]
+		runner, ok := adp.(BackgroundIngressRunner)
+		if !ok || !runner.HasBackgroundIngress() {
+			continue
+		}
+		adpKey := key
+		ingressWG.Add(1)
+		go func() {
+			defer ingressWG.Done()
+			if err := runner.RunIngress(ingressCtx, r.httpClient, r.emitBackgroundInbound, r.logger); err != nil && ingressCtx.Err() == nil {
+				r.logger.Warn("adapter background ingress exited", "adapter", adpKey, "err", err)
+			}
+		}()
 	}
 
 	backoff := r.cfg.InitialBackoff
@@ -731,6 +755,9 @@ func (r *PluginRuntime) runSession(ctx context.Context) (registered bool, termin
 		baseDialer := &net.Dialer{Timeout: r.cfg.RPCTimeout}
 		wsTransport := &http.Transport{
 			Proxy: http.ProxyFromEnvironment,
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+			},
 			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
 				c, dErr := baseDialer.DialContext(dctx, network, addr)
 				if dErr == nil {
@@ -1095,11 +1122,18 @@ func (r *PluginRuntime) handleFrame(ctx context.Context, sess *wsSession, wg *sy
 					},
 				}
 
-			case MethodChannelOutbound:
+			case MethodChannelOutbound, MethodChannelUpdate:
 				var params OutboundParams
 				if err := json.Unmarshal(frame.Params, &params); err != nil {
-					rpcErr = &RPCError{Code: rpcCodeInvalidParams, Message: "invalid channel.outbound params: " + err.Error()}
+					rpcErr = &RPCError{Code: rpcCodeInvalidParams, Message: "invalid " + frame.Method + " params: " + err.Error()}
 				} else {
+					if frame.Method == MethodChannelUpdate {
+						params.Update = true
+						if resolveUpdateMessageID(params) == "" {
+							rpcErr = &RPCError{Code: rpcCodeInvalidParams, Message: "channel.update requires update_message_id, external_message_id, or reply_to"}
+							break
+						}
+					}
 					res, err := r.dispatchOutbound(reqCtx, params)
 					if err != nil {
 						code := rpcCodeInternalError
@@ -1207,6 +1241,22 @@ func (r *PluginRuntime) SendInbound(ctx context.Context, params InboundParams) (
 	return sess.call(callCtx, MethodChannelInbound, params)
 }
 
+func (r *PluginRuntime) emitBackgroundInbound(ctx context.Context, params InboundParams) error {
+	_, err := r.SendInbound(ctx, params)
+	if !errors.Is(err, ErrNotConnected) {
+		return err
+	}
+	// Briefly wait for Reverse WS reconnect before retrying once so Socket Mode events
+	// arriving during a transient reconnect are delivered cleanly.
+	waitCtx, cancel := context.WithTimeout(ctx, min(r.cfg.RPCTimeout, 3*time.Second))
+	defer cancel()
+	if wErr := r.WaitConnected(waitCtx); wErr != nil {
+		return ErrNotConnected
+	}
+	_, err = r.SendInbound(ctx, params)
+	return err
+}
+
 func (r *PluginRuntime) startWebhookServer(addr string) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -1269,24 +1319,38 @@ func (r *PluginRuntime) reserveDeliveryID(id string, now time.Time) bool {
 		r.dedupSeen = make(map[string]time.Time)
 	}
 	// Evict expired entries from the front of the insertion queue.
-	for len(r.dedupOrder) > 0 {
-		oldest := r.dedupOrder[0]
+	head := 0
+	for head < len(r.dedupOrder) {
+		oldest := r.dedupOrder[head]
 		exp, ok := r.dedupSeen[oldest]
 		if !ok || now.After(exp) {
 			delete(r.dedupSeen, oldest)
-			r.dedupOrder = r.dedupOrder[1:]
+			r.dedupOrder[head] = ""
+			head++
 			continue
 		}
 		break
+	}
+	if head > 0 {
+		rem := copy(r.dedupOrder, r.dedupOrder[head:])
+		clear(r.dedupOrder[rem:])
+		r.dedupOrder = r.dedupOrder[:rem]
 	}
 	if exp, exists := r.dedupSeen[id]; exists && now.Before(exp) {
 		return false
 	}
 	// Enforce hard entry cap.
-	for len(r.dedupSeen) >= defaultDedupMaxEntries && len(r.dedupOrder) > 0 {
-		oldest := r.dedupOrder[0]
+	evicted := 0
+	for len(r.dedupSeen) >= defaultDedupMaxEntries && evicted < len(r.dedupOrder) {
+		oldest := r.dedupOrder[evicted]
 		delete(r.dedupSeen, oldest)
-		r.dedupOrder = r.dedupOrder[1:]
+		r.dedupOrder[evicted] = ""
+		evicted++
+	}
+	if evicted > 0 {
+		rem := copy(r.dedupOrder, r.dedupOrder[evicted:])
+		clear(r.dedupOrder[rem:])
+		r.dedupOrder = r.dedupOrder[:rem]
 	}
 	r.dedupSeen[id] = now.Add(defaultDedupTTL)
 	r.dedupOrder = append(r.dedupOrder, id)

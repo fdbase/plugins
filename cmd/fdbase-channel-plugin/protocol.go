@@ -7,10 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 )
@@ -31,6 +32,7 @@ const (
 	MethodChannelInbound  = "channel.inbound"
 	MethodChannelPing     = "channel.ping"
 	MethodChannelOutbound = "channel.outbound"
+	MethodChannelUpdate   = "channel.update"
 	MethodChannelHealth   = "channel.health"
 
 	// Plugin Reverse WS auth headers accepted by GET /api/v1/ext/channels/{slug}/ws.
@@ -141,24 +143,43 @@ type PongResult struct {
 	TS   int64 `json:"ts"`
 }
 
-// OutboundParams is dispatched by control plane to the plugin via `channel.outbound`.
+// OutboundParams is dispatched by control plane to the plugin via `channel.outbound` or `channel.update`.
 type OutboundParams struct {
-	DeliveryID string                 `json:"delivery_id,omitempty"`
-	ChannelID  string                 `json:"channel_id,omitempty"`
-	Target     string                 `json:"target,omitempty"`
-	Text       string                 `json:"text,omitempty"`
-	Card       *extsdk.AbstractCardIR `json:"card,omitempty"`
-	ReplyTo    string                 `json:"reply_to,omitempty"`
-	DryRun     *bool                  `json:"dry_run,omitempty"`
+	DeliveryID        string                 `json:"delivery_id,omitempty"`
+	ChannelID         string                 `json:"channel_id,omitempty"`
+	Target            string                 `json:"target,omitempty"`
+	Text              string                 `json:"text,omitempty"`
+	Card              *extsdk.AbstractCardIR `json:"card,omitempty"`
+	ReplyTo           string                 `json:"reply_to,omitempty"`
+	UpdateMessageID   string                 `json:"update_message_id,omitempty"`
+	ExternalMessageID string                 `json:"external_message_id,omitempty"`
+	Update            bool                   `json:"update,omitempty"`
+	DryRun            *bool                  `json:"dry_run,omitempty"`
 }
 
-// OutboundResult is returned by the plugin for `channel.outbound`.
+// resolveUpdateMessageID returns the target platform message ID when params requests
+// an in-place message/card update, or "" for a normal new message / threaded reply.
+func resolveUpdateMessageID(params OutboundParams) string {
+	if id := strings.TrimSpace(params.UpdateMessageID); id != "" {
+		return id
+	}
+	if id := strings.TrimSpace(params.ExternalMessageID); id != "" {
+		return id
+	}
+	if params.Update {
+		return strings.TrimSpace(params.ReplyTo)
+	}
+	return ""
+}
+
+// OutboundResult is returned by the plugin for `channel.outbound` and `channel.update`.
 type OutboundResult struct {
 	OK                bool              `json:"ok"`
 	ExternalMessageID string            `json:"external_message_id"`
 	DeliveryID        string            `json:"delivery_id,omitempty"`
 	Adapter           string            `json:"adapter,omitempty"`
 	DryRun            bool              `json:"dry_run,omitempty"`
+	Updated           bool              `json:"updated,omitempty"`
 	HTTPStatus        int               `json:"http_status,omitempty"`
 	Rendered          *RenderCardResult `json:"rendered,omitempty"`
 }
@@ -268,11 +289,17 @@ func resolveFallbackURL(card *extsdk.AbstractCardIR, pwaBaseURL string) string {
 }
 
 func sortedKeys(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
+	n := len(m)
+	if n == 0 {
+		return nil
+	}
+	keys := make([]string, 0, n)
 	for k := range m {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	if n > 1 {
+		slices.Sort(keys)
+	}
 	return keys
 }
 
@@ -301,14 +328,22 @@ func truncateRunes(s string, maxRunes int) string {
 	if maxRunes <= 0 {
 		return ""
 	}
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
+	// Fast path: every UTF-8 rune is at least 1 byte, so len(s) <= maxRunes guarantees <= maxRunes runes.
+	if len(s) <= maxRunes || utf8.RuneCountInString(s) <= maxRunes {
 		return s
 	}
-	if maxRunes <= 1 {
-		return string(runes[:maxRunes])
+	if maxRunes == 1 {
+		_, size := utf8.DecodeRuneInString(s)
+		return s[:size]
 	}
-	return string(runes[:maxRunes-1]) + "…"
+	count := 0
+	for i := range s {
+		if count == maxRunes-1 {
+			return s[:i] + "…"
+		}
+		count++
+	}
+	return s
 }
 
 func stripTeamsAtMentions(s string) string {
@@ -326,26 +361,34 @@ func stripTeamsAtMentions(s string) string {
 	return strings.TrimSpace(s)
 }
 
+type rawEventEnvelope struct {
+	EventType         string          `json:"event_type"`
+	Adapter           string          `json:"adapter"`
+	CallbackToken     string          `json:"callback_token,omitempty"`
+	CardID            string          `json:"card_id,omitempty"`
+	ActionID          string          `json:"action_id,omitempty"`
+	DeliveryID        string          `json:"delivery_id,omitempty"`
+	ExternalMessageID string          `json:"external_message_id,omitempty"`
+	Payload           json.RawMessage `json:"payload,omitempty"`
+}
+
 func buildRawEvent(eventType, adapter, callbackToken, cardID, actionID, deliveryID string, original []byte) json.RawMessage {
-	meta := map[string]any{
-		"event_type": eventType,
-		"adapter":    adapter,
+	return buildRawEventWithMsgID(eventType, adapter, callbackToken, cardID, actionID, deliveryID, "", original)
+}
+
+func buildRawEventWithMsgID(eventType, adapter, callbackToken, cardID, actionID, deliveryID, externalMsgID string, original []byte) json.RawMessage {
+	env := rawEventEnvelope{
+		EventType:         eventType,
+		Adapter:           adapter,
+		CallbackToken:     callbackToken,
+		CardID:            cardID,
+		ActionID:          actionID,
+		DeliveryID:        deliveryID,
+		ExternalMessageID: externalMsgID,
 	}
-	if callbackToken != "" {
-		meta["callback_token"] = callbackToken
+	if len(original) > 0 && json.Valid(original) {
+		env.Payload = json.RawMessage(original)
 	}
-	if cardID != "" {
-		meta["card_id"] = cardID
-	}
-	if actionID != "" {
-		meta["action_id"] = actionID
-	}
-	if deliveryID != "" {
-		meta["delivery_id"] = deliveryID
-	}
-	if json.Valid(original) {
-		meta["payload"] = json.RawMessage(original)
-	}
-	b, _ := json.Marshal(meta)
+	b, _ := json.Marshal(env)
 	return b
 }

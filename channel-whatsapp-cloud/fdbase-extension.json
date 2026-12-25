@@ -2,7 +2,7 @@
   "schemaVersion": "fdbase.ext/v1",
   "id": "fdbase.channel-whatsapp-cloud",
   "slug": "channel-whatsapp-cloud",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "name": {
     "en": "WhatsApp",
     "zh-CN": "WhatsApp"

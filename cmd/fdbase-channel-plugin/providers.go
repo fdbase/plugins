@@ -7,6 +7,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -174,6 +175,10 @@ const (
 // errOutboundRedirectBlocked is returned when an upstream IM API/webhook attempts an HTTP redirect.
 var errOutboundRedirectBlocked = errors.New("outbound HTTP redirects are disabled")
 
+// defaultSafeHTTPClient is a process-wide pooled HTTP client with strict timeouts,
+// TLS >= 1.2, and redirect blocking so callers passing nil never leak per-call transports.
+var defaultSafeHTTPClient = newDefaultHTTPClient()
+
 func rejectOutboundRedirect(_ *http.Request, _ []*http.Request) error {
 	return errOutboundRedirectBlocked
 }
@@ -189,18 +194,21 @@ func newDefaultHTTPClient() *http.Client {
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
 			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          32,
-			MaxIdleConnsPerHost:   8,
+			MaxIdleConns:          64,
+			MaxIdleConnsPerHost:   16,
 			IdleConnTimeout:       60 * time.Second,
 			TLSHandshakeTimeout:   5 * time.Second,
 			ResponseHeaderTimeout: defaultOutboundHTTPTimeout,
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+			},
 		},
 	}
 }
 
 func ensureSafeHTTPClient(client *http.Client) *http.Client {
 	if client == nil {
-		return newDefaultHTTPClient()
+		return defaultSafeHTTPClient
 	}
 	if client.CheckRedirect != nil && client.Timeout > 0 {
 		return client
@@ -255,15 +263,23 @@ func sanitizeURLForError(rawURL string) string {
 }
 
 func scrubSecrets(text string, secrets ...string) string {
+	if text == "" || len(secrets) == 0 {
+		return text
+	}
 	out := text
+	hasEscaped := strings.ContainsAny(out, "%+")
 	for _, s := range secrets {
 		s = strings.TrimSpace(s)
 		if len(s) < 4 {
 			continue
 		}
-		out = strings.ReplaceAll(out, s, "[REDACTED]")
-		if esc := url.QueryEscape(s); esc != s {
-			out = strings.ReplaceAll(out, esc, "[REDACTED]")
+		if strings.Contains(out, s) {
+			out = strings.ReplaceAll(out, s, "[REDACTED]")
+		}
+		if hasEscaped {
+			if esc := url.QueryEscape(s); esc != s && strings.Contains(out, esc) {
+				out = strings.ReplaceAll(out, esc, "[REDACTED]")
+			}
 		}
 	}
 	return out
@@ -317,8 +333,13 @@ func postJSONWithAuth(ctx context.Context, client *http.Client, endpoint string,
 }
 
 func postJSONSecure(ctx context.Context, client *http.Client, endpoint string, authHeader string, payload []byte, secrets ...string) (int, []byte, error) {
+	return doJSONSecure(ctx, client, http.MethodPost, endpoint, authHeader, nil, payload, secrets...)
+}
+
+func doJSONSecure(ctx context.Context, client *http.Client, method, endpoint, authHeader string, extraHeaders map[string]string, payload []byte, secrets ...string) (int, []byte, error) {
 	safeClient := ensureSafeHTTPClient(client)
-	allSecrets := append([]string(nil), secrets...)
+	allSecrets := make([]string, 0, len(secrets)+2)
+	allSecrets = append(allSecrets, secrets...)
 	if ah := strings.TrimSpace(authHeader); ah != "" {
 		allSecrets = append(allSecrets, ah)
 		if parts := strings.SplitN(ah, " ", 2); len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
@@ -326,13 +347,22 @@ func postJSONSecure(ctx context.Context, client *http.Client, endpoint string, a
 		}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	var bodyReader io.Reader
+	if len(payload) > 0 {
+		bodyReader = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
 	if err != nil {
 		return 0, nil, sanitizeHTTPError(err, allSecrets...)
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	if strings.TrimSpace(authHeader) != "" {
 		req.Header.Set("Authorization", strings.TrimSpace(authHeader))
+	}
+	for k, v := range extraHeaders {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			req.Header.Set(k, v)
+		}
 	}
 	resp, err := safeClient.Do(req)
 	if err != nil {
@@ -349,19 +379,99 @@ func postJSONSecure(ctx context.Context, client *http.Client, endpoint string, a
 	return resp.StatusCode, respBody, nil
 }
 
+// signPWALink appends an HMAC-SHA256 signature and expiration timestamp to an unsigned
+// mobile PWA approval URL, matching FDBase control-plane imcard.SignPWALink byte-for-byte.
+func signPWALink(secret, rawURL, id string, now time.Time, ttl time.Duration) string {
+	rawURL = strings.TrimSpace(rawURL)
+	secret = strings.TrimSpace(secret)
+	if rawURL == "" || secret == "" {
+		return rawURL
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	q := parsed.Query()
+	if strings.TrimSpace(q.Get("sig")) != "" {
+		return rawURL
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if ttl <= 0 {
+		ttl = 24 * time.Hour
+	}
+	exp := strconv.FormatInt(now.UTC().Add(ttl).Unix(), 10)
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte("fdbase:pwa-approval:v1:"))
+	mac.Write([]byte(id))
+	mac.Write([]byte(":"))
+	mac.Write([]byte(exp))
+	sig := hex.EncodeToString(mac.Sum(nil)[:16])
+
+	if id != "" {
+		q.Set("aid", id)
+	}
+	q.Set("exp", exp)
+	q.Set("sig", sig)
+	parsed.RawQuery = q.Encode()
+	return parsed.String()
+}
+
+func appendWebhookMessagePath(webhookURL, msgID string) string {
+	u, err := url.Parse(strings.TrimSpace(webhookURL))
+	if err != nil {
+		return strings.TrimRight(webhookURL, "/") + "/messages/" + url.PathEscape(msgID)
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/messages/" + url.PathEscape(msgID)
+	u.RawPath = ""
+	return u.String()
+}
+
+func durationMSFromConfig(cfg map[string]any, key string) time.Duration {
+	v, ok := cfg[key]
+	if !ok {
+		return 0
+	}
+	switch n := v.(type) {
+	case int:
+		if n > 0 {
+			return time.Duration(n) * time.Millisecond
+		}
+	case int64:
+		if n > 0 {
+			return time.Duration(n) * time.Millisecond
+		}
+	case float64:
+		if n > 0 {
+			return time.Duration(int64(n)) * time.Millisecond
+		}
+	case string:
+		if parsed, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64); err == nil && parsed > 0 {
+			return time.Duration(parsed) * time.Millisecond
+		}
+	}
+	return 0
+}
+
 // ============================================================================
-// 1. Slack Adapter (Block Kit)
+// 1. Slack Adapter (Block Kit + chat.update + Socket Mode)
 // ============================================================================
 
+var errSlackEventIgnored = errors.New("slack event ignored")
+
 type slackAdapter struct {
-	mu             sync.RWMutex
-	botToken       string
-	signingSecret  string
-	webhookURL     string
-	apiBaseURL     string
-	defaultChannel string
-	pwaBaseURL     string
-	dryRun         bool
+	mu                   sync.RWMutex
+	botToken             string
+	signingSecret        string
+	appToken             string
+	webhookURL           string
+	apiBaseURL           string
+	defaultChannel       string
+	pwaBaseURL           string
+	dryRun               bool
+	socketInitialBackoff time.Duration
+	socketMaxBackoff     time.Duration
 }
 
 func (a *slackAdapter) AdapterKey() string { return "slack" }
@@ -376,6 +486,7 @@ func (a *slackAdapter) Init(cfg map[string]any) error {
 	defer a.mu.Unlock()
 	a.botToken = stringFromConfig(cfg, "bot_token")
 	a.signingSecret = stringFromConfig(cfg, "signing_secret")
+	a.appToken = stringFromConfig(cfg, "app_token")
 	a.webhookURL = stringFromConfig(cfg, "webhook_url")
 	if base := stringFromConfig(cfg, "api_base_url"); base != "" {
 		a.apiBaseURL = base
@@ -386,6 +497,8 @@ func (a *slackAdapter) Init(cfg map[string]any) error {
 	a.defaultChannel = stringFromConfig(cfg, "default_channel")
 	a.pwaBaseURL = stringFromConfig(cfg, "pwa_base_url")
 	a.dryRun = boolFromConfig(cfg, "dry_run")
+	a.socketInitialBackoff = durationMSFromConfig(cfg, "socket_mode_initial_backoff_ms")
+	a.socketMaxBackoff = durationMSFromConfig(cfg, "socket_mode_max_backoff_ms")
 	return nil
 }
 
@@ -395,9 +508,9 @@ func (a *slackAdapter) HasWebhookSecret() bool {
 	return a.signingSecret != ""
 }
 
-func (a *slackAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error) {
+func (a *slackAdapter) buildCardPayload(card *extsdk.AbstractCardIR) (map[string]any, string, error) {
 	if err := card.Validate(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	a.mu.RLock()
 	pwaBase := a.pwaBaseURL
@@ -413,7 +526,8 @@ func (a *slackAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResul
 			"emoji": true,
 		},
 	})
-	if strings.TrimSpace(card.Summary) != "" {
+	summaryTrim := strings.TrimSpace(card.Summary)
+	if summaryTrim != "" {
 		blocks = append(blocks, map[string]any{
 			"type": "section",
 			"text": map[string]any{
@@ -425,11 +539,11 @@ func (a *slackAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResul
 	for _, sec := range card.Sections {
 		secBlock := map[string]any{"type": "section"}
 		var textLines []string
-		if strings.TrimSpace(sec.Heading) != "" {
-			textLines = append(textLines, "*"+strings.TrimSpace(sec.Heading)+"*")
+		if heading := strings.TrimSpace(sec.Heading); heading != "" {
+			textLines = append(textLines, "*"+heading+"*")
 		}
-		if strings.TrimSpace(sec.Markdown) != "" && strings.TrimSpace(sec.Markdown) != strings.TrimSpace(card.Summary) {
-			textLines = append(textLines, strings.TrimSpace(sec.Markdown))
+		if md := strings.TrimSpace(sec.Markdown); md != "" && md != summaryTrim {
+			textLines = append(textLines, md)
 		}
 		if len(textLines) > 0 {
 			secBlock["text"] = map[string]any{
@@ -442,7 +556,7 @@ func (a *slackAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResul
 			for _, k := range sortedKeys(sec.Fields) {
 				fields = append(fields, map[string]any{
 					"type": "mrkdwn",
-					"text": fmt.Sprintf("*%s*\n%s", k, sec.Fields[k]),
+					"text": "*" + k + "*\n" + sec.Fields[k],
 				})
 			}
 			secBlock["fields"] = fields
@@ -483,15 +597,22 @@ func (a *slackAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResul
 			"elements": []map[string]any{
 				{
 					"type": "mrkdwn",
-					"text": fmt.Sprintf("<%s|Open in FDBase PWA>", pwaURL),
+					"text": "<" + pwaURL + "|Open in FDBase PWA>",
 				},
 			},
 		})
 	}
 
-	payload := map[string]any{
+	return map[string]any{
 		"text":   card.FallbackText,
 		"blocks": blocks,
+	}, pwaURL, nil
+}
+
+func (a *slackAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error) {
+	payload, pwaURL, err := a.buildCardPayload(card)
+	if err != nil {
+		return nil, err
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -514,6 +635,7 @@ func (a *slackAdapter) Send(ctx context.Context, client *http.Client, params Out
 	webhookURL := a.webhookURL
 	apiBase := a.apiBaseURL
 	botToken := a.botToken
+	appToken := a.appToken
 	defaultCh := a.defaultChannel
 	cfgDryRun := a.dryRun
 	a.mu.RUnlock()
@@ -522,17 +644,31 @@ func (a *slackAdapter) Send(ctx context.Context, client *http.Client, params Out
 	if target == "" {
 		target = defaultCh
 	}
+	updateMsgID := resolveUpdateMessageID(params)
+	isUpdate := updateMsgID != ""
 
 	var rendered *RenderCardResult
 	var bodyMap map[string]any
 	if params.Card != nil {
+		var pwaURL string
 		var err error
-		rendered, err = a.RenderCard(params.Card)
+		bodyMap, pwaURL, err = a.buildCardPayload(params.Card)
 		if err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal(rendered.NativePayload, &bodyMap); err != nil {
-			return nil, err
+		rawCard, err := json.Marshal(bodyMap)
+		if err != nil {
+			return nil, fmt.Errorf("marshal slack block kit payload: %w", err)
+		}
+		rendered = &RenderCardResult{
+			Adapter:               a.AdapterKey(),
+			Tier:                  tierNativeCard,
+			Dialect:               "slack_block_kit",
+			CardID:                params.Card.CardID,
+			MaxCallbackTokenBytes: extsdk.MaxCallbackTokenBytes,
+			NativePayload:         rawCard,
+			Text:                  params.Card.FallbackText,
+			FallbackURL:           pwaURL,
 		}
 	} else {
 		if strings.TrimSpace(params.Text) == "" {
@@ -540,23 +676,50 @@ func (a *slackAdapter) Send(ctx context.Context, client *http.Client, params Out
 		}
 		bodyMap = map[string]any{"text": params.Text}
 	}
-	if target != "" {
-		bodyMap["channel"] = target
-	}
-	if strings.TrimSpace(params.ReplyTo) != "" {
-		bodyMap["thread_ts"] = strings.TrimSpace(params.ReplyTo)
-	}
 
 	now := time.Now().UTC()
 	if effectiveDryRun(params.DryRun, cfgDryRun) {
+		extID := fmt.Sprintf("slack:dryrun:%d", now.UnixNano())
+		if isUpdate {
+			extID = updateMsgID
+		}
 		return &OutboundResult{
 			OK:                true,
-			ExternalMessageID: fmt.Sprintf("slack:dryrun:%d", now.UnixNano()),
+			ExternalMessageID: extID,
 			DeliveryID:        params.DeliveryID,
 			Adapter:           a.AdapterKey(),
 			DryRun:            true,
+			Updated:           isUpdate,
 			Rendered:          rendered,
 		}, nil
+	}
+
+	if target != "" {
+		bodyMap["channel"] = target
+	}
+	var endpoint, token string
+	if isUpdate {
+		if botToken == "" {
+			return nil, errors.New("slack chat.update requires bot_token (or dry_run)")
+		}
+		if target == "" {
+			return nil, errors.New("slack chat.update requires target channel or default_channel")
+		}
+		bodyMap["ts"] = updateMsgID
+		endpoint = strings.TrimRight(apiBase, "/") + "/api/chat.update"
+		token = botToken
+	} else {
+		if strings.TrimSpace(params.ReplyTo) != "" {
+			bodyMap["thread_ts"] = strings.TrimSpace(params.ReplyTo)
+		}
+		endpoint = webhookURL
+		if endpoint == "" {
+			if botToken == "" {
+				return nil, errors.New("slack send requires webhook_url or bot_token (or dry_run)")
+			}
+			endpoint = strings.TrimRight(apiBase, "/") + "/api/chat.postMessage"
+			token = botToken
+		}
 	}
 
 	payload, err := json.Marshal(bodyMap)
@@ -564,21 +727,14 @@ func (a *slackAdapter) Send(ctx context.Context, client *http.Client, params Out
 		return nil, err
 	}
 
-	endpoint := webhookURL
-	token := ""
-	if endpoint == "" {
-		if botToken == "" {
-			return nil, errors.New("slack send requires webhook_url or bot_token (or dry_run)")
-		}
-		endpoint = strings.TrimRight(apiBase, "/") + "/api/chat.postMessage"
-		token = botToken
-	}
-
-	status, respBody, err := postJSONSecure(ctx, client, endpoint, bearerTokenToHeader(token), payload, token, webhookURL)
+	status, respBody, err := postJSONSecure(ctx, client, endpoint, bearerTokenToHeader(token), payload, token, webhookURL, appToken)
 	if err != nil {
 		return nil, err
 	}
 	extID := fmt.Sprintf("slack:%d", now.UnixNano())
+	if isUpdate {
+		extID = updateMsgID
+	}
 	var parsed struct {
 		OK    *bool  `json:"ok"`
 		Error string `json:"error"`
@@ -586,7 +742,7 @@ func (a *slackAdapter) Send(ctx context.Context, client *http.Client, params Out
 	}
 	if json.Unmarshal(respBody, &parsed) == nil {
 		if parsed.OK != nil && !*parsed.OK {
-			errMsg := truncateErrorSnippet([]byte(parsed.Error), maxErrorBodySnippetBytes, token, webhookURL)
+			errMsg := truncateErrorSnippet([]byte(parsed.Error), maxErrorBodySnippetBytes, token, webhookURL, appToken)
 			if errMsg == "" {
 				errMsg = "unknown error"
 			}
@@ -601,6 +757,7 @@ func (a *slackAdapter) Send(ctx context.Context, client *http.Client, params Out
 		ExternalMessageID: extID,
 		DeliveryID:        params.DeliveryID,
 		Adapter:           a.AdapterKey(),
+		Updated:           isUpdate,
 		HTTPStatus:        status,
 		Rendered:          rendered,
 	}, nil
@@ -639,12 +796,20 @@ func (a *slackAdapter) ParseWebhook(headers map[string]string, body []byte) (*In
 			trimmed = []byte(vals.Get("payload"))
 		}
 	}
+	return a.parseSlackPayload(trimmed)
+}
 
+func (a *slackAdapter) parseSlackPayload(trimmed []byte) (*InboundParams, error) {
+	trimmed = bytes.TrimSpace(trimmed)
+	if len(trimmed) == 0 {
+		return nil, errors.New("empty slack webhook body")
+	}
 	var envelope struct {
 		Type      string `json:"type"`
 		Challenge string `json:"challenge"`
 		EventID   string `json:"event_id"`
-		User    struct {
+		TriggerID string `json:"trigger_id"`
+		User      struct {
 			ID       string `json:"id"`
 			Username string `json:"username"`
 			Name     string `json:"name"`
@@ -662,6 +827,8 @@ func (a *slackAdapter) ParseWebhook(headers map[string]string, body []byte) (*In
 		} `json:"actions"`
 		Event struct {
 			Type    string `json:"type"`
+			SubType string `json:"subtype"`
+			BotID   string `json:"bot_id"`
 			User    string `json:"user"`
 			Channel string `json:"channel"`
 			Text    string `json:"text"`
@@ -697,25 +864,32 @@ func (a *slackAdapter) ParseWebhook(headers map[string]string, body []byte) (*In
 		if actorName == "" {
 			actorName = envelope.User.Username
 		}
+		dlvID := envelope.EventID
+		if dlvID == "" {
+			dlvID = envelope.TriggerID
+		}
 		return &InboundParams{
 			ChannelID:        a.AdapterKey(),
 			ExternalThreadID: envelope.Channel.ID,
 			ExternalUserID:   "slack:" + envelope.User.ID,
 			SenderName:       actorName,
 			Text:             act.Value,
-			RawEvent:         buildRawEvent("card_action", a.AdapterKey(), act.Value, act.BlockID, act.ActionID, envelope.EventID, trimmed),
+			RawEvent:         buildRawEventWithMsgID("card_action", a.AdapterKey(), act.Value, act.BlockID, act.ActionID, dlvID, envelope.Message.TS, trimmed),
 		}, nil
 
 	case "event_callback":
-		if envelope.Event.Type != "message" || strings.TrimSpace(envelope.Event.Text) == "" {
-			return nil, fmt.Errorf("unsupported slack event_callback event.type=%q", envelope.Event.Type)
+		if envelope.Event.SubType == "bot_message" || (envelope.Event.BotID != "" && envelope.Event.User == "") {
+			return nil, fmt.Errorf("%w: slack bot message ignored", errSlackEventIgnored)
+		}
+		if (envelope.Event.Type != "message" && envelope.Event.Type != "app_mention") || strings.TrimSpace(envelope.Event.Text) == "" {
+			return nil, fmt.Errorf("%w: unsupported slack event_callback event.type=%q", errSlackEventIgnored, envelope.Event.Type)
 		}
 		return &InboundParams{
 			ChannelID:        a.AdapterKey(),
 			ExternalThreadID: envelope.Event.Channel,
 			ExternalUserID:   "slack:" + envelope.Event.User,
 			Text:             envelope.Event.Text,
-			RawEvent:         buildRawEvent("inbound_message", a.AdapterKey(), "", "", "", envelope.EventID, trimmed),
+			RawEvent:         buildRawEventWithMsgID("inbound_message", a.AdapterKey(), "", "", "", envelope.EventID, envelope.Event.TS, trimmed),
 		}, nil
 
 	default:
@@ -769,9 +943,9 @@ func (a *telegramAdapter) HasWebhookSecret() bool {
 	return a.webhookSecret != ""
 }
 
-func (a *telegramAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error) {
+func (a *telegramAdapter) buildCardPayload(card *extsdk.AbstractCardIR) (map[string]any, string, error) {
 	if err := card.Validate(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	a.mu.RLock()
 	parseMode := a.parseMode
@@ -801,12 +975,19 @@ func (a *telegramAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardRe
 		})
 	}
 
-	payload := map[string]any{
+	return map[string]any{
 		"text":       card.FallbackText,
 		"parse_mode": parseMode,
 		"reply_markup": map[string]any{
 			"inline_keyboard": rows,
 		},
+	}, pwaURL, nil
+}
+
+func (a *telegramAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error) {
+	payload, pwaURL, err := a.buildCardPayload(card)
+	if err != nil {
+		return nil, err
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -836,17 +1017,31 @@ func (a *telegramAdapter) Send(ctx context.Context, client *http.Client, params 
 	if chatID == "" {
 		chatID = defaultChat
 	}
+	updateMsgID := resolveUpdateMessageID(params)
+	isUpdate := updateMsgID != ""
 
 	var rendered *RenderCardResult
 	var bodyMap map[string]any
 	if params.Card != nil {
+		var pwaURL string
 		var err error
-		rendered, err = a.RenderCard(params.Card)
+		bodyMap, pwaURL, err = a.buildCardPayload(params.Card)
 		if err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal(rendered.NativePayload, &bodyMap); err != nil {
-			return nil, err
+		rawCard, err := json.Marshal(bodyMap)
+		if err != nil {
+			return nil, fmt.Errorf("marshal telegram inline keyboard payload: %w", err)
+		}
+		rendered = &RenderCardResult{
+			Adapter:               a.AdapterKey(),
+			Tier:                  tierInlineButtons,
+			Dialect:               "telegram_inline_keyboard",
+			CardID:                params.Card.CardID,
+			MaxCallbackTokenBytes: extsdk.MaxCallbackTokenBytes,
+			NativePayload:         rawCard,
+			Text:                  params.Card.FallbackText,
+			FallbackURL:           pwaURL,
 		}
 	} else {
 		if strings.TrimSpace(params.Text) == "" {
@@ -857,25 +1052,43 @@ func (a *telegramAdapter) Send(ctx context.Context, client *http.Client, params 
 	if chatID != "" {
 		bodyMap["chat_id"] = chatID
 	}
-	if strings.TrimSpace(params.ReplyTo) != "" {
-		bodyMap["reply_to_message_id"] = strings.TrimSpace(params.ReplyTo)
-	}
 
 	now := time.Now().UTC()
 	if effectiveDryRun(params.DryRun, cfgDryRun) {
+		extID := fmt.Sprintf("tg:dryrun:%d", now.UnixNano())
+		if isUpdate {
+			extID = updateMsgID
+		}
 		return &OutboundResult{
 			OK:                true,
-			ExternalMessageID: fmt.Sprintf("tg:dryrun:%d", now.UnixNano()),
+			ExternalMessageID: extID,
 			DeliveryID:        params.DeliveryID,
 			Adapter:           a.AdapterKey(),
 			DryRun:            true,
+			Updated:           isUpdate,
 			Rendered:          rendered,
 		}, nil
 	}
 	if botToken == "" {
 		return nil, errors.New("telegram send requires bot_token (or dry_run)")
 	}
-	endpoint := strings.TrimRight(apiBase, "/") + "/bot" + botToken + "/sendMessage"
+	var endpoint string
+	if isUpdate {
+		if chatID == "" {
+			return nil, errors.New("telegram editMessageText requires target chat_id or default_chat_id")
+		}
+		if numID, parseErr := strconv.ParseInt(updateMsgID, 10, 64); parseErr == nil {
+			bodyMap["message_id"] = numID
+		} else {
+			bodyMap["message_id"] = updateMsgID
+		}
+		endpoint = strings.TrimRight(apiBase, "/") + "/bot" + botToken + "/editMessageText"
+	} else {
+		if strings.TrimSpace(params.ReplyTo) != "" {
+			bodyMap["reply_to_message_id"] = strings.TrimSpace(params.ReplyTo)
+		}
+		endpoint = strings.TrimRight(apiBase, "/") + "/bot" + botToken + "/sendMessage"
+	}
 	payload, err := json.Marshal(bodyMap)
 	if err != nil {
 		return nil, err
@@ -885,6 +1098,9 @@ func (a *telegramAdapter) Send(ctx context.Context, client *http.Client, params 
 		return nil, err
 	}
 	extID := fmt.Sprintf("tg:%d", now.UnixNano())
+	if isUpdate {
+		extID = updateMsgID
+	}
 	var resp struct {
 		OK          *bool  `json:"ok"`
 		ErrorCode   int    `json:"error_code"`
@@ -906,6 +1122,7 @@ func (a *telegramAdapter) Send(ctx context.Context, client *http.Client, params 
 		ExternalMessageID: extID,
 		DeliveryID:        params.DeliveryID,
 		Adapter:           a.AdapterKey(),
+		Updated:           isUpdate,
 		HTTPStatus:        status,
 		Rendered:          rendered,
 	}, nil
@@ -971,13 +1188,17 @@ func (a *telegramAdapter) ParseWebhook(headers map[string]string, body []byte) (
 		if actorName == "" {
 			actorName = cq.From.FirstName
 		}
+		msgID := ""
+		if cq.Message.MessageID != 0 {
+			msgID = strconv.FormatInt(cq.Message.MessageID, 10)
+		}
 		return &InboundParams{
 			ChannelID:        a.AdapterKey(),
 			ExternalThreadID: strconv.FormatInt(cq.Message.Chat.ID, 10),
 			ExternalUserID:   fmt.Sprintf("telegram:%d", cq.From.ID),
 			SenderName:       actorName,
 			Text:             cq.Data,
-			RawEvent:         buildRawEvent("card_action", a.AdapterKey(), cq.Data, "", "", cq.ID, body),
+			RawEvent:         buildRawEventWithMsgID("card_action", a.AdapterKey(), cq.Data, "", "", cq.ID, msgID, body),
 		}, nil
 	}
 
@@ -987,13 +1208,14 @@ func (a *telegramAdapter) ParseWebhook(headers map[string]string, body []byte) (
 		if senderName == "" {
 			senderName = msg.From.FirstName
 		}
+		msgID := strconv.FormatInt(msg.MessageID, 10)
 		return &InboundParams{
 			ChannelID:        a.AdapterKey(),
 			ExternalThreadID: strconv.FormatInt(msg.Chat.ID, 10),
 			ExternalUserID:   fmt.Sprintf("telegram:%d", msg.From.ID),
 			SenderName:       senderName,
 			Text:             msg.Text,
-			RawEvent:         buildRawEvent("inbound_message", a.AdapterKey(), "", "", "", strconv.FormatInt(msg.MessageID, 10), body),
+			RawEvent:         buildRawEventWithMsgID("inbound_message", a.AdapterKey(), "", "", "", msgID, msgID, body),
 		}, nil
 	}
 
@@ -1008,10 +1230,15 @@ type dingtalkAdapter struct {
 	mu              sync.RWMutex
 	appKey          string
 	appSecret       string
+	apiBaseURL      string
 	robotWebhookURL string
 	robotSignSecret string
 	pwaBaseURL      string
 	dryRun          bool
+
+	tokenMu           sync.Mutex
+	cachedToken       string
+	cachedTokenExpiry time.Time
 }
 
 func (a *dingtalkAdapter) AdapterKey() string { return "dingtalk" }
@@ -1026,11 +1253,59 @@ func (a *dingtalkAdapter) Init(cfg map[string]any) error {
 	defer a.mu.Unlock()
 	a.appKey = stringFromConfig(cfg, "app_key")
 	a.appSecret = stringFromConfig(cfg, "app_secret")
+	if base := stringFromConfig(cfg, "api_base_url"); base != "" {
+		a.apiBaseURL = base
+	}
+	if a.apiBaseURL == "" {
+		a.apiBaseURL = "https://api.dingtalk.com"
+	}
 	a.robotWebhookURL = stringFromConfig(cfg, "robot_webhook_url", "webhook_url")
 	a.robotSignSecret = stringFromConfig(cfg, "robot_sign_secret")
 	a.pwaBaseURL = stringFromConfig(cfg, "pwa_base_url")
 	a.dryRun = boolFromConfig(cfg, "dry_run")
+
+	a.tokenMu.Lock()
+	a.cachedToken = ""
+	a.cachedTokenExpiry = time.Time{}
+	a.tokenMu.Unlock()
 	return nil
+}
+
+func (a *dingtalkAdapter) fetchAccessToken(ctx context.Context, client *http.Client, apiBase, appKey, appSecret string) (string, error) {
+	a.tokenMu.Lock()
+	defer a.tokenMu.Unlock()
+	now := time.Now().UTC()
+	if a.cachedToken != "" && now.Before(a.cachedTokenExpiry) {
+		return a.cachedToken, nil
+	}
+	endpoint := strings.TrimRight(apiBase, "/") + "/v1.0/oauth2/accessToken"
+	reqBody, err := json.Marshal(map[string]string{
+		"appKey":    appKey,
+		"appSecret": appSecret,
+	})
+	if err != nil {
+		return "", err
+	}
+	_, respBody, err := postJSONSecure(ctx, client, endpoint, "", reqBody, appSecret)
+	if err != nil {
+		return "", fmt.Errorf("dingtalk oauth2 token exchange: %w", err)
+	}
+	var tokResp struct {
+		AccessToken string `json:"accessToken"`
+		ExpireIn    int64  `json:"expireIn"`
+	}
+	if err := json.Unmarshal(respBody, &tokResp); err != nil || strings.TrimSpace(tokResp.AccessToken) == "" {
+		return "", errors.New("dingtalk oauth2 response missing accessToken")
+	}
+	ttl := time.Duration(tokResp.ExpireIn) * time.Second
+	if ttl > 60*time.Second {
+		ttl -= 60 * time.Second
+	} else if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	a.cachedToken = strings.TrimSpace(tokResp.AccessToken)
+	a.cachedTokenExpiry = now.Add(ttl)
+	return a.cachedToken, nil
 }
 
 func (a *dingtalkAdapter) HasWebhookSecret() bool {
@@ -1115,10 +1390,19 @@ func (a *dingtalkAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardRe
 
 func (a *dingtalkAdapter) Send(ctx context.Context, client *http.Client, params OutboundParams) (*OutboundResult, error) {
 	a.mu.RLock()
+	appKey := a.appKey
+	appSecret := a.appSecret
+	apiBase := a.apiBaseURL
 	webhookURL := a.robotWebhookURL
 	signSecret := a.robotSignSecret
 	cfgDryRun := a.dryRun
 	a.mu.RUnlock()
+
+	if apiBase == "" {
+		apiBase = "https://api.dingtalk.com"
+	}
+	updateMsgID := resolveUpdateMessageID(params)
+	isUpdate := updateMsgID != ""
 
 	var rendered *RenderCardResult
 	var payload []byte
@@ -1144,12 +1428,80 @@ func (a *dingtalkAdapter) Send(ctx context.Context, client *http.Client, params 
 
 	now := time.Now().UTC()
 	if effectiveDryRun(params.DryRun, cfgDryRun) {
+		extID := fmt.Sprintf("dingtalk:dryrun:%d", now.UnixNano())
+		if isUpdate {
+			extID = updateMsgID
+		}
 		return &OutboundResult{
 			OK:                true,
-			ExternalMessageID: fmt.Sprintf("dingtalk:dryrun:%d", now.UnixNano()),
+			ExternalMessageID: extID,
 			DeliveryID:        params.DeliveryID,
 			Adapter:           a.AdapterKey(),
 			DryRun:            true,
+			Updated:           isUpdate,
+			Rendered:          rendered,
+		}, nil
+	}
+
+	if isUpdate {
+		if appKey == "" || appSecret == "" {
+			return nil, errors.New("dingtalk card update requires app_key and app_secret (or dry_run)")
+		}
+		accessToken, tokErr := a.fetchAccessToken(ctx, client, apiBase, appKey, appSecret)
+		if tokErr != nil {
+			return nil, tokErr
+		}
+		cardParamMap := map[string]string{
+			"text": params.Text,
+		}
+		if params.Card != nil {
+			cardParamMap["title"] = params.Card.Title
+			cardParamMap["summary"] = params.Card.Summary
+			cardParamMap["text"] = params.Card.FallbackText
+			cardParamMap["card_id"] = params.Card.CardID
+		}
+		updPayload, mErr := json.Marshal(map[string]any{
+			"outTrackId": updateMsgID,
+			"cardData": map[string]any{
+				"cardParamMap": cardParamMap,
+			},
+			"cardUpdateOptions": map[string]any{
+				"updateCardDataByKey": true,
+			},
+		})
+		if mErr != nil {
+			return nil, mErr
+		}
+		updEndpoint := strings.TrimRight(apiBase, "/") + "/v1.0/card/instances"
+		status, respBody, reqErr := doJSONSecure(
+			ctx, client, http.MethodPut, updEndpoint, "",
+			map[string]string{"x-acs-dingtalk-access-token": accessToken},
+			updPayload, appSecret, accessToken,
+		)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		var dtUpdResp struct {
+			ErrCode int    `json:"errcode"`
+			ErrMsg  string `json:"errmsg"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(respBody, &dtUpdResp) == nil {
+			if dtUpdResp.ErrCode != 0 {
+				return nil, fmt.Errorf("dingtalk api error %d: %s", dtUpdResp.ErrCode, truncateErrorSnippet([]byte(dtUpdResp.ErrMsg), maxErrorBodySnippetBytes, appSecret, accessToken))
+			}
+			if dtUpdResp.Code != "" {
+				return nil, fmt.Errorf("dingtalk card update error %s: %s", dtUpdResp.Code, truncateErrorSnippet([]byte(dtUpdResp.Message), maxErrorBodySnippetBytes, appSecret, accessToken))
+			}
+		}
+		return &OutboundResult{
+			OK:                true,
+			ExternalMessageID: updateMsgID,
+			DeliveryID:        params.DeliveryID,
+			Adapter:           a.AdapterKey(),
+			Updated:           true,
+			HTTPStatus:        status,
 			Rendered:          rendered,
 		}, nil
 	}
@@ -1263,13 +1615,17 @@ func (a *dingtalkAdapter) ParseWebhook(headers map[string]string, body []byte) (
 		if actor == "" {
 			actor = raw.SenderStaffID
 		}
+		extMsgID := raw.OutTrackID
+		if extMsgID == "" {
+			extMsgID = raw.MsgID
+		}
 		return &InboundParams{
 			ChannelID:        a.AdapterKey(),
 			ExternalThreadID: raw.ConversationID,
 			ExternalUserID:   "dingtalk:" + actor,
 			SenderName:       raw.SenderNick,
 			Text:             cbToken,
-			RawEvent:         buildRawEvent("card_action", a.AdapterKey(), cbToken, raw.OutTrackID, actionID, raw.MsgID, body),
+			RawEvent:         buildRawEventWithMsgID("card_action", a.AdapterKey(), cbToken, raw.OutTrackID, actionID, raw.MsgID, extMsgID, body),
 		}, nil
 	}
 
@@ -1280,7 +1636,7 @@ func (a *dingtalkAdapter) ParseWebhook(headers map[string]string, body []byte) (
 			ExternalUserID:   "dingtalk:" + raw.SenderStaffID,
 			SenderName:       raw.SenderNick,
 			Text:             strings.TrimSpace(raw.Text.Content),
-			RawEvent:         buildRawEvent("inbound_message", a.AdapterKey(), "", "", "", raw.MsgID, body),
+			RawEvent:         buildRawEventWithMsgID("inbound_message", a.AdapterKey(), "", "", "", raw.MsgID, raw.MsgID, body),
 		}, nil
 	}
 
@@ -1296,6 +1652,7 @@ type wechatClawBotAdapter struct {
 	appID         string
 	apiToken      string
 	webhookSecret string
+	pwaSignSecret string
 	pwaBaseURL    string
 	apiEndpoint   string
 	dryRun        bool
@@ -1314,6 +1671,7 @@ func (a *wechatClawBotAdapter) Init(cfg map[string]any) error {
 	a.appID = stringFromConfig(cfg, "clawbot_app_id")
 	a.apiToken = stringFromConfig(cfg, "clawbot_api_token")
 	a.webhookSecret = stringFromConfig(cfg, "webhook_signing_secret")
+	a.pwaSignSecret = stringFromConfig(cfg, "pwa_sign_secret")
 	if base := stringFromConfig(cfg, "pwa_base_url"); base != "" {
 		a.pwaBaseURL = base
 	}
@@ -1328,16 +1686,22 @@ func (a *wechatClawBotAdapter) HasWebhookSecret() bool {
 	return a.webhookSecret != ""
 }
 
-func (a *wechatClawBotAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error) {
+func (a *wechatClawBotAdapter) buildCardPayload(card *extsdk.AbstractCardIR) (map[string]any, string, string, error) {
 	if err := card.Validate(); err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
 	a.mu.RLock()
 	pwaBase := a.pwaBaseURL
+	pwaSignSecret := a.pwaSignSecret
 	a.mu.RUnlock()
 
-	// Control plane signs FallbackURL and builds degraded FallbackText; adapter wraps it thinly.
+	// Control plane signs FallbackURL when available; if unsigned and pwa_sign_secret is configured,
+	// sign the Mobile PWA approval direct link locally with matching HMAC-SHA256 format.
 	fallbackURL := resolveFallbackURL(card, pwaBase)
+	if fallbackURL != "" && pwaSignSecret != "" {
+		shortID := strings.TrimPrefix(strings.TrimSpace(card.CardID), "apv_")
+		fallbackURL = signPWALink(pwaSignSecret, fallbackURL, shortID, time.Now().UTC(), 24*time.Hour)
+	}
 
 	var body strings.Builder
 	body.WriteString(card.FallbackText)
@@ -1345,6 +1709,7 @@ func (a *wechatClawBotAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderC
 		body.WriteString("\n")
 		body.WriteString(fallbackURL)
 	}
+	bodyText := body.String()
 
 	tokens := make(map[string]string, len(card.Actions))
 	for _, act := range card.Actions {
@@ -1354,7 +1719,7 @@ func (a *wechatClawBotAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderC
 	payload := map[string]any{
 		"msgtype": "text",
 		"text": map[string]any{
-			"content": body.String(),
+			"content": bodyText,
 		},
 		"clawbot_card": map[string]any{
 			"mode":              "official_1v1",
@@ -1364,6 +1729,14 @@ func (a *wechatClawBotAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderC
 			"callback_tokens":   tokens,
 			"max_callback_byte": extsdk.MaxCallbackTokenBytes,
 		},
+	}
+	return payload, bodyText, fallbackURL, nil
+}
+
+func (a *wechatClawBotAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error) {
+	payload, bodyText, fallbackURL, err := a.buildCardPayload(card)
+	if err != nil {
+		return nil, err
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -1376,28 +1749,45 @@ func (a *wechatClawBotAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderC
 		CardID:                card.CardID,
 		MaxCallbackTokenBytes: extsdk.MaxCallbackTokenBytes,
 		NativePayload:         raw,
-		Text:                  body.String(),
+		Text:                  bodyText,
 		FallbackURL:           fallbackURL,
 	}, nil
 }
 
 func (a *wechatClawBotAdapter) Send(ctx context.Context, client *http.Client, params OutboundParams) (*OutboundResult, error) {
+	if resolveUpdateMessageID(params) != "" {
+		return nil, fmt.Errorf("%w: wechat-clawbot does not support in-place message update", errInvalidOutbound)
+	}
 	a.mu.RLock()
+	appID := a.appID
 	endpoint := a.apiEndpoint
 	apiToken := a.apiToken
+	pwaSignSecret := a.pwaSignSecret
 	cfgDryRun := a.dryRun
 	a.mu.RUnlock()
 
 	var rendered *RenderCardResult
 	var bodyMap map[string]any
 	if params.Card != nil {
+		var bodyText, fallbackURL string
 		var err error
-		rendered, err = a.RenderCard(params.Card)
+		bodyMap, bodyText, fallbackURL, err = a.buildCardPayload(params.Card)
 		if err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal(rendered.NativePayload, &bodyMap); err != nil {
-			return nil, err
+		rawCard, err := json.Marshal(bodyMap)
+		if err != nil {
+			return nil, fmt.Errorf("marshal wechat clawbot 1v1 payload: %w", err)
+		}
+		rendered = &RenderCardResult{
+			Adapter:               a.AdapterKey(),
+			Tier:                  tierPlaintextCommand,
+			Dialect:               "wechat_clawbot_1v1",
+			CardID:                params.Card.CardID,
+			MaxCallbackTokenBytes: extsdk.MaxCallbackTokenBytes,
+			NativePayload:         rawCard,
+			Text:                  bodyText,
+			FallbackURL:           fallbackURL,
 		}
 	} else {
 		if strings.TrimSpace(params.Text) == "" {
@@ -1407,6 +1797,9 @@ func (a *wechatClawBotAdapter) Send(ctx context.Context, client *http.Client, pa
 			"msgtype": "text",
 			"text":    map[string]any{"content": params.Text},
 		}
+	}
+	if appID != "" {
+		bodyMap["app_id"] = appID
 	}
 	if strings.TrimSpace(params.Target) != "" {
 		bodyMap["to_user"] = strings.TrimSpace(params.Target)
@@ -1431,7 +1824,7 @@ func (a *wechatClawBotAdapter) Send(ctx context.Context, client *http.Client, pa
 	if err != nil {
 		return nil, err
 	}
-	status, respBody, err := postJSONSecure(ctx, client, endpoint, bearerTokenToHeader(apiToken), payload, apiToken, endpoint)
+	status, respBody, err := postJSONSecure(ctx, client, endpoint, bearerTokenToHeader(apiToken), payload, apiToken, endpoint, pwaSignSecret)
 	if err != nil {
 		return nil, err
 	}
@@ -1443,7 +1836,7 @@ func (a *wechatClawBotAdapter) Send(ctx context.Context, client *http.Client, pa
 	extID := fmt.Sprintf("clawbot:%d", now.UnixNano())
 	if json.Unmarshal(respBody, &cbResp) == nil {
 		if cbResp.ErrCode != 0 {
-			return nil, fmt.Errorf("wechat-clawbot api error %d: %s", cbResp.ErrCode, truncateErrorSnippet([]byte(cbResp.ErrMsg), maxErrorBodySnippetBytes, apiToken, endpoint))
+			return nil, fmt.Errorf("wechat-clawbot api error %d: %s", cbResp.ErrCode, truncateErrorSnippet([]byte(cbResp.ErrMsg), maxErrorBodySnippetBytes, apiToken, endpoint, pwaSignSecret))
 		}
 		if strings.TrimSpace(cbResp.MsgID) != "" {
 			extID = strings.TrimSpace(cbResp.MsgID)
@@ -1519,7 +1912,7 @@ func (a *wechatClawBotAdapter) ParseWebhook(headers map[string]string, body []by
 			ExternalUserID:   "wechat_clawbot:" + userID,
 			SenderName:       raw.SenderName,
 			Text:             cbToken,
-			RawEvent:         buildRawEvent("card_action", a.AdapterKey(), cbToken, raw.CardID, raw.ActionID, raw.MsgID, body),
+			RawEvent:         buildRawEventWithMsgID("card_action", a.AdapterKey(), cbToken, raw.CardID, raw.ActionID, raw.MsgID, raw.MsgID, body),
 		}, nil
 	}
 
@@ -1537,7 +1930,7 @@ func (a *wechatClawBotAdapter) ParseWebhook(headers map[string]string, body []by
 		ExternalUserID:   "wechat_clawbot:" + userID,
 		SenderName:       raw.SenderName,
 		Text:             content,
-		RawEvent:         buildRawEvent("inbound_message", a.AdapterKey(), "", "", "", raw.MsgID, body),
+		RawEvent:         buildRawEventWithMsgID("inbound_message", a.AdapterKey(), "", "", "", raw.MsgID, raw.MsgID, body),
 	}, nil
 }
 
@@ -1589,9 +1982,9 @@ func (a *discordAdapter) HasWebhookSecret() bool {
 	return a.publicKey != ""
 }
 
-func (a *discordAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error) {
+func (a *discordAdapter) buildCardPayload(card *extsdk.AbstractCardIR) (map[string]any, string, error) {
 	if err := card.Validate(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	a.mu.RLock()
 	pwaBase := a.pwaBaseURL
@@ -1599,15 +1992,16 @@ func (a *discordAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardRes
 	pwaURL := resolveFallbackURL(card, pwaBase)
 
 	embedFields := make([]map[string]any, 0)
+	summaryTrim := strings.TrimSpace(card.Summary)
 	for _, sec := range card.Sections {
-		if strings.TrimSpace(sec.Markdown) != "" && strings.TrimSpace(sec.Markdown) != strings.TrimSpace(card.Summary) {
+		if md := strings.TrimSpace(sec.Markdown); md != "" && md != summaryTrim {
 			name := strings.TrimSpace(sec.Heading)
 			if name == "" {
 				name = "Details"
 			}
 			embedFields = append(embedFields, map[string]any{
 				"name":   truncateRunes(name, 256),
-				"value":  truncateRunes(sec.Markdown, 1024),
+				"value":  truncateRunes(md, 1024),
 				"inline": false,
 			})
 		}
@@ -1627,7 +2021,7 @@ func (a *discordAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardRes
 			"text": "FDBase Card · " + card.CardID,
 		},
 	}
-	if strings.TrimSpace(card.Summary) != "" {
+	if summaryTrim != "" {
 		embed["description"] = truncateRunes(card.Summary, 4096)
 	}
 	if len(embedFields) > 0 {
@@ -1674,10 +2068,17 @@ func (a *discordAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardRes
 		})
 	}
 
-	payload := map[string]any{
+	return map[string]any{
 		"content":    card.FallbackText,
 		"embeds":     []map[string]any{embed},
 		"components": components,
+	}, pwaURL, nil
+}
+
+func (a *discordAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error) {
+	payload, pwaURL, err := a.buildCardPayload(card)
+	if err != nil {
+		return nil, err
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -1708,17 +2109,31 @@ func (a *discordAdapter) Send(ctx context.Context, client *http.Client, params O
 	if channelID == "" {
 		channelID = defaultCh
 	}
+	updateMsgID := resolveUpdateMessageID(params)
+	isUpdate := updateMsgID != ""
 
 	var rendered *RenderCardResult
 	var bodyMap map[string]any
 	if params.Card != nil {
+		var pwaURL string
 		var err error
-		rendered, err = a.RenderCard(params.Card)
+		bodyMap, pwaURL, err = a.buildCardPayload(params.Card)
 		if err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal(rendered.NativePayload, &bodyMap); err != nil {
-			return nil, err
+		rawCard, err := json.Marshal(bodyMap)
+		if err != nil {
+			return nil, fmt.Errorf("marshal discord embed components payload: %w", err)
+		}
+		rendered = &RenderCardResult{
+			Adapter:               a.AdapterKey(),
+			Tier:                  tierNativeCard,
+			Dialect:               "discord_embed_components",
+			CardID:                params.Card.CardID,
+			MaxCallbackTokenBytes: extsdk.MaxCallbackTokenBytes,
+			NativePayload:         rawCard,
+			Text:                  params.Card.FallbackText,
+			FallbackURL:           pwaURL,
 		}
 	} else {
 		if strings.TrimSpace(params.Text) == "" {
@@ -1726,25 +2141,42 @@ func (a *discordAdapter) Send(ctx context.Context, client *http.Client, params O
 		}
 		bodyMap = map[string]any{"content": params.Text}
 	}
-	if strings.TrimSpace(params.ReplyTo) != "" {
+	if !isUpdate && strings.TrimSpace(params.ReplyTo) != "" {
 		bodyMap["message_reference"] = map[string]any{"message_id": strings.TrimSpace(params.ReplyTo)}
 	}
 
 	now := time.Now().UTC()
 	if effectiveDryRun(params.DryRun, cfgDryRun) {
+		extID := fmt.Sprintf("discord:dryrun:%d", now.UnixNano())
+		if isUpdate {
+			extID = updateMsgID
+		}
 		return &OutboundResult{
 			OK:                true,
-			ExternalMessageID: fmt.Sprintf("discord:dryrun:%d", now.UnixNano()),
+			ExternalMessageID: extID,
 			DeliveryID:        params.DeliveryID,
 			Adapter:           a.AdapterKey(),
 			DryRun:            true,
+			Updated:           isUpdate,
 			Rendered:          rendered,
 		}, nil
 	}
 
+	method := http.MethodPost
 	endpoint := webhookURL
 	authHeader := ""
-	if endpoint == "" {
+	if isUpdate {
+		method = http.MethodPatch
+		if endpoint != "" {
+			endpoint = appendWebhookMessagePath(endpoint, updateMsgID)
+		} else {
+			if botToken == "" || channelID == "" {
+				return nil, errors.New("discord update requires webhook_url or bot_token + target channel (or dry_run)")
+			}
+			endpoint = strings.TrimRight(apiBase, "/") + "/channels/" + url.PathEscape(channelID) + "/messages/" + url.PathEscape(updateMsgID)
+			authHeader = "Bot " + botToken
+		}
+	} else if endpoint == "" {
 		if botToken == "" || channelID == "" {
 			return nil, errors.New("discord send requires webhook_url or bot_token + target channel (or dry_run)")
 		}
@@ -1756,11 +2188,14 @@ func (a *discordAdapter) Send(ctx context.Context, client *http.Client, params O
 	if err != nil {
 		return nil, err
 	}
-	status, respBody, err := postJSONSecure(ctx, client, endpoint, authHeader, payload, botToken, webhookURL)
+	status, respBody, err := doJSONSecure(ctx, client, method, endpoint, authHeader, nil, payload, botToken, webhookURL)
 	if err != nil {
 		return nil, err
 	}
 	extID := fmt.Sprintf("discord:%d", now.UnixNano())
+	if isUpdate {
+		extID = updateMsgID
+	}
 	var parsed struct {
 		ID string `json:"id"`
 	}
@@ -1772,6 +2207,7 @@ func (a *discordAdapter) Send(ctx context.Context, client *http.Client, params O
 		ExternalMessageID: extID,
 		DeliveryID:        params.DeliveryID,
 		Adapter:           a.AdapterKey(),
+		Updated:           isUpdate,
 		HTTPStatus:        status,
 		Rendered:          rendered,
 	}, nil
@@ -1870,13 +2306,17 @@ func (a *discordAdapter) ParseWebhook(headers map[string]string, body []byte) (*
 		if actorName == "" {
 			actorName = actor.Username
 		}
+		msgID := ""
+		if envelope.Message != nil {
+			msgID = envelope.Message.ID
+		}
 		return &InboundParams{
 			ChannelID:        a.AdapterKey(),
 			ExternalThreadID: envelope.ChannelID,
 			ExternalUserID:   "discord:" + actor.ID,
 			SenderName:       actorName,
 			Text:             customID,
-			RawEvent:         buildRawEvent("card_action", a.AdapterKey(), customID, "", "", envelope.ID, trimmed),
+			RawEvent:         buildRawEventWithMsgID("card_action", a.AdapterKey(), customID, "", "", envelope.ID, msgID, trimmed),
 		}, nil
 	}
 
@@ -1892,7 +2332,7 @@ func (a *discordAdapter) ParseWebhook(headers map[string]string, body []byte) (*
 			ExternalUserID:   "discord:" + msg.Author.ID,
 			SenderName:       senderName,
 			Text:             strings.TrimSpace(msg.Content),
-			RawEvent:         buildRawEvent("inbound_message", a.AdapterKey(), "", "", "", msg.ID, trimmed),
+			RawEvent:         buildRawEventWithMsgID("inbound_message", a.AdapterKey(), "", "", "", msg.ID, msg.ID, trimmed),
 		}, nil
 	}
 
@@ -1907,7 +2347,7 @@ func (a *discordAdapter) ParseWebhook(headers map[string]string, body []byte) (*
 			ExternalUserID:   "discord:" + envelope.Author.ID,
 			SenderName:       senderName,
 			Text:             strings.TrimSpace(envelope.Content),
-			RawEvent:         buildRawEvent("inbound_message", a.AdapterKey(), "", "", "", envelope.ID, trimmed),
+			RawEvent:         buildRawEventWithMsgID("inbound_message", a.AdapterKey(), "", "", "", envelope.ID, envelope.ID, trimmed),
 		}, nil
 	}
 
@@ -1982,9 +2422,9 @@ func (a *whatsappCloudAdapter) VerifyChallenge(r *http.Request) (int, string, []
 	return http.StatusOK, "text/plain; charset=utf-8", []byte(challenge), true
 }
 
-func (a *whatsappCloudAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error) {
+func (a *whatsappCloudAdapter) buildCardPayload(card *extsdk.AbstractCardIR) (map[string]any, string, error) {
 	if err := card.Validate(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	a.mu.RLock()
 	pwaBase := a.pwaBaseURL
@@ -2012,7 +2452,7 @@ func (a *whatsappCloudAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderC
 		footerText = pwaURL
 	}
 
-	payload := map[string]any{
+	return map[string]any{
 		"messaging_product": "whatsapp",
 		"recipient_type":    "individual",
 		"type":              "interactive",
@@ -2032,6 +2472,13 @@ func (a *whatsappCloudAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderC
 				"buttons": buttons,
 			},
 		},
+	}, pwaURL, nil
+}
+
+func (a *whatsappCloudAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error) {
+	payload, pwaURL, err := a.buildCardPayload(card)
+	if err != nil {
+		return nil, err
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -2050,6 +2497,9 @@ func (a *whatsappCloudAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderC
 }
 
 func (a *whatsappCloudAdapter) Send(ctx context.Context, client *http.Client, params OutboundParams) (*OutboundResult, error) {
+	if resolveUpdateMessageID(params) != "" {
+		return nil, fmt.Errorf("%w: whatsapp-cloud does not support in-place message update", errInvalidOutbound)
+	}
 	a.mu.RLock()
 	accessToken := a.accessToken
 	phoneNumberID := a.phoneNumberID
@@ -2066,13 +2516,25 @@ func (a *whatsappCloudAdapter) Send(ctx context.Context, client *http.Client, pa
 	var rendered *RenderCardResult
 	var bodyMap map[string]any
 	if params.Card != nil {
+		var pwaURL string
 		var err error
-		rendered, err = a.RenderCard(params.Card)
+		bodyMap, pwaURL, err = a.buildCardPayload(params.Card)
 		if err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal(rendered.NativePayload, &bodyMap); err != nil {
-			return nil, err
+		rawCard, err := json.Marshal(bodyMap)
+		if err != nil {
+			return nil, fmt.Errorf("marshal whatsapp interactive buttons payload: %w", err)
+		}
+		rendered = &RenderCardResult{
+			Adapter:               a.AdapterKey(),
+			Tier:                  tierInlineButtons,
+			Dialect:               "whatsapp_interactive_buttons",
+			CardID:                params.Card.CardID,
+			MaxCallbackTokenBytes: extsdk.MaxCallbackTokenBytes,
+			NativePayload:         rawCard,
+			Text:                  params.Card.FallbackText,
+			FallbackURL:           pwaURL,
 		}
 	} else {
 		if strings.TrimSpace(params.Text) == "" {
@@ -2245,7 +2707,7 @@ func (a *whatsappCloudAdapter) ParseWebhookBatch(headers map[string]string, body
 						ExternalUserID:   "whatsapp_cloud:" + msg.From,
 						SenderName:       contactName,
 						Text:             replyID,
-						RawEvent:         buildRawEvent("card_action", a.AdapterKey(), replyID, "", "", msg.ID, trimmed),
+						RawEvent:         buildRawEventWithMsgID("card_action", a.AdapterKey(), replyID, "", "", msg.ID, msg.ID, trimmed),
 					})
 					continue
 				}
@@ -2257,7 +2719,7 @@ func (a *whatsappCloudAdapter) ParseWebhookBatch(headers map[string]string, body
 						ExternalUserID:   "whatsapp_cloud:" + msg.From,
 						SenderName:       contactName,
 						Text:             strings.TrimSpace(msg.Text.Body),
-						RawEvent:         buildRawEvent("inbound_message", a.AdapterKey(), "", "", "", msg.ID, trimmed),
+						RawEvent:         buildRawEventWithMsgID("inbound_message", a.AdapterKey(), "", "", "", msg.ID, msg.ID, trimmed),
 					})
 				}
 			}
@@ -2390,9 +2852,9 @@ func (a *teamsAdapter) fetchBotFrameworkToken(ctx context.Context, client *http.
 	return a.cachedToken, nil
 }
 
-func (a *teamsAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error) {
+func (a *teamsAdapter) buildCardPayload(card *extsdk.AbstractCardIR) (map[string]any, string, error) {
 	if err := card.Validate(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	a.mu.RLock()
 	pwaBase := a.pwaBaseURL
@@ -2407,27 +2869,28 @@ func (a *teamsAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResul
 		"size":   "Medium",
 		"wrap":   true,
 	})
-	if strings.TrimSpace(card.Summary) != "" {
+	summaryTrim := strings.TrimSpace(card.Summary)
+	if summaryTrim != "" {
 		bodyItems = append(bodyItems, map[string]any{
 			"type": "TextBlock",
-			"text": strings.TrimSpace(card.Summary),
+			"text": summaryTrim,
 			"wrap": true,
 		})
 	}
 	for _, sec := range card.Sections {
-		if strings.TrimSpace(sec.Heading) != "" {
+		if heading := strings.TrimSpace(sec.Heading); heading != "" {
 			bodyItems = append(bodyItems, map[string]any{
 				"type":    "TextBlock",
-				"text":    strings.TrimSpace(sec.Heading),
+				"text":    heading,
 				"weight":  "Bolder",
 				"spacing": "Medium",
 				"wrap":    true,
 			})
 		}
-		if strings.TrimSpace(sec.Markdown) != "" && strings.TrimSpace(sec.Markdown) != strings.TrimSpace(card.Summary) {
+		if md := strings.TrimSpace(sec.Markdown); md != "" && md != summaryTrim {
 			bodyItems = append(bodyItems, map[string]any{
 				"type": "TextBlock",
-				"text": strings.TrimSpace(sec.Markdown),
+				"text": md,
 				"wrap": true,
 			})
 		}
@@ -2481,7 +2944,7 @@ func (a *teamsAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResul
 		"actions": actions,
 	}
 
-	payload := map[string]any{
+	return map[string]any{
 		"type": "message",
 		"text": card.FallbackText,
 		"attachments": []map[string]any{
@@ -2491,6 +2954,13 @@ func (a *teamsAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResul
 				"content":     adaptiveCard,
 			},
 		},
+	}, pwaURL, nil
+}
+
+func (a *teamsAdapter) RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error) {
+	payload, pwaURL, err := a.buildCardPayload(card)
+	if err != nil {
+		return nil, err
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -2525,17 +2995,31 @@ func (a *teamsAdapter) Send(ctx context.Context, client *http.Client, params Out
 	if convID == "" {
 		convID = defaultConv
 	}
+	updateMsgID := resolveUpdateMessageID(params)
+	isUpdate := updateMsgID != ""
 
 	var rendered *RenderCardResult
 	var bodyMap map[string]any
 	if params.Card != nil {
+		var pwaURL string
 		var err error
-		rendered, err = a.RenderCard(params.Card)
+		bodyMap, pwaURL, err = a.buildCardPayload(params.Card)
 		if err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal(rendered.NativePayload, &bodyMap); err != nil {
-			return nil, err
+		rawCard, err := json.Marshal(bodyMap)
+		if err != nil {
+			return nil, fmt.Errorf("marshal teams adaptive card payload: %w", err)
+		}
+		rendered = &RenderCardResult{
+			Adapter:               a.AdapterKey(),
+			Tier:                  tierNativeCard,
+			Dialect:               "teams_adaptive_card_1_5",
+			CardID:                params.Card.CardID,
+			MaxCallbackTokenBytes: extsdk.MaxCallbackTokenBytes,
+			NativePayload:         rawCard,
+			Text:                  params.Card.FallbackText,
+			FallbackURL:           pwaURL,
 		}
 	} else {
 		if strings.TrimSpace(params.Text) == "" {
@@ -2546,25 +3030,51 @@ func (a *teamsAdapter) Send(ctx context.Context, client *http.Client, params Out
 			"text": params.Text,
 		}
 	}
-	if strings.TrimSpace(params.ReplyTo) != "" {
+	if isUpdate {
+		bodyMap["id"] = updateMsgID
+	} else if strings.TrimSpace(params.ReplyTo) != "" {
 		bodyMap["replyToId"] = strings.TrimSpace(params.ReplyTo)
 	}
 
 	now := time.Now().UTC()
 	if effectiveDryRun(params.DryRun, cfgDryRun) {
+		extID := fmt.Sprintf("teams:dryrun:%d", now.UnixNano())
+		if isUpdate {
+			extID = updateMsgID
+		}
 		return &OutboundResult{
 			OK:                true,
-			ExternalMessageID: fmt.Sprintf("teams:dryrun:%d", now.UnixNano()),
+			ExternalMessageID: extID,
 			DeliveryID:        params.DeliveryID,
 			Adapter:           a.AdapterKey(),
 			DryRun:            true,
+			Updated:           isUpdate,
 			Rendered:          rendered,
 		}, nil
 	}
 
+	method := http.MethodPost
 	endpoint := webhookURL
 	token := ""
-	if endpoint == "" {
+	if isUpdate {
+		method = http.MethodPut
+		if serviceURL == "" || convID == "" {
+			return nil, errors.New("teams update requires service_url + target conversation (or dry_run)")
+		}
+		switch {
+		case accessToken != "":
+			token = accessToken
+		case appID != "" && appPassword != "":
+			var err error
+			token, err = a.fetchBotFrameworkToken(ctx, client, appID, appPassword, tenantID, tokenURL)
+			if err != nil {
+				return nil, err
+			}
+		default:
+			return nil, errors.New("teams update requires access_token or app_id + app_password for Entra OAuth2 token exchange (or dry_run)")
+		}
+		endpoint = strings.TrimRight(serviceURL, "/") + "/v3/conversations/" + url.PathEscape(convID) + "/activities/" + url.PathEscape(updateMsgID)
+	} else if endpoint == "" {
 		if serviceURL == "" || convID == "" {
 			return nil, errors.New("teams send requires webhook_url or service_url + target conversation (or dry_run)")
 		}
@@ -2587,11 +3097,14 @@ func (a *teamsAdapter) Send(ctx context.Context, client *http.Client, params Out
 	if err != nil {
 		return nil, err
 	}
-	status, respBody, err := postJSONSecure(ctx, client, endpoint, bearerTokenToHeader(token), payload, token, webhookURL)
+	status, respBody, err := doJSONSecure(ctx, client, method, endpoint, bearerTokenToHeader(token), nil, payload, token, webhookURL)
 	if err != nil {
 		return nil, err
 	}
 	extID := fmt.Sprintf("teams:%d", now.UnixNano())
+	if isUpdate {
+		extID = updateMsgID
+	}
 	var parsed struct {
 		ID string `json:"id"`
 	}
@@ -2603,6 +3116,7 @@ func (a *teamsAdapter) Send(ctx context.Context, client *http.Client, params Out
 		ExternalMessageID: extID,
 		DeliveryID:        params.DeliveryID,
 		Adapter:           a.AdapterKey(),
+		Updated:           isUpdate,
 		HTTPStatus:        status,
 		Rendered:          rendered,
 	}, nil
@@ -2698,13 +3212,17 @@ func (a *teamsAdapter) ParseWebhook(headers map[string]string, body []byte) (*In
 			if err := validateCallbackToken(cbToken); err != nil {
 				return nil, err
 			}
+			extMsgID := strings.TrimSpace(activity.ReplyToID)
+			if extMsgID == "" {
+				extMsgID = activity.ID
+			}
 			return &InboundParams{
 				ChannelID:        a.AdapterKey(),
 				ExternalThreadID: activity.Conversation.ID,
 				ExternalUserID:   "teams:" + actorID,
 				SenderName:       activity.From.Name,
 				Text:             cbToken,
-				RawEvent:         buildRawEvent("card_action", a.AdapterKey(), cbToken, cardID, actionID, activity.ID, trimmed),
+				RawEvent:         buildRawEventWithMsgID("card_action", a.AdapterKey(), cbToken, cardID, actionID, activity.ID, extMsgID, trimmed),
 			}, nil
 		}
 	}
@@ -2718,7 +3236,7 @@ func (a *teamsAdapter) ParseWebhook(headers map[string]string, body []byte) (*In
 				ExternalUserID:   "teams:" + actorID,
 				SenderName:       activity.From.Name,
 				Text:             cleanText,
-				RawEvent:         buildRawEvent("inbound_message", a.AdapterKey(), "", "", "", activity.ID, trimmed),
+				RawEvent:         buildRawEventWithMsgID("inbound_message", a.AdapterKey(), "", "", "", activity.ID, activity.ID, trimmed),
 			}, nil
 		}
 	}

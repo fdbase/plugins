@@ -2,7 +2,7 @@
   "schemaVersion": "fdbase.ext/v1",
   "id": "fdbase.channel-telegram",
   "slug": "channel-telegram",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "name": {
     "en": "Telegram",
     "zh-CN": "Telegram"

@@ -36,6 +36,9 @@ var (
 	reQuerySecret  = regexp.MustCompile(`(?i)([?&](?:access_token|refresh_token|id_token|token|api_key|apikey|key|secret|app_secret|client_secret|password|passwd|pwd|auth|authorization|cookie|session|session_id|sid|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|pat)=)[^&\s"'<>]+`)
 	reURLUserInfo  = regexp.MustCompile(`(?i)(https?://)([^/\s@]+)@`)
 
+	wsReplacer           = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ")
+	pathSanitizeReplacer = strings.NewReplacer("\x00", "", "/", "-", "\\", "-")
+
 	sensitiveQueryKeys = map[string]struct{}{
 		"token":                {},
 		"access_token":         {},
@@ -366,25 +369,40 @@ func sanitizeExternalURL(raw, fallback, baseURL string, allowCustomBase bool) st
 }
 
 func sanitizeAttachmentFilename(name string) string {
-	clean := strings.TrimSpace(name)
-	clean = strings.ReplaceAll(clean, "\x00", "")
-	clean = strings.ReplaceAll(clean, "/", "-")
-	clean = strings.ReplaceAll(clean, "\\", "-")
+	return sanitizePathSegment(name)
+}
+
+func sanitizePathSegment(raw string) string {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return ""
+	}
+	if strings.ContainsAny(clean, "\x00/\\") {
+		clean = pathSanitizeReplacer.Replace(clean)
+	}
 	for strings.Contains(clean, "..") {
 		clean = strings.ReplaceAll(clean, "..", "-")
 	}
 	return strings.TrimSpace(clean)
 }
 
-func sanitizePathSegment(raw string) string {
-	clean := strings.TrimSpace(raw)
-	clean = strings.ReplaceAll(clean, "\x00", "")
-	clean = strings.ReplaceAll(clean, "/", "-")
-	clean = strings.ReplaceAll(clean, "\\", "-")
-	for strings.Contains(clean, "..") {
-		clean = strings.ReplaceAll(clean, "..", "-")
+func containsFoldASCII(s, substr string) bool {
+	n := len(substr)
+	if n == 0 {
+		return true
 	}
-	return strings.TrimSpace(clean)
+	if len(s) < n {
+		return false
+	}
+	first := substr[0]
+	firstAlt := first ^ 0x20
+	for i := 0; i <= len(s)-n; i++ {
+		c := s[i]
+		if (c == first || c == firstAlt) && strings.EqualFold(s[i:i+n], substr) {
+			return true
+		}
+	}
+	return false
 }
 
 func collectSecretValues(m map[string]string, extra ...string) []string {
@@ -403,22 +421,42 @@ func collectSecretValues(m map[string]string, extra ...string) []string {
 }
 
 func scrubSecrets(msg string, secrets ...string) string {
+	if msg == "" {
+		return ""
+	}
 	out := msg
-	for _, sec := range secrets {
-		s := strings.TrimSpace(sec)
-		if s == "" {
-			continue
-		}
-		out = strings.ReplaceAll(out, s, "[REDACTED]")
-		if esc := url.QueryEscape(s); esc != s && esc != "" {
-			out = strings.ReplaceAll(out, esc, "[REDACTED]")
+	if len(secrets) > 0 {
+		hasEscaped := strings.ContainsAny(out, "%+")
+		for _, sec := range secrets {
+			s := strings.TrimSpace(sec)
+			if s == "" {
+				continue
+			}
+			if strings.Contains(out, s) {
+				out = strings.ReplaceAll(out, s, "[REDACTED]")
+			}
+			if hasEscaped {
+				if esc := url.QueryEscape(s); esc != s && esc != "" && strings.Contains(out, esc) {
+					out = strings.ReplaceAll(out, esc, "[REDACTED]")
+				}
+			}
 		}
 	}
-	out = reURLUserInfo.ReplaceAllString(out, "${1}[REDACTED]@")
-	out = reQuerySecret.ReplaceAllString(out, "${1}[REDACTED]")
-	out = reAuthHeader.ReplaceAllString(out, "${1}${2} [REDACTED]")
-	out = reCookieHeader.ReplaceAllString(out, "${1}: [REDACTED]")
-	out = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(out)
+	if strings.IndexByte(out, '@') >= 0 && strings.Contains(out, "://") {
+		out = reURLUserInfo.ReplaceAllString(out, "${1}[REDACTED]@")
+	}
+	if strings.IndexByte(out, '=') >= 0 && strings.ContainsAny(out, "?&") {
+		out = reQuerySecret.ReplaceAllString(out, "${1}[REDACTED]")
+	}
+	if containsFoldASCII(out, "bearer") || containsFoldASCII(out, "basic") {
+		out = reAuthHeader.ReplaceAllString(out, "${1}${2} [REDACTED]")
+	}
+	if containsFoldASCII(out, "cookie") {
+		out = reCookieHeader.ReplaceAllString(out, "${1}: [REDACTED]")
+	}
+	if strings.ContainsAny(out, "\r\n\t") {
+		out = wsReplacer.Replace(out)
+	}
 	out = strings.TrimSpace(out)
 	if len(out) > maxSanitizedErrLen {
 		out = out[:maxSanitizedErrLen] + "..."

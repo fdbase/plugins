@@ -2,7 +2,7 @@
   "schemaVersion": "fdbase.ext/v1",
   "id": "fdbase.channel-wechat-clawbot",
   "slug": "channel-wechat-clawbot",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "name": {
     "en": "WeChat",
     "zh-CN": "微信"
