@@ -45,7 +45,7 @@ type ToneIRDocument struct {
 }
 
 // RenderToneIR compiles a DeckPayload into XSS-sanitized FDBase L1 Tone IR (tone.blocks/v1).
-// Uses strictly canonical STANDARD_TONE_BLOCK_TYPES so fdbase/mobile renders natively with zero WebView.
+// Uses strictly canonical STANDARD_TONE_BLOCK_TYPES so fdbase/ios and fdbase/android render natively with zero WebView.
 func RenderToneIR(deck *DeckPayload) (*ToneIRDocument, error) {
 	if deck == nil {
 		return nil, errors.New("deck is required")
