@@ -1,0 +1,369 @@
+schemaVersion: fdbase.ontology/v1
+namespace: pm
+description: Unified FDBase PM ontology powered by ext-pm (wire_provider) with polymorphic interfaces, OSP/PSP security policies, and HITL-governed Kinetic actions.
+
+interfaces:
+  - id: work_item
+    displayName:
+      en: Work Item
+      zh-CN: 统一工作项
+    properties:
+      - item_key
+      - title
+      - status_category
+      - status_raw
+      - priority
+      - assignee_id
+      - due_date
+      - board_ref
+      - source_system
+      - source_pk
+      - source_etag
+      - context_project_uri
+
+  - id: trackable
+    displayName:
+      en: Trackable
+      zh-CN: 可追踪进度实体
+    properties:
+      - title
+      - status_category
+      - owner_id
+      - start_date
+      - target_date
+      - progress_pct
+
+  - id: milestone
+    displayName:
+      en: Milestone
+      zh-CN: 里程碑契约
+    properties:
+      - title
+      - target_date
+      - status_category
+      - owner_id
+      - board_ref
+
+  - id: project_container
+    displayName:
+      en: Project Container
+      zh-CN: 项目容器契约
+    properties:
+      - board_key
+      - title
+      - status_category
+      - owner_id
+      - department
+      - context_project_uri
+
+objectTypes:
+  - id: pm_board
+    displayName:
+      en: Project Board
+      zh-CN: 项目板
+    implements:
+      - project_container
+      - trackable
+    interfaceMappings:
+      project_container:
+        board_key: key_prefix
+        title: name
+        status_category: status
+        owner_id: owner_id
+        department: department
+        context_project_uri: context_project_uri
+      trackable:
+        title: name
+        status_category: status
+        owner_id: owner_id
+        start_date: start_date
+        target_date: target_date
+        progress_pct: progress_pct
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-pm
+      resourceType: board
+    primaryKey: id
+    titleProperty: name
+    properties:
+      - { key: id, displayName: { en: Board ID, zh-CN: 项目板 ID }, type: text, required: true, unique: true }
+      - { key: key_prefix, displayName: { en: Board Key, zh-CN: 项目代号 }, type: text, required: true, unique: true, indexed: true }
+      - { key: name, displayName: { en: Name, zh-CN: 名称 }, type: text, required: true }
+      - { key: status, displayName: { en: Status, zh-CN: 状态 }, type: single_select, enumValues: ["planned", "active", "on_hold", "completed", "cancelled"], required: true, default: "active" }
+      - { key: owner_id, displayName: { en: Owner, zh-CN: 负责人 }, type: text, required: true, indexed: true }
+      - { key: department, displayName: { en: Department, zh-CN: 所属部门 }, type: text, indexed: true }
+      - { key: start_date, displayName: { en: Start Date, zh-CN: 开始日期 }, type: date }
+      - { key: target_date, displayName: { en: Target Date, zh-CN: 目标完成日期 }, type: date }
+      - { key: progress_pct, displayName: { en: Progress %, zh-CN: 完成进度 }, type: percent, default: 0 }
+      - { key: visibility, displayName: { en: Visibility, zh-CN: 可见性 }, type: single_select, enumValues: ["space", "private"], default: "space" }
+      - { key: context_project_uri, displayName: { en: Context Project URI, zh-CN: 项目上下文记忆 URI }, type: uri }
+      - { key: budget_cents, displayName: { en: Approved Budget (Cents), zh-CN: 核定预算 }, type: currency, sensitivity: confidential }
+      - { key: actual_cost_cents, displayName: { en: Actual Cost (Cents), zh-CN: 已发生成本 }, type: currency, sensitivity: confidential }
+    policies:
+      rowFilter: "object.visibility == 'space' or principal.role == 'admin' or object.owner_id == principal.user_id or object.id in principal.attrs.board_ids"
+      propertyMasks:
+        - { property: budget_cents, allowWhen: "principal.role == 'admin' or principal.attrs.department in ['finance', 'pmo']", maskValue: null }
+        - { property: actual_cost_cents, allowWhen: "principal.role == 'admin' or principal.attrs.department in ['finance', 'pmo']", maskValue: null }
+
+  - id: pm_cycle
+    displayName:
+      en: Cycle / Sprint
+      zh-CN: 迭代周期
+    implements:
+      - trackable
+    interfaceMappings:
+      trackable:
+        title: name
+        status_category: status
+        owner_id: owner_id
+        start_date: start_date
+        target_date: end_date
+        progress_pct: progress_pct
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-pm
+      resourceType: cycle
+    primaryKey: id
+    titleProperty: name
+    properties:
+      - { key: id, displayName: { en: Cycle ID, zh-CN: 迭代 ID }, type: text, required: true, unique: true }
+      - { key: board_id, displayName: { en: Board ID, zh-CN: 所属项目板 }, type: text, required: true, indexed: true }
+      - { key: name, displayName: { en: Cycle Name, zh-CN: 迭代名称 }, type: text, required: true }
+      - { key: status, displayName: { en: Status, zh-CN: 迭代状态 }, type: single_select, enumValues: ["planned", "active", "completed", "cancelled"], required: true, default: "planned" }
+      - { key: owner_id, displayName: { en: Cycle Lead, zh-CN: 迭代负责人 }, type: text }
+      - { key: start_date, displayName: { en: Start Date, zh-CN: 开始日期 }, type: date, required: true }
+      - { key: end_date, displayName: { en: End Date, zh-CN: 结束日期 }, type: date, required: true }
+      - { key: progress_pct, displayName: { en: Progress %, zh-CN: 完成率 }, type: percent, default: 0 }
+    policies:
+      rowFilter: "principal.role == 'admin' or object.board_id in principal.attrs.board_ids"
+
+  - id: pm_milestone
+    displayName:
+      en: Milestone
+      zh-CN: 里程碑
+    implements:
+      - milestone
+      - trackable
+    interfaceMappings:
+      milestone:
+        title: title
+        target_date: target_date
+        status_category: status
+        owner_id: owner_id
+        board_ref: board_id
+      trackable:
+        title: title
+        status_category: status
+        owner_id: owner_id
+        start_date: target_date
+        target_date: target_date
+        progress_pct: progress_pct
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-pm
+      resourceType: milestone
+    primaryKey: id
+    titleProperty: title
+    properties:
+      - { key: id, displayName: { en: Milestone ID, zh-CN: 里程碑 ID }, type: text, required: true, unique: true }
+      - { key: board_id, displayName: { en: Board ID, zh-CN: 所属项目板 }, type: text, required: true, indexed: true }
+      - { key: title, displayName: { en: Title, zh-CN: 里程碑名称 }, type: text, required: true }
+      - { key: status, displayName: { en: Status, zh-CN: 状态 }, type: single_select, enumValues: ["planned", "on_track", "at_risk", "delayed", "achieved", "cancelled"], required: true, default: "planned" }
+      - { key: target_date, displayName: { en: Target Date, zh-CN: 目标日期 }, type: date, required: true }
+      - { key: owner_id, displayName: { en: Owner, zh-CN: 负责人 }, type: text }
+      - { key: progress_pct, displayName: { en: Progress %, zh-CN: 完成度 }, type: percent, default: 0 }
+    policies:
+      rowFilter: "principal.role == 'admin' or object.board_id in principal.attrs.board_ids"
+
+  - id: pm_work_item
+    displayName:
+      en: Work Item
+      zh-CN: 工作项
+    implements:
+      - work_item
+    interfaceMappings:
+      work_item:
+        item_key: item_key
+        title: title
+        status_category: status_category
+        status_raw: status_raw
+        priority: priority
+        assignee_id: assignee_id
+        due_date: due_date
+        board_ref: board_id
+        source_system: source_system
+        source_pk: source_pk
+        source_etag: source_etag
+        context_project_uri: context_project_uri
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-pm
+      resourceType: work_item
+    primaryKey: id
+    titleProperty: title
+    properties:
+      - { key: id, displayName: { en: ID, zh-CN: 工作项 ID }, type: text, required: true, unique: true }
+      - { key: item_key, displayName: { en: Key, zh-CN: 编号 }, type: text, required: true, unique: true, indexed: true }
+      - { key: board_id, displayName: { en: Board ID, zh-CN: 所属项目板 }, type: text, required: true, indexed: true }
+      - { key: cycle_id, displayName: { en: Cycle ID, zh-CN: 所属迭代 }, type: text, indexed: true }
+      - { key: milestone_id, displayName: { en: Milestone ID, zh-CN: 所属里程碑 }, type: text, indexed: true }
+      - { key: parent_id, displayName: { en: Parent ID, zh-CN: 父工作项 }, type: text, indexed: true }
+      - { key: kind, displayName: { en: Kind, zh-CN: 类型 }, type: single_select, enumValues: ["epic", "story", "task", "bug", "subtask", "risk"], required: true, default: "task" }
+      - { key: title, displayName: { en: Title, zh-CN: 标题 }, type: text, required: true }
+      - { key: status_category, displayName: { en: Status Category, zh-CN: 规范状态 }, type: single_select, enumValues: ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"], required: true, default: "todo" }
+      - { key: status_raw, displayName: { en: Workflow Status, zh-CN: 流程状态 }, type: text, default: "todo" }
+      - { key: priority, displayName: { en: Priority, zh-CN: 优先级 }, type: single_select, enumValues: ["P0", "P1", "P2", "P3"], required: true, default: "P2" }
+      - { key: assignee_id, displayName: { en: Assignee, zh-CN: 负责人 }, type: text, indexed: true }
+      - { key: due_date, displayName: { en: Due Date, zh-CN: 截止日期 }, type: date, indexed: true }
+      - { key: hourly_cost_cents, displayName: { en: Hourly Cost, zh-CN: 工时单价 }, type: currency, sensitivity: confidential }
+      - { key: cost_cents, displayName: { en: Labor Cost, zh-CN: 估算人力成本 }, type: currency, sensitivity: restricted }
+      - { key: internal_risk_note, displayName: { en: Internal Risk Note, zh-CN: 内部风险备注 }, type: text, sensitivity: restricted }
+      - { key: source_system, displayName: { en: Source System, zh-CN: 来源系统 }, type: text, default: "fdbase_pm" }
+      - { key: source_pk, displayName: { en: Source PK, zh-CN: 源系统主键 }, type: text }
+      - { key: source_etag, displayName: { en: Source ETag, zh-CN: 乐观锁版本 }, type: text }
+      - { key: context_project_uri, displayName: { en: Context Project URI, zh-CN: 关联项目上下文 }, type: uri }
+    policies:
+      rowFilter: "principal.role == 'admin' or object.assignee_id == principal.user_id or object.board_id in principal.attrs.board_ids"
+      propertyMasks:
+        - { property: hourly_cost_cents, allowWhen: "principal.role == 'admin' or principal.attrs.department in ['finance', 'pmo']", maskValue: null }
+        - { property: cost_cents, allowWhen: "principal.role == 'admin' or principal.attrs.department in ['finance', 'pmo']", maskValue: null }
+        - { property: internal_risk_note, allowWhen: "principal.role == 'admin' or principal.attrs.clearance in ['manager', 'pmo']", maskValue: null }
+
+  - id: pm_comment
+    displayName:
+      en: Work Item Comment
+      zh-CN: 任务评论
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-pm
+      resourceType: comment
+    primaryKey: id
+    titleProperty: body_md
+    properties:
+      - { key: id, displayName: { en: Comment ID, zh-CN: 评论 ID }, type: text, required: true, unique: true }
+      - { key: board_id, displayName: { en: Board ID, zh-CN: 所属项目板 }, type: text, required: true, indexed: true }
+      - { key: item_id, displayName: { en: Work Item ID, zh-CN: 所属工作项 }, type: text, required: true, indexed: true }
+      - { key: author_id, displayName: { en: Author ID, zh-CN: 作者 }, type: text, indexed: true }
+      - { key: body_md, displayName: { en: Body, zh-CN: 评论正文 }, type: text, required: true }
+      - { key: source_comment_id, displayName: { en: External Comment ID, zh-CN: 外源评论主键 }, type: text }
+    policies:
+      rowFilter: "principal.role == 'admin' or object.board_id in principal.attrs.board_ids"
+
+  - id: pm_intake_item
+    displayName:
+      en: Triage Inbox Item
+      zh-CN: 待审任务草稿
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-pm
+      resourceType: intake_item
+    primaryKey: id
+    titleProperty: proposed_title
+    properties:
+      - { key: id, displayName: { en: Intake ID, zh-CN: 草稿 ID }, type: text, required: true, unique: true }
+      - { key: board_id, displayName: { en: Board ID, zh-CN: 所属项目板 }, type: text, required: true, indexed: true }
+      - { key: source_type, displayName: { en: Source Type, zh-CN: 来源渠道 }, type: single_select, enumValues: ["meeting", "conversation", "workflow", "quick_capture", "agent"], required: true }
+      - { key: source_uri, displayName: { en: Source Evidence URI, zh-CN: 来源依据 URI }, type: uri }
+      - { key: proposed_title, displayName: { en: Proposed Title, zh-CN: 建议标题 }, type: text, required: true }
+      - { key: status, displayName: { en: Triage Status, zh-CN: 审核状态 }, type: single_select, enumValues: ["pending", "accepted", "merged", "dismissed"], required: true, default: "pending" }
+      - { key: confidence, displayName: { en: Confidence, zh-CN: 置信度 }, type: number }
+      - { key: target_item_id, displayName: { en: Target Work Item ID, zh-CN: 关联转正任务 }, type: text }
+    policies:
+      rowFilter: "principal.role == 'admin' or object.board_id in principal.attrs.board_ids"
+
+linkTypes:
+  - { id: board_cycles, displayName: { en: Board Cycles, zh-CN: 项目迭代 }, from: pm_board, to: pm_cycle, cardinality: one_to_many, join: { fromProperty: id, toProperty: board_id } }
+  - { id: board_milestones, displayName: { en: Board Milestones, zh-CN: 项目里程碑 }, from: pm_board, to: pm_milestone, cardinality: one_to_many, join: { fromProperty: id, toProperty: board_id } }
+  - { id: board_work_items, displayName: { en: Board Work Items, zh-CN: 项目工作项 }, from: pm_board, to: pm_work_item, cardinality: one_to_many, join: { fromProperty: id, toProperty: board_id } }
+  - { id: board_intake_items, displayName: { en: Board Intake Items, zh-CN: 项目待审草稿 }, from: pm_board, to: pm_intake_item, cardinality: one_to_many, join: { fromProperty: id, toProperty: board_id } }
+  - { id: work_item_subtasks, displayName: { en: Subtasks, zh-CN: 父子层级 }, from: pm_work_item, to: pm_work_item, cardinality: one_to_many, join: { fromProperty: id, toProperty: parent_id } }
+  - { id: work_item_comments, displayName: { en: Work Item Comments, zh-CN: 任务评论 }, from: pm_work_item, to: pm_comment, cardinality: one_to_many, join: { fromProperty: id, toProperty: item_id } }
+  - { id: work_item_blocks, displayName: { en: Blocking Dependency, zh-CN: 阻塞依赖 }, from: pm_work_item, to: pm_work_item, cardinality: many_to_many, storage: link_table }
+
+actionTypes:
+  - id: update_work_item_priority
+    displayName:
+      en: Update Work Item Priority
+      zh-CN: 变更工作项优先级
+    riskLevel: L2
+    parameters:
+      - { name: item, type: object_ref, objectType: pm_work_item, required: true }
+      - { name: new_priority, type: text, required: true }
+      - { name: reason, type: text, required: true }
+    validations:
+      - { expr: "params.new_priority in ['P0', 'P1', 'P2', 'P3']", message: "Priority must be P0-P3" }
+      - { expr: "target.item.status_category not in ['done', 'cancelled']", message: "Cannot reprioritize closed work item" }
+    hitl:
+      requireApprovalWhen: "params.new_priority == 'P0' or target.item.priority == 'P0'"
+      approverRoles: [pm_lead, eng_manager]
+    effects:
+      - kind: mutate_object
+        target: item
+        patch:
+          priority: "${params.new_priority}"
+      - kind: emit_event
+        type: ext.pm.work_item.updated
+        payload:
+          item_id: "${params.item}"
+          old_priority: "${target.item.priority}"
+          new_priority: "${params.new_priority}"
+          reason: "${params.reason}"
+
+  - id: reschedule_work_item_cycle
+    displayName:
+      en: Reschedule Across Cycle
+      zh-CN: 跨迭代调期
+    riskLevel: L2
+    parameters:
+      - { name: item, type: object_ref, objectType: pm_work_item, required: true }
+      - { name: target_cycle, type: object_ref, objectType: pm_cycle, required: true }
+      - { name: new_due_date, type: date, required: true }
+      - { name: delay_days, type: integer, required: true }
+      - { name: reason, type: text, required: true }
+    validations:
+      - { expr: "target.target_cycle.status in ['planned', 'active']", message: "Target cycle must be planned or active" }
+      - { expr: "params.delay_days >= 0", message: "Delay days must be non-negative" }
+    hitl:
+      requireApprovalWhen: "target.item.cycle_id != params.target_cycle or params.delay_days > 3 or target.item.priority in ['P0', 'P1']"
+      approverRoles: [pm_lead, pmo_admin]
+    effects:
+      - kind: mutate_object
+        target: item
+        patch:
+          cycle_id: "${params.target_cycle}"
+          due_date: "${params.new_due_date}"
+      - kind: emit_event
+        type: ext.pm.reschedule.proposed
+        payload:
+          item_id: "${params.item}"
+          from_cycle_id: "${target.item.cycle_id}"
+          to_cycle_id: "${params.target_cycle}"
+          delay_days: "${params.delay_days}"
+          reason: "${params.reason}"
+
+  - id: reschedule_milestone
+    displayName:
+      en: Reschedule Milestone Target Date
+      zh-CN: 调整里程碑目标日期
+    riskLevel: L2
+    parameters:
+      - { name: milestone, type: object_ref, objectType: pm_milestone, required: true }
+      - { name: new_target_date, type: date, required: true }
+      - { name: reason, type: text, required: true }
+    validations:
+      - { expr: "target.milestone.status not in ['achieved', 'cancelled']", message: "Cannot reschedule closed milestone" }
+    hitl:
+      alwaysRequire: true
+      approverRoles: [pm_lead, pmo_admin]
+    effects:
+      - kind: mutate_object
+        target: milestone
+        patch:
+          target_date: "${params.new_target_date}"
+          status: "delayed"
+      - kind: emit_event
+        type: ext.pm.milestone.at_risk
+        payload:
+          milestone_id: "${params.milestone}"
+          new_target_date: "${params.new_target_date}"
+          reason: "${params.reason}"
