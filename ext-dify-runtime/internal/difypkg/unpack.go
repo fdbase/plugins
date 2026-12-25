@@ -91,25 +91,42 @@ func ParseRSAPublicKeyPEM(pemBytes []byte) (*rsa.PublicKey, error) {
 	return rsaPub, nil
 }
 
-// UnpackFile safely extracts a .difypkg archive from disk into destDir.
+// UnpackFile safely extracts a .difypkg archive from disk into destDir using
+// streaming zip.OpenReader (avoiding unbounded full-file reads into memory).
 func UnpackFile(zipPath, destDir string, opts UnpackOptions) error {
-	raw, err := os.ReadFile(zipPath)
+	opts = opts.normalized()
+	st, err := os.Stat(zipPath)
 	if err != nil {
-		return fmt.Errorf("difypkg: read archive %q: %w", zipPath, err)
+		return fmt.Errorf("difypkg: stat archive %q: %w", zipPath, err)
 	}
-	return UnpackBytes(raw, destDir, opts)
+	if st.Size() > opts.MaxTotalBytes {
+		return fmt.Errorf("%w: archive file size %d exceeds limit %d", ErrZipBomb, st.Size(), opts.MaxTotalBytes)
+	}
+	rc, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return fmt.Errorf("difypkg: open zip archive %q: %w", zipPath, err)
+	}
+	defer rc.Close()
+	return unpackZipReader(&rc.Reader, destDir, opts)
 }
 
 // UnpackBytes safely extracts a .difypkg archive from memory into destDir.
 func UnpackBytes(raw []byte, destDir string, opts UnpackOptions) error {
 	opts = opts.normalized()
-	if strings.TrimSpace(destDir) == "" {
-		return errors.New("difypkg: destination directory is required")
+	if int64(len(raw)) > opts.MaxTotalBytes {
+		return fmt.Errorf("%w: archive size %d exceeds limit %d", ErrZipBomb, len(raw), opts.MaxTotalBytes)
 	}
-
 	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
 	if err != nil {
 		return fmt.Errorf("difypkg: open zip archive: %w", err)
+	}
+	return unpackZipReader(zr, destDir, opts)
+}
+
+func unpackZipReader(zr *zip.Reader, destDir string, opts UnpackOptions) error {
+	opts = opts.normalized()
+	if strings.TrimSpace(destDir) == "" {
+		return errors.New("difypkg: destination directory is required")
 	}
 	if len(zr.File) == 0 {
 		return errors.New("difypkg: archive is empty")
@@ -119,7 +136,7 @@ func UnpackBytes(raw []byte, destDir string, opts UnpackOptions) error {
 	}
 
 	if opts.RequireSignature {
-		if err := VerifyArchiveSignature(zr, opts.PublicKeys); err != nil {
+		if err := VerifyArchiveSignatureWithOptions(zr, opts); err != nil {
 			return err
 		}
 	}
@@ -131,7 +148,11 @@ func UnpackBytes(raw []byte, destDir string, opts UnpackOptions) error {
 	if err := os.MkdirAll(cleanDest, 0o750); err != nil {
 		return fmt.Errorf("difypkg: create destination dir: %w", err)
 	}
-	destPrefix := cleanDest + string(os.PathSeparator)
+	root, err := os.OpenRoot(cleanDest)
+	if err != nil {
+		return fmt.Errorf("difypkg: open root dir: %w", err)
+	}
+	defer root.Close()
 
 	seen := make(map[string]struct{}, len(zr.File))
 	var totalBytes int64
@@ -156,13 +177,13 @@ func UnpackBytes(raw []byte, destDir string, opts UnpackOptions) error {
 			return fmt.Errorf("difypkg: unsupported special file mode in %q", f.Name)
 		}
 
-		targetPath := filepath.Join(cleanDest, filepath.FromSlash(rel))
-		if !strings.HasPrefix(targetPath, destPrefix) {
-			return fmt.Errorf("%w: %q escapes destination", ErrPathTraversal, f.Name)
+		// Reject any pre-existing symlink along any ancestor or target component within root.
+		if err := ensureNoSymlinkComponents(root, rel); err != nil {
+			return err
 		}
 
 		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(targetPath, 0o750); err != nil {
+			if err := mkdirAllNoSymlink(root, rel, 0o750); err != nil {
 				return fmt.Errorf("difypkg: create dir %q: %w", rel, err)
 			}
 			continue
@@ -172,19 +193,27 @@ func UnpackBytes(raw []byte, destDir string, opts UnpackOptions) error {
 			return fmt.Errorf("%w: entry %q declared size %d exceeds %d", ErrZipBomb, rel, f.UncompressedSize64, opts.MaxFileBytes)
 		}
 
-		if err := os.MkdirAll(filepath.Dir(targetPath), 0o750); err != nil {
-			return fmt.Errorf("difypkg: create parent dir for %q: %w", rel, err)
+		if dir := path.Dir(rel); dir != "." && dir != "" {
+			if err := mkdirAllNoSymlink(root, dir, 0o750); err != nil {
+				return fmt.Errorf("difypkg: create parent dir for %q: %w", rel, err)
+			}
 		}
 
-		written, err := extractEntryBounded(f, targetPath, opts, &totalBytes)
+		written, err := extractEntryBounded(root, f, rel, opts, &totalBytes)
 		if err != nil {
 			return err
 		}
-		if written > zipRatioCheckThreshold && f.CompressedSize64 > 0 {
-			ratio := float64(written) / float64(f.CompressedSize64)
-			if ratio > float64(opts.MaxCompressionRatio) {
-				_ = os.Remove(targetPath)
-				return fmt.Errorf("%w: entry %q compression ratio %.1f exceeds %d", ErrZipBomb, rel, ratio, opts.MaxCompressionRatio)
+		if written > zipRatioCheckThreshold {
+			if f.Method != zip.Store && f.CompressedSize64 == 0 {
+				_ = root.Remove(rel)
+				return fmt.Errorf("%w: entry %q non-store entry reports zero compressed size", ErrZipBomb, rel)
+			}
+			if f.CompressedSize64 > 0 {
+				ratio := float64(written) / float64(f.CompressedSize64)
+				if ratio > float64(opts.MaxCompressionRatio) {
+					_ = root.Remove(rel)
+					return fmt.Errorf("%w: entry %q compression ratio %.1f exceeds %d", ErrZipBomb, rel, ratio, opts.MaxCompressionRatio)
+				}
 			}
 		}
 	}
@@ -192,21 +221,74 @@ func UnpackBytes(raw []byte, destDir string, opts UnpackOptions) error {
 	return nil
 }
 
-func extractEntryBounded(f *zip.File, targetPath string, opts UnpackOptions, totalBytes *int64) (int64, error) {
+func ensureNoSymlinkComponents(root *os.Root, rel string) error {
+	parts := strings.Split(rel, "/")
+	cur := ""
+	for _, seg := range parts {
+		if cur == "" {
+			cur = seg
+		} else {
+			cur = cur + "/" + seg
+		}
+		st, err := root.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("%w: stat %q: %v", ErrSymlinkDenied, cur, err)
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: path component %q is a symlink", ErrSymlinkDenied, cur)
+		}
+	}
+	return nil
+}
+
+func mkdirAllNoSymlink(root *os.Root, rel string, perm os.FileMode) error {
+	parts := strings.Split(rel, "/")
+	cur := ""
+	for _, seg := range parts {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if cur == "" {
+			cur = seg
+		} else {
+			cur = cur + "/" + seg
+		}
+		st, err := root.Lstat(cur)
+		if err == nil {
+			if st.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: parent component %q is a symlink", ErrSymlinkDenied, cur)
+			}
+			if !st.IsDir() {
+				return fmt.Errorf("path component %q exists and is not a directory", cur)
+			}
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := root.Mkdir(cur, perm); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func extractEntryBounded(root *os.Root, f *zip.File, rel string, opts UnpackOptions, totalBytes *int64) (int64, error) {
 	rc, err := f.Open()
 	if err != nil {
 		return 0, fmt.Errorf("difypkg: open entry %q: %w", f.Name, err)
 	}
 	defer rc.Close()
 
-	// Ensure no pre-existing symlink is traversed at targetPath.
-	if st, err := os.Lstat(targetPath); err == nil {
-		if st.Mode()&os.ModeSymlink != 0 {
-			return 0, fmt.Errorf("%w: destination %q is a symlink", ErrSymlinkDenied, targetPath)
-		}
+	// Ensure no pre-existing symlink exists at any path component.
+	if err := ensureNoSymlinkComponents(root, rel); err != nil {
+		return 0, err
 	}
 
-	out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
+	out, err := root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
 	if err != nil {
 		return 0, fmt.Errorf("difypkg: create file %q: %w", f.Name, err)
 	}
@@ -214,7 +296,7 @@ func extractEntryBounded(f *zip.File, targetPath string, opts UnpackOptions, tot
 	remaining := opts.MaxTotalBytes - *totalBytes
 	if remaining < 0 {
 		_ = out.Close()
-		_ = os.Remove(targetPath)
+		_ = root.Remove(rel)
 		return 0, fmt.Errorf("%w: total uncompressed bytes exceeded %d", ErrZipBomb, opts.MaxTotalBytes)
 	}
 	entryLimit := opts.MaxFileBytes
@@ -225,21 +307,21 @@ func extractEntryBounded(f *zip.File, targetPath string, opts UnpackOptions, tot
 	n, copyErr := io.Copy(out, io.LimitReader(rc, entryLimit+1))
 	closeErr := out.Close()
 	if copyErr != nil {
-		_ = os.Remove(targetPath)
+		_ = root.Remove(rel)
 		return 0, fmt.Errorf("difypkg: extract %q: %w", f.Name, copyErr)
 	}
 	if closeErr != nil {
-		_ = os.Remove(targetPath)
+		_ = root.Remove(rel)
 		return 0, fmt.Errorf("difypkg: close %q: %w", f.Name, closeErr)
 	}
 	if n > entryLimit {
-		_ = os.Remove(targetPath)
+		_ = root.Remove(rel)
 		return 0, fmt.Errorf("%w: entry %q actual size exceeds safety cap (%d bytes)", ErrZipBomb, f.Name, entryLimit)
 	}
 
 	*totalBytes += n
 	if *totalBytes > opts.MaxTotalBytes {
-		_ = os.Remove(targetPath)
+		_ = root.Remove(rel)
 		return 0, fmt.Errorf("%w: total uncompressed size %d exceeds limit %d", ErrZipBomb, *totalBytes, opts.MaxTotalBytes)
 	}
 	return n, nil
@@ -290,9 +372,17 @@ type zipCommentSignature struct {
 }
 
 // VerifyArchiveSignature validates a .difypkg ZIP comment RSA-SHA256 signature
-// against one of the trusted public keys.
+// against one of the trusted public keys using default safety limits.
 func VerifyArchiveSignature(zr *zip.Reader, pubKeys []*rsa.PublicKey) error {
-	if len(pubKeys) == 0 {
+	return VerifyArchiveSignatureWithOptions(zr, UnpackOptions{PublicKeys: pubKeys})
+}
+
+// VerifyArchiveSignatureWithOptions validates a .difypkg ZIP comment RSA-SHA256 signature
+// while strictly enforcing path sanitization, symlink rejection, per-file & cumulative
+// Zip Bomb decompression limits, and entry path binding in the digest.
+func VerifyArchiveSignatureWithOptions(zr *zip.Reader, opts UnpackOptions) error {
+	opts = opts.normalized()
+	if len(opts.PublicKeys) == 0 {
 		return fmt.Errorf("%w: no trusted public keys configured", ErrSignature)
 	}
 	comment := strings.TrimSpace(zr.Comment)
@@ -311,12 +401,12 @@ func VerifyArchiveSignature(zr *zip.Reader, pubKeys []*rsa.PublicKey) error {
 		return fmt.Errorf("%w: decode base64 signature: %v", ErrSignature, err)
 	}
 
-	digest, err := computeArchiveDigest(zr, sig.Time)
+	digest, err := computeArchiveDigest(zr, sig.Time, opts)
 	if err != nil {
 		return err
 	}
 
-	for _, pub := range pubKeys {
+	for _, pub := range opts.PublicKeys {
 		if pub == nil {
 			continue
 		}
@@ -327,25 +417,80 @@ func VerifyArchiveSignature(zr *zip.Reader, pubKeys []*rsa.PublicKey) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("%w: signature verification failed against %d key(s)", ErrSignature, len(pubKeys))
+	return fmt.Errorf("%w: signature verification failed against %d key(s)", ErrSignature, len(opts.PublicKeys))
 }
 
-func computeArchiveDigest(zr *zip.Reader, createdAt int64) ([32]byte, error) {
+func computeArchiveDigest(zr *zip.Reader, createdAt int64, opts UnpackOptions) ([32]byte, error) {
+	opts = opts.normalized()
+	if len(zr.File) > opts.MaxFiles {
+		return [32]byte{}, fmt.Errorf("%w: file count %d exceeds limit %d", ErrZipBomb, len(zr.File), opts.MaxFiles)
+	}
 	h := sha256.New()
+	seen := make(map[string]struct{}, len(zr.File))
+	var totalBytes int64
+
 	for _, f := range zr.File {
+		rel, err := sanitizeArchivePath(f.Name)
+		if err != nil {
+			return [32]byte{}, err
+		}
+		if rel == "" {
+			continue
+		}
+		if _, dup := seen[rel]; dup {
+			return [32]byte{}, fmt.Errorf("%w: %q", ErrDuplicateEntry, rel)
+		}
+		seen[rel] = struct{}{}
+		if isSymlinkEntry(f) {
+			return [32]byte{}, fmt.Errorf("%w: %q", ErrSymlinkDenied, f.Name)
+		}
+		if isSpecialFileEntry(f) {
+			return [32]byte{}, fmt.Errorf("difypkg: unsupported special file mode in %q", f.Name)
+		}
 		if f.FileInfo().IsDir() {
 			continue
 		}
+		if f.UncompressedSize64 > uint64(opts.MaxFileBytes) {
+			return [32]byte{}, fmt.Errorf("%w: entry %q declared size %d exceeds %d", ErrZipBomb, rel, f.UncompressedSize64, opts.MaxFileBytes)
+		}
+		remaining := opts.MaxTotalBytes - totalBytes
+		if remaining < 0 {
+			return [32]byte{}, fmt.Errorf("%w: total uncompressed bytes exceeded %d", ErrZipBomb, opts.MaxTotalBytes)
+		}
+		entryLimit := opts.MaxFileBytes
+		if remaining < entryLimit {
+			entryLimit = remaining
+		}
+
 		rc, err := f.Open()
 		if err != nil {
-			return [32]byte{}, fmt.Errorf("difypkg: hash entry %q: %w", f.Name, err)
+			return [32]byte{}, fmt.Errorf("difypkg: hash entry %q: %w", rel, err)
 		}
 		fh := sha256.New()
-		if _, err := io.Copy(fh, io.LimitReader(rc, DefaultMaxFileBytes+1)); err != nil {
-			_ = rc.Close()
-			return [32]byte{}, fmt.Errorf("difypkg: read entry %q for hash: %w", f.Name, err)
-		}
+		n, copyErr := io.Copy(fh, io.LimitReader(rc, entryLimit+1))
 		_ = rc.Close()
+		if copyErr != nil {
+			return [32]byte{}, fmt.Errorf("difypkg: read entry %q for hash: %w", rel, copyErr)
+		}
+		if n > entryLimit {
+			return [32]byte{}, fmt.Errorf("%w: entry %q actual size exceeds safety cap (%d bytes)", ErrZipBomb, rel, entryLimit)
+		}
+		totalBytes += n
+		if totalBytes > opts.MaxTotalBytes {
+			return [32]byte{}, fmt.Errorf("%w: total uncompressed size %d exceeds limit %d", ErrZipBomb, totalBytes, opts.MaxTotalBytes)
+		}
+		if n > zipRatioCheckThreshold {
+			if f.Method != zip.Store && f.CompressedSize64 == 0 {
+				return [32]byte{}, fmt.Errorf("%w: entry %q non-store entry reports zero compressed size", ErrZipBomb, rel)
+			}
+			if f.CompressedSize64 > 0 && float64(n)/float64(f.CompressedSize64) > float64(opts.MaxCompressionRatio) {
+				return [32]byte{}, fmt.Errorf("%w: entry %q compression ratio exceeds %d", ErrZipBomb, rel, opts.MaxCompressionRatio)
+			}
+		}
+
+		// Bind canonical relative path + NUL delimiter + content digest so renaming/swapping files breaks the signature.
+		h.Write([]byte(rel))
+		h.Write([]byte{0})
 		h.Write(fh.Sum(nil))
 	}
 	h.Write([]byte(strconv.FormatInt(createdAt, 10)))

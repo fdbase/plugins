@@ -560,3 +560,91 @@ type testCallerFunc func(ctx context.Context, method string, params any, result 
 func (f testCallerFunc) CallHost(ctx context.Context, method string, params any, result any) error {
 	return f(ctx, method, params, result)
 }
+
+func TestHTTPHandlerTransportGatingAndAuth(t *testing.T) {
+	body := `{"jsonrpc":"2.0","id":1,"method":"plugin.health"}`
+
+	// 1. reverse_ws and unix_socket modes must NOT expose /rpc (return 404), while /healthz returns 200.
+	for _, tr := range []string{"reverse_ws", "unix_socket"} {
+		b := NewBridge(Config{Slug: "ext-dify-runtime", Transport: tr, Token: "secret-tok"})
+		srv := httptest.NewServer(b.HTTPHandler())
+		hz, err := http.Get(srv.URL + "/healthz")
+		if err != nil || hz.StatusCode != http.StatusOK {
+			srv.Close()
+			t.Fatalf("%s /healthz failed: err=%v resp=%v", tr, err, hz)
+		}
+		_ = hz.Body.Close()
+
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/rpc", strings.NewReader(body))
+		req.Header.Set(HeaderPluginToken, "secret-tok")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			srv.Close()
+			t.Fatalf("%s /rpc request error: %v", tr, err)
+		}
+		_ = resp.Body.Close()
+		srv.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s /rpc status = %d, want 404", tr, resp.StatusCode)
+		}
+	}
+
+	// 2. streamable_http without configured token fails closed with 503.
+	bNoTok := NewBridge(Config{Slug: "ext-dify-runtime", Transport: "streamable_http", Token: ""})
+	srvNoTok := httptest.NewServer(bNoTok.HTTPHandler())
+	defer srvNoTok.Close()
+	respNoTok, err := http.Post(srvNoTok.URL+"/rpc", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respNoTok.Body.Close()
+	if respNoTok.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("empty token /rpc status = %d, want 503", respNoTok.StatusCode)
+	}
+
+	// 3. streamable_http with configured token rejects missing/wrong token (401) and accepts valid header/Bearer (200).
+	bHTTP := NewBridge(Config{Slug: "ext-dify-runtime", Transport: "streamable_http", Token: "top-secret-123"})
+	srvHTTP := httptest.NewServer(bHTTP.HTTPHandler())
+	defer srvHTTP.Close()
+
+	// Missing token -> 401
+	rMiss, _ := http.Post(srvHTTP.URL+"/rpc", "application/json", strings.NewReader(body))
+	_ = rMiss.Body.Close()
+	if rMiss.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("missing token status = %d, want 401", rMiss.StatusCode)
+	}
+
+	// Wrong token -> 401
+	reqWrong, _ := http.NewRequest(http.MethodPost, srvHTTP.URL+"/rpc", strings.NewReader(body))
+	reqWrong.Header.Set(HeaderPluginToken, "wrong-tok")
+	rWrong, _ := http.DefaultClient.Do(reqWrong)
+	_ = rWrong.Body.Close()
+	if rWrong.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong token status = %d, want 401", rWrong.StatusCode)
+	}
+
+	// Valid X-FDBase-Plugin-Token -> 200
+	reqOK, _ := http.NewRequest(http.MethodPost, srvHTTP.URL+"/rpc", strings.NewReader(body))
+	reqOK.Header.Set(HeaderPluginToken, "top-secret-123")
+	rOK, err := http.DefaultClient.Do(reqOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawOK, _ := io.ReadAll(rOK.Body)
+	_ = rOK.Body.Close()
+	if rOK.StatusCode != http.StatusOK || !strings.Contains(string(rawOK), `"healthy":true`) {
+		t.Fatalf("valid header /rpc failed: status=%d body=%s", rOK.StatusCode, string(rawOK))
+	}
+
+	// Valid Authorization: Bearer -> 200
+	reqBearer, _ := http.NewRequest(http.MethodPost, srvHTTP.URL+"/rpc", strings.NewReader(body))
+	reqBearer.Header.Set("Authorization", "Bearer top-secret-123")
+	rBearer, err := http.DefaultClient.Do(reqBearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rBearer.Body.Close()
+	if rBearer.StatusCode != http.StatusOK {
+		t.Fatalf("valid bearer /rpc status = %d, want 200", rBearer.StatusCode)
+	}
+}

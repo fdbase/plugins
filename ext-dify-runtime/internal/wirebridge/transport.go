@@ -5,6 +5,7 @@ package wirebridge
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -283,7 +284,27 @@ func (b *Bridge) DialUDS(ctx context.Context, socketPath string) error {
 	return b.ServeUDSConn(ctx, conn, true)
 }
 
-// HTTPHandler returns an http.Handler serving /healthz and POST /rpc (JSON-RPC 2.0).
+func (b *Bridge) isHTTPTransport() bool {
+	switch strings.ToLower(strings.TrimSpace(b.cfg.Transport)) {
+	case "streamable_http", "http":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractRequestPluginToken(r *http.Request) string {
+	if tok := strings.TrimSpace(r.Header.Get(HeaderPluginToken)); tok != "" {
+		return tok
+	}
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	return ""
+}
+
+// HTTPHandler returns an http.Handler serving /healthz and, strictly in
+// streamable_http/http transport mode, an authenticated POST /rpc (JSON-RPC 2.0) endpoint.
 func (b *Bridge) HTTPHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -292,32 +313,44 @@ func (b *Bridge) HTTPHandler() http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(res)
 	})
-	mux.HandleFunc("/rpc", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		raw, err := io.ReadAll(io.LimitReader(r.Body, DefaultMaxFrameSize+1))
-		if err != nil || len(raw) > DefaultMaxFrameSize {
-			w.WriteHeader(http.StatusRequestEntityTooLarge)
-			return
-		}
-		var req Frame
-		if err := json.Unmarshal(raw, &req); err != nil {
+	if b.isHTTPTransport() {
+		mux.HandleFunc("/rpc", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			expectedTok := strings.TrimSpace(b.cfg.Token)
+			if expectedTok == "" {
+				http.Error(w, "wire auth token not configured", http.StatusServiceUnavailable)
+				return
+			}
+			gotTok := extractRequestPluginToken(r)
+			if gotTok == "" || subtle.ConstantTimeCompare([]byte(gotTok), []byte(expectedTok)) != 1 {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			raw, err := io.ReadAll(io.LimitReader(r.Body, DefaultMaxFrameSize+1))
+			if err != nil || len(raw) > DefaultMaxFrameSize {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				return
+			}
+			var req Frame
+			if err := json.Unmarshal(raw, &req); err != nil {
+				writeHTTPJSONFrame(w, Frame{
+					JSONRPC: JSONRPCVersion,
+					Error:   &RPCError{Code: CodeParseError, Message: "invalid JSON-RPC payload"},
+				})
+				return
+			}
+			res, rpcErr := b.Dispatch(r.Context(), req.Method, req.Params)
 			writeHTTPJSONFrame(w, Frame{
 				JSONRPC: JSONRPCVersion,
-				Error:   &RPCError{Code: CodeParseError, Message: "invalid JSON-RPC payload"},
+				ID:      req.ID,
+				Result:  res,
+				Error:   rpcErr,
 			})
-			return
-		}
-		res, rpcErr := b.Dispatch(r.Context(), req.Method, req.Params)
-		writeHTTPJSONFrame(w, Frame{
-			JSONRPC: JSONRPCVersion,
-			ID:      req.ID,
-			Result:  res,
-			Error:   rpcErr,
 		})
-	})
+	}
 	return mux
 }
 

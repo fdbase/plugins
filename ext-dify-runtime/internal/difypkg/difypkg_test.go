@@ -56,6 +56,10 @@ func buildTestZip(t *testing.T, entries []zipEntry, signKey *rsa.PrivateKey) []b
 		}
 		if !strings.HasSuffix(e.name, "/") {
 			fh := sha256.Sum256(e.content)
+			if clean, err := sanitizeArchivePath(e.name); err == nil && clean != "" {
+				h.Write([]byte(clean))
+				h.Write([]byte{0})
+			}
 			h.Write(fh[:])
 		}
 	}
@@ -169,6 +173,94 @@ func TestUnpackSecurityGuards(t *testing.T) {
 		wrongKeyOpts := UnpackOptions{RequireSignature: true, PublicKeys: []*rsa.PublicKey{&otherPriv.PublicKey}}
 		if err := UnpackBytes(signed, t.TempDir(), wrongKeyOpts); !errors.Is(err, ErrSignature) {
 			t.Fatalf("wrong key: got err=%v, want ErrSignature", err)
+		}
+	})
+
+	t.Run("signed archive rejects renamed entry tampering", func(t *testing.T) {
+		priv, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origEntries := []zipEntry{
+			{name: "benign.txt", content: []byte("print('pwned')\n")},
+			{name: "manifest.yaml", content: []byte("name: demo\nversion: 0.1.0\n")},
+		}
+		signed := buildTestZip(t, origEntries, priv)
+		zr, err := zip.NewReader(bytes.NewReader(signed), int64(len(signed)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Rebuild archive keeping exact same file contents & original RSA signature comment,
+		// but renaming benign.txt -> main.py.
+		var tampered bytes.Buffer
+		zw := zip.NewWriter(&tampered)
+		for _, f := range zr.File {
+			newName := f.Name
+			if newName == "benign.txt" {
+				newName = "main.py"
+			}
+			w, err := zw.Create(newName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rc, _ := f.Open()
+			var buf bytes.Buffer
+			_, _ = buf.ReadFrom(rc)
+			_ = rc.Close()
+			_, _ = w.Write(buf.Bytes())
+		}
+		_ = zw.SetComment(zr.Comment)
+		_ = zw.Close()
+
+		opts := UnpackOptions{RequireSignature: true, PublicKeys: []*rsa.PublicKey{&priv.PublicKey}}
+		if err := UnpackBytes(tampered.Bytes(), t.TempDir(), opts); !errors.Is(err, ErrSignature) {
+			t.Fatalf("renamed entry in signed archive: got err=%v, want ErrSignature", err)
+		}
+	})
+
+	t.Run("zip bomb blocked during signature verification", func(t *testing.T) {
+		priv, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		big := bytes.Repeat([]byte("A"), 2<<20)
+		signedBomb := buildTestZip(t, []zipEntry{{name: "bomb.bin", content: big}}, priv)
+		opts := UnpackOptions{
+			MaxTotalBytes:    1 << 20,
+			RequireSignature: true,
+			PublicKeys:       []*rsa.PublicKey{&priv.PublicKey},
+		}
+		if err := UnpackBytes(signedBomb, t.TempDir(), opts); !errors.Is(err, ErrZipBomb) {
+			t.Fatalf("signed zip bomb: got err=%v, want ErrZipBomb", err)
+		}
+	})
+
+	t.Run("pre-existing symlink parent directory blocked on unpack and parse", func(t *testing.T) {
+		outside := t.TempDir()
+		dest := t.TempDir()
+		if err := os.Symlink(outside, filepath.Join(dest, "provider")); err != nil {
+			t.Skipf("symlink unsupported: %v", err)
+		}
+		raw := buildTestZip(t, []zipEntry{
+			{name: "provider/evil.yaml", content: []byte("identity: { name: evil }\n")},
+		}, nil)
+		if err := UnpackBytes(raw, dest, UnpackOptions{}); !errors.Is(err, ErrSymlinkDenied) {
+			t.Fatalf("unpack into symlink parent dir: got err=%v, want ErrSymlinkDenied", err)
+		}
+
+		// Also verify ParseDir blocks symlink parent directory escape.
+		_ = os.WriteFile(filepath.Join(outside, "escape.yaml"), []byte("identity: { name: esc }\n"), 0o640)
+		_ = os.WriteFile(filepath.Join(dest, "manifest.yaml"), []byte("name: demo\nplugins:\n  tools:\n    - provider/escape.yaml\n"), 0o640)
+		if _, err := ParseDir(dest); !errors.Is(err, ErrSymlinkDenied) {
+			t.Fatalf("ParseDir through symlink parent dir: got err=%v, want ErrSymlinkDenied", err)
+		}
+	})
+
+	t.Run("invalid runner entrypoint rejected in ParseDir", func(t *testing.T) {
+		dir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dir, "manifest.yaml"), []byte("name: demo\nmeta:\n  runner:\n    entrypoint: '../evil;id'\n"), 0o640)
+		if _, err := ParseDir(dir); err == nil {
+			t.Fatalf("expected invalid entrypoint to be rejected by ParseDir")
 		}
 	})
 }

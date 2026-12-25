@@ -6,12 +6,16 @@ package difypkg
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
 )
+
+var validEntrypointRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)*$`)
 
 // I18nText unmarshals either a localized mapping (en_US, zh_Hans, ...) or a plain YAML string.
 type I18nText map[string]string
@@ -416,6 +420,11 @@ func ParseDir(rootDir string) (*Package, error) {
 	if strings.TrimSpace(manifest.Name) == "" {
 		return nil, errors.New("difypkg: manifest.yaml missing name")
 	}
+	if ep := strings.TrimSpace(manifest.Meta.Runner.Entrypoint); ep != "" {
+		if len(ep) > 128 || !validEntrypointRe.MatchString(ep) {
+			return nil, fmt.Errorf("difypkg: invalid runner entrypoint %q", ep)
+		}
+	}
 
 	pkg := &Package{
 		RootDir:  absRoot,
@@ -511,12 +520,19 @@ func readContainedFile(absRoot, rel string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	full := filepath.Join(absRoot, filepath.FromSlash(cleanRel))
-	prefix := filepath.Clean(absRoot) + string(os.PathSeparator)
-	if !strings.HasPrefix(full, prefix) {
-		return nil, fmt.Errorf("%w: %q escapes plugin root", ErrPathTraversal, rel)
+	if cleanRel == "" {
+		return nil, fmt.Errorf("%w: empty relative path %q", ErrPathTraversal, rel)
 	}
-	st, err := os.Lstat(full)
+	root, err := os.OpenRoot(absRoot)
+	if err != nil {
+		return nil, fmt.Errorf("difypkg: open root dir: %w", err)
+	}
+	defer root.Close()
+
+	if err := ensureNoSymlinkComponents(root, cleanRel); err != nil {
+		return nil, err
+	}
+	st, err := root.Lstat(cleanRel)
 	if err != nil {
 		return nil, err
 	}
@@ -526,5 +542,17 @@ func readContainedFile(absRoot, rel string) ([]byte, error) {
 	if st.Size() > DefaultMaxFileBytes {
 		return nil, fmt.Errorf("%w: yaml file %q exceeds %d bytes", ErrZipBomb, rel, DefaultMaxFileBytes)
 	}
-	return os.ReadFile(full)
+	f, err := root.Open(cleanRel)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, DefaultMaxFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > DefaultMaxFileBytes {
+		return nil, fmt.Errorf("%w: yaml file %q exceeds %d bytes", ErrZipBomb, rel, DefaultMaxFileBytes)
+	}
+	return data, nil
 }

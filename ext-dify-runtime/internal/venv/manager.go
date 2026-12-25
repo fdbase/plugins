@@ -260,25 +260,23 @@ func (m *Manager) BuildUVEnv(venvDir string) []string {
 	return out
 }
 
-// CheckDependencyPolicy validates declared Python dependencies against package allow/deny policies.
+// CheckDependencyPolicy validates declared Python dependencies against security
+// directives, URL/VCS/local-path rules, and package allow/deny policies.
 func (m *Manager) CheckDependencyPolicy(pluginDir string) error {
-	if len(m.allowed) == 0 && len(m.blocked) == 0 && !m.cfg.BlockURLDeps && !m.IsOffline() {
-		return nil
-	}
-	deps, err := extractDeclaredDependencies(pluginDir)
+	strictSources := m.cfg.BlockURLDeps || m.IsOffline()
+	deps, err := extractDeclaredDependencies(pluginDir, strictSources)
 	if err != nil {
 		return err
 	}
 	for _, rawDep := range deps {
-		if m.cfg.BlockURLDeps || m.IsOffline() {
-			lower := strings.ToLower(rawDep)
-			if strings.Contains(lower, "git+") || strings.Contains(lower, "http://") ||
-				strings.Contains(lower, "https://") || strings.Contains(lower, "file://") {
-				return fmt.Errorf("%w: direct URL dependency %q forbidden in offline/strict mode", ErrPackageBlocked, rawDep)
-			}
+		if strictSources && isForbiddenDirectSource(rawDep) {
+			return fmt.Errorf("%w: direct URL/VCS/local-path dependency %q forbidden in offline/strict mode", ErrPackageBlocked, rawDep)
 		}
 		pkg := extractRequirementName(rawDep)
 		if pkg == "" {
+			if strictSources || len(m.allowed) > 0 || len(m.blocked) > 0 {
+				return fmt.Errorf("%w: unparseable dependency specification %q", ErrPackageBlocked, rawDep)
+			}
 			continue
 		}
 		if _, denied := m.blocked[pkg]; denied {
@@ -293,39 +291,150 @@ func (m *Manager) CheckDependencyPolicy(pluginDir string) error {
 	return nil
 }
 
-var reqNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*`)
+func isForbiddenDirectSource(rawDep string) bool {
+	s := strings.TrimSpace(rawDep)
+	lower := strings.ToLower(s)
+	forbiddenTokens := []string{
+		"git+",
+		"hg+",
+		"svn+",
+		"bzr+",
+		"http://",
+		"https://",
+		"file://",
+		"ssh://",
+		"ftp://",
+		" @ ",
+	}
+	for _, tok := range forbiddenTokens {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	if strings.Contains(s, "@") {
+		after := strings.TrimSpace(s[strings.IndexByte(s, '@')+1:])
+		if after != "" {
+			return true
+		}
+	}
+	if strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") || strings.HasPrefix(s, "/") || strings.Contains(s, "\\") {
+		return true
+	}
+	return false
+}
 
-func extractDeclaredDependencies(pluginDir string) ([]string, error) {
+var (
+	reqNameRe           = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*`)
+	uvDirectSourceKeyRe = regexp.MustCompile(`(?i)(?:^|[{,\s])(git|url|path|index)\s*=`)
+)
+
+func extractDeclaredDependencies(pluginDir string, strictSources bool) ([]string, error) {
 	var deps []string
 	reqPath := filepath.Join(pluginDir, "requirements.txt")
 	if raw, err := os.ReadFile(reqPath); err == nil {
-		sc := bufio.NewScanner(bytes.NewReader(raw))
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "-") {
-				continue
-			}
-			if idx := strings.Index(line, " #"); idx >= 0 {
-				line = strings.TrimSpace(line[:idx])
-			}
-			deps = append(deps, line)
+		reqDeps, err := parseRequirementsTxt(raw)
+		if err != nil {
+			return nil, err
 		}
+		deps = append(deps, reqDeps...)
 	}
 
 	pyPath := filepath.Join(pluginDir, "pyproject.toml")
 	if raw, err := os.ReadFile(pyPath); err == nil {
-		deps = append(deps, parsePyprojectDependencies(string(raw))...)
+		pyDeps, err := parsePyprojectDependencies(string(raw), strictSources)
+		if err != nil {
+			return nil, err
+		}
+		deps = append(deps, pyDeps...)
 	}
 	return deps, nil
 }
 
-func parsePyprojectDependencies(content string) []string {
+func parseRequirementsTxt(raw []byte) ([]string, error) {
+	var deps []string
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	var pending strings.Builder
+
+	flushLine := func(line string) error {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			return nil
+		}
+		if idx := strings.Index(trimmed, " #"); idx >= 0 {
+			trimmed = strings.TrimSpace(trimmed[:idx])
+		}
+		if trimmed == "" {
+			return nil
+		}
+		// Unconditionally reject pip CLI option flags (-r, -c, -e, --index-url, --extra-index-url, --find-links, etc.)
+		// so untrusted .difypkg files cannot bypass allowlist/offline/mirror policies.
+		if strings.HasPrefix(trimmed, "-") {
+			return fmt.Errorf("%w: pip option flag %q is forbidden in requirements.txt", ErrPackageBlocked, trimmed)
+		}
+		deps = append(deps, trimmed)
+		return nil
+	}
+
+	for sc.Scan() {
+		rawLine := strings.TrimRight(sc.Text(), "\r")
+		if strings.HasSuffix(rawLine, "\\") {
+			pending.WriteString(strings.TrimSuffix(rawLine, "\\"))
+			pending.WriteByte(' ')
+			continue
+		}
+		if pending.Len() > 0 {
+			pending.WriteString(rawLine)
+			line := pending.String()
+			pending.Reset()
+			if err := flushLine(line); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if err := flushLine(rawLine); err != nil {
+			return nil, err
+		}
+	}
+	if pending.Len() > 0 {
+		if err := flushLine(pending.String()); err != nil {
+			return nil, err
+		}
+	}
+	return deps, sc.Err()
+}
+
+func parsePyprojectDependencies(content string, strictSources bool) ([]string, error) {
 	var deps []string
 	inDeps := false
+	inUVSection := false
+
 	for _, rawLine := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if idx := strings.Index(line, " #"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		lower := strings.ToLower(line)
+
+		if strings.HasPrefix(line, "[") {
+			inDeps = false
+			inUVSection = strings.HasPrefix(lower, "[tool.uv.sources") || strings.HasPrefix(lower, "[[tool.uv.index")
+			if strictSources && inUVSection {
+				return nil, fmt.Errorf("%w: pyproject.toml section %q is forbidden in offline/strict mode", ErrPackageBlocked, line)
+			}
+			continue
+		}
+
+		if strictSources && (inUVSection || uvDirectSourceKeyRe.MatchString(line)) {
+			if strings.Contains(lower, "tool.uv.sources") || strings.Contains(lower, "tool.uv.index") || uvDirectSourceKeyRe.MatchString(line) {
+				return nil, fmt.Errorf("%w: direct source declaration %q in pyproject.toml is forbidden in offline/strict mode", ErrPackageBlocked, line)
+			}
+		}
+
 		if !inDeps {
-			if strings.HasPrefix(line, "dependencies") && strings.Contains(line, "[") {
+			if strings.HasPrefix(lower, "dependencies") && strings.Contains(line, "[") {
 				inDeps = true
 				rest := line[strings.Index(line, "[")+1:]
 				if end := strings.Index(rest, "]"); end >= 0 {
@@ -344,7 +453,7 @@ func parsePyprojectDependencies(content string) []string {
 		}
 		deps = append(deps, extractQuotedStrings(line)...)
 	}
-	return deps
+	return deps, nil
 }
 
 func extractQuotedStrings(s string) []string {

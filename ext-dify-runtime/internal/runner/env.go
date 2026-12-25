@@ -15,9 +15,24 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 )
+
+var validEntrypointRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)*$`)
+
+// ValidateEntrypoint verifies that a Python -m entrypoint is a clean dotted identifier.
+func ValidateEntrypoint(entry string) error {
+	ep := strings.TrimSpace(entry)
+	if ep == "" {
+		return errors.New("runner: entrypoint is empty")
+	}
+	if len(ep) > 128 || !validEntrypointRe.MatchString(ep) {
+		return fmt.Errorf("runner: invalid python entrypoint %q", entry)
+	}
+	return nil
+}
 
 // ProxyConfig binds plugin subprocess outbound HTTP/HTTPS traffic to the host
 // FDBase netsec SSRF proxy.
@@ -91,6 +106,30 @@ func BuildSubprocessEnv(proxy ProxyConfig, extra map[string]string) []string {
 }
 
 func isForbiddenEnvKey(upper string) bool {
+	// Block proxy override keys from untrusted extra env (only ProxyConfig controls egress proxies)
+	// and dynamic linker / Python interpreter / OpenSSL hijacking variables.
+	forbiddenExact := map[string]struct{}{
+		"HTTP_PROXY":         {},
+		"HTTPS_PROXY":        {},
+		"ALL_PROXY":          {},
+		"NO_PROXY":           {},
+		"FTP_PROXY":          {},
+		"SOCKS_PROXY":        {},
+		"OPENSSL_CONF":       {},
+		"OPENSSL_ENGINES":    {},
+		"SSL_CERT_FILE":      {},
+		"SSL_CERT_DIR":       {},
+		"REQUESTS_CA_BUNDLE": {},
+		"CURL_CA_BUNDLE":     {},
+		"GCONV_PATH":         {},
+		"BASH_ENV":           {},
+		"ENV":                {},
+		"NODE_OPTIONS":       {},
+	}
+	if _, blocked := forbiddenExact[upper]; blocked {
+		return true
+	}
+
 	forbiddenPrefixes := []string{
 		"FDBASE_",
 		"DATABASE_",
@@ -102,6 +141,9 @@ func isForbiddenEnvKey(upper string) bool {
 		"ANTHROPIC_",
 		"GEMINI_",
 		"DIFY_INNER_",
+		"PYTHON",
+		"LD_",
+		"DYLD_",
 	}
 	for _, p := range forbiddenPrefixes {
 		if strings.HasPrefix(upper, p) {
@@ -115,6 +157,7 @@ func isForbiddenEnvKey(upper string) bool {
 		"PRIVATE_KEY",
 		"TOKEN",
 		"API_KEY",
+		"_PROXY",
 	}
 	for _, sub := range forbiddenSubstrings {
 		if strings.Contains(upper, sub) {

@@ -317,6 +317,9 @@ jobs:
               tier2_plugins = "all"
           else:
               selected = [p.strip() for p in plugins.split(",") if p.strip()]
+              for slug in selected:
+                  if not re.fullmatch(r"[a-z0-9-]+", slug):
+                      raise SystemExit(f"ERROR: invalid plugin slug '{slug}'")
               tier2_selected = [p for p in selected if p not in container_only]
               tier2_plugins = ",".join(tier2_selected)
               seen = set()
@@ -363,13 +366,16 @@ jobs:
 
       - name: Package per-arch Tier 2 .fdbpkg bundles (linux-amd64, linux-arm64, darwin-arm64)
         if: steps.meta.outputs.has_tier2 == 'true'
+        env:
+          TIER2_PLUGINS: ${{ steps.meta.outputs.tier2_plugins }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
           rm -rf dist
           bash scripts/package-tier2.sh \
-            --plugins "${{ steps.meta.outputs.tier2_plugins }}" \
+            --plugins "${TIER2_PLUGINS}" \
             --targets "linux/amd64,linux/arm64,darwin/arm64" \
-            --version "${{ steps.meta.outputs.version }}" \
+            --version "${RELEASE_VERSION}" \
             --out-dir dist
           ls -lh dist/
           cat dist/SHA256SUMS.txt

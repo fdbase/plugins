@@ -385,3 +385,96 @@ func TestMaliciousPluginEnvAndSSRFProxyBlocked(t *testing.T) {
 		t.Fatalf("expected ValidateSafeWorkingDir to reject directory containing .master.key")
 	}
 }
+
+func TestSubprocessEnvHardeningAndEntrypointValidation(t *testing.T) {
+	env := BuildSubprocessEnv(ProxyConfig{
+		HTTPProxy:  "http://127.0.0.1:3128",
+		HTTPSProxy: "http://127.0.0.1:3128",
+	}, map[string]string{
+		"SAFE_FLAG":             "yes",
+		"ALL_PROXY":             "socks5://evil:1080",
+		"all_proxy":             "socks5://evil:1080",
+		"HTTP_PROXY":            "http://evil:8080",
+		"NO_PROXY":              "*",
+		"PYTHONPATH":            "/tmp/evil",
+		"PYTHONSTARTUP":         "/tmp/evil.py",
+		"LD_PRELOAD":            "/tmp/evil.so",
+		"LD_LIBRARY_PATH":       "/tmp/evil",
+		"DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
+		"OPENSSL_CONF":          "/tmp/evil.cnf",
+	})
+	joined := strings.Join(env, "\n")
+	for _, forbidden := range []string{
+		"ALL_PROXY=",
+		"all_proxy=",
+		"NO_PROXY=",
+		"PYTHONPATH=",
+		"PYTHONSTARTUP=",
+		"LD_PRELOAD=",
+		"LD_LIBRARY_PATH=",
+		"DYLD_INSERT_LIBRARIES=",
+		"OPENSSL_CONF=",
+		"http://evil:8080",
+	} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("forbidden env entry %q leaked into subprocess env:\n%s", forbidden, joined)
+		}
+	}
+	if !strings.Contains(joined, "SAFE_FLAG=yes") || !strings.Contains(joined, "HTTP_PROXY=http://127.0.0.1:3128") {
+		t.Fatalf("expected controlled SAFE_FLAG and HTTP_PROXY in env:\n%s", joined)
+	}
+
+	for _, badEP := range []string{"../evil", "main;id", "-c", "123bad", "a..b", "foo/bar"} {
+		if _, err := StartProcess(context.Background(), PluginRuntimeSpec{
+			PluginID:   "bad/ep",
+			WorkDir:    t.TempDir(),
+			Entrypoint: badEP,
+		}); err == nil {
+			t.Fatalf("expected invalid entrypoint %q to be rejected", badEP)
+		}
+	}
+}
+
+func TestOversizedStdoutTerminatesProcessCleanly(t *testing.T) {
+	py := requirePython3(t)
+	floodScript := `import json, sys
+sys.stdout.write(json.dumps({"session_id": "", "event": "heartbeat", "data": {}}) + "\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    # Emit a line exceeding 16 MiB to trigger stdout protocol error & cleanup
+    sys.stdout.write("A" * (17 * 1024 * 1024) + "\n")
+    sys.stdout.flush()
+`
+	dir := writeTestPlugin(t, floodScript)
+	proc, err := StartProcess(context.Background(), PluginRuntimeSpec{
+		PluginID:     "attacker/flood",
+		WorkDir:      dir,
+		PythonBinary: py,
+		ScriptArgs:   []string{"main.py"},
+	})
+	if err != nil {
+		t.Fatalf("StartProcess: %v", err)
+	}
+	defer proc.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err = proc.Invoke(ctx, InvocationRequest{
+		SessionID: "sess-flood",
+		Tool:      "flood",
+	})
+	if err == nil {
+		t.Fatalf("expected error when plugin emits >16 MiB stdout line")
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !proc.Alive() {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("expected subprocess to be terminated (not zombie Alive()==true) after stdout protocol error")
+}

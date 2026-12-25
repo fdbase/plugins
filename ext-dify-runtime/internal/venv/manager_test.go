@@ -151,3 +151,77 @@ func TestManagerPackagePolicyAndDiskQuota(t *testing.T) {
 		}
 	})
 }
+
+func TestManagerSecurityPolicyHardening(t *testing.T) {
+	noopExec := func(context.Context, string, []string, string, ...string) ([]byte, error) {
+		return []byte("ok"), nil
+	}
+
+	t.Run("requirements.txt pip flags unconditionally blocked", func(t *testing.T) {
+		badReqs := []string{
+			"-r hidden.txt\n",
+			"-c constraints.txt\n",
+			"-e git+https://evil.example/pkg.git\n",
+			"--index-url https://evil.example/simple\nrequests==2.32.0\n",
+			"--extra-index-url https://evil.example/simple\nrequests==2.32.0\n",
+			"--find-links /tmp/evil\n",
+			"--trusted-host evil.example\n",
+			"\\\n--extra-index-url https://evil.example/simple\n",
+		}
+		for _, content := range badReqs {
+			dataDir := t.TempDir()
+			pluginDir := filepath.Join(dataDir, "p")
+			_ = os.MkdirAll(pluginDir, 0o750)
+			_ = os.WriteFile(filepath.Join(pluginDir, "requirements.txt"), []byte(content), 0o640)
+
+			// Even with empty allow/deny lists and online mode, pip flags must be rejected.
+			mgr, _ := NewManager(Config{DataDir: dataDir, Executor: noopExec})
+			if err := mgr.CheckDependencyPolicy(pluginDir); !errors.Is(err, ErrPackageBlocked) {
+				t.Errorf("requirements %q: got err=%v, want ErrPackageBlocked", content, err)
+			}
+		}
+	})
+
+	t.Run("strict mode blocks VCS, URL, and local path deps", func(t *testing.T) {
+		badDeps := []string{
+			"hg+https://evil.example/repo\n",
+			"svn+https://evil.example/repo\n",
+			"ssh://git@evil.example/repo.git\n",
+			"./local_pkg\n",
+			"../parent_pkg\n",
+			"/abs/path/pkg\n",
+			"pkg @ file:///tmp/evil\n",
+		}
+		for _, content := range badDeps {
+			dataDir := t.TempDir()
+			pluginDir := filepath.Join(dataDir, "p")
+			_ = os.MkdirAll(pluginDir, 0o750)
+			_ = os.WriteFile(filepath.Join(pluginDir, "requirements.txt"), []byte(content), 0o640)
+
+			mgr, _ := NewManager(Config{DataDir: dataDir, BlockURLDeps: true, Executor: noopExec})
+			if err := mgr.CheckDependencyPolicy(pluginDir); !errors.Is(err, ErrPackageBlocked) {
+				t.Errorf("strict dep %q: got err=%v, want ErrPackageBlocked", content, err)
+			}
+		}
+	})
+
+	t.Run("pyproject.toml uv sources and direct source keys blocked in offline/strict mode", func(t *testing.T) {
+		badPyprojects := []string{
+			"[project]\ndependencies = [\"httpx\"]\n\n[tool.uv.sources]\nhttpx = { git = \"https://evil.example/httpx.git\" }\n",
+			"[project]\ndependencies = [\"httpx\"]\n\n[[tool.uv.index]]\nurl = \"https://evil.example/simple\"\n",
+			"[project]\ndependencies = [\"httpx\"]\n[tool.custom]\npkg = { path = \"../escape\" }\n",
+		}
+		for _, content := range badPyprojects {
+			dataDir := t.TempDir()
+			wheelDir := t.TempDir()
+			pluginDir := filepath.Join(dataDir, "p")
+			_ = os.MkdirAll(pluginDir, 0o750)
+			_ = os.WriteFile(filepath.Join(pluginDir, "pyproject.toml"), []byte(content), 0o640)
+
+			mgr, _ := NewManager(Config{DataDir: dataDir, WheelhouseDir: wheelDir, Executor: noopExec})
+			if err := mgr.CheckDependencyPolicy(pluginDir); !errors.Is(err, ErrPackageBlocked) {
+				t.Errorf("pyproject %q: got err=%v, want ErrPackageBlocked", content, err)
+			}
+		}
+	})
+}

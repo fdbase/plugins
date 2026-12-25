@@ -338,3 +338,65 @@ func TestBridgeWireV2ContractDetails(t *testing.T) {
 		t.Fatalf("RefreshCredential failed: ref=%+v req=%+v err=%v", ref, gotRefresh, err)
 	}
 }
+
+func TestPresignedUploadSecurityAndMimeValidation(t *testing.T) {
+	// 1. 3xx redirect from presigned upload URL must NOT be followed.
+	redirectHit := false
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/ssrf", http.StatusTemporaryRedirect)
+	}))
+	defer redirSrv.Close()
+
+	largeB64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("X"), InlineFileMaxBytes+64))
+
+	runLarge := func(uploadURL, method string) *mockResponder {
+		caller := &mockHostCaller{
+			handler: func(m string, _ map[string]any) (any, error) {
+				if m == MethodHostFilePresignUpload {
+					return HostFilePresignResult{UploadID: "u1", UploadURL: uploadURL, Method: method}, nil
+				}
+				return nil, nil
+			},
+		}
+		br := NewBridge(caller, nil, WithUploadHTTPClient(redirSrv.Client()))
+		r := &mockResponder{}
+		br.HandleBackcall(runner.BackcallContext{PluginID: "p/a", RunToken: "rt-1"}, runner.BackwardsInvokePayload{
+			Type: "upload_file", BackwardsRequestID: "r1",
+			Request: map[string]json.RawMessage{
+				"filename":    json.RawMessage(`"big.bin"`),
+				"mimetype":    json.RawMessage(`"application/octet-stream"`),
+				"content_b64": json.RawMessage(`"` + largeB64 + `"`),
+			},
+		}, r)
+		return r
+	}
+
+	rRedir := runLarge(redirSrv.URL+"/put", "PUT")
+	if len(rRedir.errs) == 0 || redirectHit {
+		t.Fatalf("expected 3xx redirect to be blocked without following: errs=%v redirectHit=%v", rRedir.errs, redirectHit)
+	}
+	rScheme := runLarge("file:///etc/passwd", "PUT")
+	if len(rScheme.errs) == 0 {
+		t.Fatalf("expected file:// upload_url to be rejected")
+	}
+	rMethod := runLarge(redirSrv.URL+"/put", "DELETE")
+	if len(rMethod.errs) == 0 {
+		t.Fatalf("expected DELETE upload method to be rejected")
+	}
+
+	// 2. Strict RFC 6838 MIME normalization parity with extsdk.ValidateWireMimeType.
+	if got := normalizeWireMimeType("Text/Plain; charset=utf-8", ""); got != "text/plain" {
+		t.Fatalf("mime normalize = %q, want text/plain", got)
+	}
+	for _, bad := range []string{"text/bad type", "text/\r\nevil", "-bad/type", "text/" + strings.Repeat("a", 130)} {
+		if got := normalizeWireMimeType(bad, ""); got != "application/octet-stream" {
+			t.Fatalf("bad mime %q normalized to %q, want application/octet-stream", bad, got)
+		}
+	}
+}

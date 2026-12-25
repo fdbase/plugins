@@ -21,10 +21,11 @@ import (
 )
 
 const (
-	defaultStartupTimeout    = 30 * time.Second
-	defaultShutdownGrace     = 3 * time.Second
-	maxNDJSONLineBytes       = 16 << 20 // 16 MiB matching ext/wire v2 frame limit
-	maxStderrCaptureBytes    = 8 << 10
+	defaultStartupTimeout = 30 * time.Second
+	defaultShutdownGrace  = 3 * time.Second
+	maxNDJSONLineBytes    = 16 << 20 // 16 MiB matching ext/wire v2 frame limit
+	maxSessionChunksBytes = 16 << 20 // 16 MiB cumulative chunk cap per session
+	maxStderrCaptureBytes = 8 << 10
 )
 
 var (
@@ -47,20 +48,32 @@ type PluginRuntimeSpec struct {
 }
 
 type activeSession struct {
-	meta    BackcallContext
-	chunks  []json.RawMessage
-	done    chan error
-	mu      sync.Mutex
-	closed  bool
-	backWG  sync.WaitGroup
+	meta       BackcallContext
+	chunks     []json.RawMessage
+	chunkBytes int
+	done       chan error
+	mu         sync.Mutex
+	closed     bool
+	backWG     sync.WaitGroup
 }
 
-func (s *activeSession) appendChunk(raw json.RawMessage) {
+func (s *activeSession) appendChunk(raw json.RawMessage) bool {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return false
+	}
+	if s.chunkBytes+len(raw) > maxSessionChunksBytes {
+		s.mu.Unlock()
+		s.finish(fmt.Errorf("runner: session output exceeded %d bytes cap", maxSessionChunksBytes))
+		return false
+	}
 	cp := make([]byte, len(raw))
 	copy(cp, raw)
 	s.chunks = append(s.chunks, cp)
+	s.chunkBytes += len(cp)
 	s.mu.Unlock()
+	return true
 }
 
 func (s *activeSession) finish(err error) {
@@ -120,6 +133,9 @@ func StartProcess(ctx context.Context, spec PluginRuntimeSpec) (*Process, error)
 		entry := strings.TrimSpace(spec.Entrypoint)
 		if entry == "" {
 			entry = "main"
+		}
+		if err := ValidateEntrypoint(entry); err != nil {
+			return nil, err
 		}
 		args = []string{"-m", entry}
 	}
@@ -338,7 +354,9 @@ func (p *Process) readStdout(r io.Reader) {
 		}
 		if err != nil {
 			if !errors.Is(err, io.EOF) && !p.closed.Load() {
-				p.logger.Warn("dify plugin stdout read error", "plugin_id", p.spec.PluginID, "error", err)
+				p.logger.Warn("dify plugin stdout read error; terminating subprocess", "plugin_id", p.spec.PluginID, "error", err)
+				p.failSession("", fmt.Errorf("runner: stdout protocol error: %w", err))
+				go func() { _ = p.Close() }()
 			}
 			return
 		}

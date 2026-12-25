@@ -45,9 +45,9 @@
       },
       "netsec_no_proxy": {
         "type": "string",
-        "default": "localhost,127.0.0.1",
+        "default": "",
         "title": "No Proxy List",
-        "description": "Comma-separated NO_PROXY exclusions applied to plugin subprocesses."
+        "description": "Optional comma-separated NO_PROXY exclusions applied to plugin subprocesses (empty by default to prevent loopback netsec bypass)."
       },
       "max_warm_plugins": {
         "type": "integer",

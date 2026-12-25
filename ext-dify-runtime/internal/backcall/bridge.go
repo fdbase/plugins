@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 	"time"
@@ -192,12 +193,19 @@ type Bridge struct {
 type BridgeOption func(*Bridge)
 
 // WithUploadHTTPClient configures the HTTP client used for >4 MiB presigned PUT uploads.
+// Redirects are always disabled on the cloned client to prevent SSRF redirect bounces.
 func WithUploadHTTPClient(c *http.Client) BridgeOption {
 	return func(b *Bridge) {
 		if c != nil {
-			b.uploadClient = c
+			cp := *c
+			cp.CheckRedirect = noRedirectsPolicy
+			b.uploadClient = &cp
 		}
 	}
+}
+
+func noRedirectsPolicy(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 // WithCallTimeout sets the default per-backcall timeout.
@@ -215,7 +223,8 @@ func NewBridge(caller HostCaller, perms PermissionLookup, opts ...BridgeOption) 
 		caller: caller,
 		perms:  perms,
 		uploadClient: &http.Client{
-			Timeout: 60 * time.Second,
+			Timeout:       60 * time.Second,
+			CheckRedirect: noRedirectsPolicy,
 		},
 		callTimeout: 45 * time.Second,
 	}
@@ -582,8 +591,14 @@ func (b *Bridge) handleUploadFile(ctx context.Context, bctx runner.BackcallConte
 		_ = resp.WriteError(fmt.Errorf("host.file.presign_upload failed: %w", err))
 		return
 	}
-	if strings.TrimSpace(presign.UploadURL) == "" {
+	uploadURL := strings.TrimSpace(presign.UploadURL)
+	if uploadURL == "" {
 		_ = resp.WriteError(errors.New("host.file.presign_upload returned empty upload_url"))
+		return
+	}
+	parsedURL, err := url.Parse(uploadURL)
+	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
+		_ = resp.WriteError(fmt.Errorf("host.file.presign_upload returned invalid upload_url %q", uploadURL))
 		return
 	}
 
@@ -591,7 +606,11 @@ func (b *Bridge) handleUploadFile(ctx context.Context, bctx runner.BackcallConte
 	if httpMethod == "" {
 		httpMethod = http.MethodPut
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, httpMethod, presign.UploadURL, bytes.NewReader(data))
+	if httpMethod != http.MethodPut && httpMethod != http.MethodPost {
+		_ = resp.WriteError(fmt.Errorf("host.file.presign_upload returned forbidden HTTP method %q", httpMethod))
+		return
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, httpMethod, uploadURL, bytes.NewReader(data))
 	if err != nil {
 		_ = resp.WriteError(fmt.Errorf("build presigned upload request: %w", err))
 		return
@@ -765,8 +784,29 @@ func normalizeWireMimeType(primary, secondary string) string {
 		mt = strings.TrimSpace(mt[:semi])
 	}
 	mt = strings.ToLower(mt)
+	if mt == "" || len(mt) > 128 {
+		return "application/octet-stream"
+	}
 	slash := strings.IndexByte(mt, '/')
 	if slash <= 0 || slash >= len(mt)-1 || strings.IndexByte(mt[slash+1:], '/') >= 0 {
+		return "application/octet-stream"
+	}
+	isLowerAlnum := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+	}
+	isToken := func(s string) bool {
+		if len(s) == 0 || !isLowerAlnum(s[0]) {
+			return false
+		}
+		for i := 1; i < len(s); i++ {
+			c := s[i]
+			if !isLowerAlnum(c) && c != '.' && c != '-' && c != '+' && c != '_' {
+				return false
+			}
+		}
+		return true
+	}
+	if !isToken(mt[:slash]) || !isToken(mt[slash+1:]) {
 		return "application/octet-stream"
 	}
 	return mt

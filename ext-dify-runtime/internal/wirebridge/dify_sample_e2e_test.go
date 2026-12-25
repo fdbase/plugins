@@ -442,6 +442,8 @@ parameters:
 			t.Fatalf("write entry %q: %v", f.name, err)
 		}
 		fh := sha256.Sum256([]byte(f.content))
+		h.Write([]byte(f.name))
+		h.Write([]byte{0})
 		h.Write(fh[:])
 	}
 	if priv != nil {
