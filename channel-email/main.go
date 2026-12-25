@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -37,10 +39,16 @@ func main() {
 		fromAddress      = flag.String("from-address", os.Getenv("EMAIL_FROM_ADDRESS"), "sender email address")
 		defaultRecipient = flag.String("default-recipient", os.Getenv("EMAIL_DEFAULT_RECIPIENT"), "default recipient email address")
 		pollInterval     = flag.Duration("poll-interval", 30*time.Second, "IMAP polling interval")
-		pwaBaseURL       = flag.String("pwa-base-url", os.Getenv("FDBASE_PWA_BASE_URL"), "FDBase Mobile PWA base URL")
-		pwaSignSecret    = flag.String("pwa-sign-secret", os.Getenv("FDBASE_PWA_SIGN_SECRET"), "HMAC secret for signing PWA approval links")
-		dryRun           = flag.Bool("dry-run", false, "enable dry-run mode without SMTP/IMAP network IO")
-		heartbeat        = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
+		pwaBaseURL          = flag.String("pwa-base-url", os.Getenv("FDBASE_PWA_BASE_URL"), "FDBase Mobile PWA base URL")
+		pwaSignSecret       = flag.String("pwa-sign-secret", os.Getenv("FDBASE_PWA_SIGN_SECRET"), "HMAC secret for signing PWA approval links")
+		dryRun              = flag.Bool("dry-run", false, "enable dry-run mode without SMTP/IMAP network IO")
+		disableIMAPPolling  = flag.Bool("disable-imap-polling", parseEnvBool("EMAIL_DISABLE_IMAP_POLLING"), "disable standalone IMAP polling (delegate inbound approval replies to ext-mail-archive events)")
+		hostAPIBaseURL      = flag.String("host-api-base-url", os.Getenv("FDBASE_HOST_API_URL"), "FDBase host API base URL for L1 approval verification and controlled CAS/VFS attachment streaming")
+		allowedRcptDomains  = flag.String("allowed-recipient-domains", os.Getenv("EMAIL_ALLOWED_RECIPIENT_DOMAINS"), "optional comma-separated recipient domain allowlist")
+		maxOutboundWindow   = flag.Int("max-outbound-per-window", parseEnvInt("EMAIL_MAX_OUTBOUND_PER_WINDOW", defaultMaxOutboundPerWindow), "max governed outbound emails per thread/recipient within rate window")
+		outboundRateWindow  = flag.Duration("outbound-rate-window", defaultOutboundRateWindow, "sliding rate-limit window for outbound anti-loop circuit breaker")
+		maxAttachmentBytes  = flag.Int64("max-attachment-bytes", defaultMaxAttachmentBytes, "maximum single attachment size in bytes")
+		heartbeat           = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
 	)
 	flag.Parse()
 
@@ -68,10 +76,16 @@ func main() {
 		FromAddress:       *fromAddress,
 		DefaultRecipient:  *defaultRecipient,
 		PollInterval:      *pollInterval,
-		PWABaseURL:        *pwaBaseURL,
-		PWASignSecret:     *pwaSignSecret,
-		DryRun:            *dryRun,
-		HeartbeatInterval: *heartbeat,
+		PWABaseURL:              *pwaBaseURL,
+		PWASignSecret:           *pwaSignSecret,
+		DryRun:                  *dryRun,
+		DisableIMAPPolling:      *disableIMAPPolling,
+		HostAPIBaseURL:          *hostAPIBaseURL,
+		AllowedRecipientDomains: splitCSV(*allowedRcptDomains),
+		MaxOutboundPerWindow:    *maxOutboundWindow,
+		OutboundRateWindow:      *outboundRateWindow,
+		MaxAttachmentBytes:      *maxAttachmentBytes,
+		HeartbeatInterval:       *heartbeat,
 	})
 	if err != nil {
 		slog.Error("init channel-email failed", "error", scrubSecrets(err.Error(), *token, *password, *oauthSecret, *oauthRefresh, *oauthAccess, *pwaSignSecret))
@@ -85,4 +99,39 @@ func main() {
 		slog.Error("channel-email exited with error", "error", scrubSecrets(err.Error(), *token, *password, *oauthSecret, *oauthRefresh, *oauthAccess, *pwaSignSecret))
 		os.Exit(1)
 	}
+}
+
+func parseEnvBool(key string) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return false
+	}
+	b, _ := strconv.ParseBool(v)
+	return b
+}
+
+func parseEnvInt(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }

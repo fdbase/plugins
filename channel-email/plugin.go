@@ -13,6 +13,7 @@ import (
 	"html"
 	"net"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"slices"
 	"strconv"
@@ -62,9 +63,17 @@ type Config struct {
 	FromAddress       string
 	DefaultRecipient  string
 	PollInterval      time.Duration
-	PWABaseURL        string
-	PWASignSecret     string
-	DryRun            bool
+	PWABaseURL         string
+	PWASignSecret      string
+	DryRun             bool
+	DisableIMAPPolling bool
+
+	// Governed outbound reply controls (ADR-0014 §5.4).
+	HostAPIBaseURL          string
+	AllowedRecipientDomains []string
+	MaxOutboundPerWindow    int
+	OutboundRateWindow      time.Duration
+	MaxAttachmentBytes      int64
 
 	HTTPClient        *http.Client
 	TLSConfig         *tls.Config
@@ -73,6 +82,11 @@ type Config struct {
 	AllowInsecureAuth bool
 	AllowCustomBase   bool // test seam for local mock SMTP/IMAP/OAuth servers
 	Now               func() time.Time
+
+	ApprovalVerifier  ApprovalVerifier
+	AttachmentFetcher AttachmentFetcher
+	EventPublisher    func(ctx context.Context, req extsdk.EventPublishRequest) error
+	InboundDispatcher func(ctx context.Context, in *InboundParams) error
 }
 
 // ApplyPresets fills standard Gmail / Microsoft 365 IMAP & SMTP endpoints when omitted.
@@ -135,18 +149,25 @@ func (c *Config) ApplyPresets() {
 
 // OutboundParams is dispatched by control plane via `channel.outbound` or `channel.update`.
 type OutboundParams struct {
-	DeliveryID        string                 `json:"delivery_id,omitempty"`
-	ChannelID         string                 `json:"channel_id,omitempty"`
-	Target            string                 `json:"target,omitempty"`
-	Subject           string                 `json:"subject,omitempty"`
-	Text              string                 `json:"text,omitempty"`
-	HTML              string                 `json:"html,omitempty"`
-	Card              *extsdk.AbstractCardIR `json:"card,omitempty"`
-	ReplyTo           string                 `json:"reply_to,omitempty"`
-	UpdateMessageID   string                 `json:"update_message_id,omitempty"`
-	ExternalMessageID string                 `json:"external_message_id,omitempty"`
-	Update            bool                   `json:"update,omitempty"`
-	DryRun            *bool                  `json:"dry_run,omitempty"`
+	DeliveryID          string                  `json:"delivery_id,omitempty"`
+	ChannelID           string                  `json:"channel_id,omitempty"`
+	Target              string                  `json:"target,omitempty"`
+	Cc                  []string                `json:"cc,omitempty"`
+	Subject             string                  `json:"subject,omitempty"`
+	Text                string                  `json:"text,omitempty"`
+	HTML                string                  `json:"html,omitempty"`
+	Card                *extsdk.AbstractCardIR  `json:"card,omitempty"`
+	ReplyTo             string                  `json:"reply_to,omitempty"`
+	InReplyTo           string                  `json:"in_reply_to,omitempty"`
+	References          []string                `json:"references,omitempty"`
+	OutboundID          string                  `json:"outbound_id,omitempty"`
+	Attachments         []OutboundAttachmentRef `json:"attachments,omitempty"`
+	ApprovalID          string                  `json:"approval_id,omitempty"`
+	ApprovedPayloadHash string                  `json:"approved_payload_hash,omitempty"`
+	UpdateMessageID     string                  `json:"update_message_id,omitempty"`
+	ExternalMessageID   string                  `json:"external_message_id,omitempty"`
+	Update              bool                    `json:"update,omitempty"`
+	DryRun              *bool                   `json:"dry_run,omitempty"`
 }
 
 // RenderCardResult holds the rendered plaintext + HTML email approval card.
@@ -198,16 +219,23 @@ type rawEventEnvelope struct {
 
 // Plugin implements the standalone Enterprise Email sidecar over ext/wire v2.
 type Plugin struct {
-	cfg         Config
-	manifestV2  *extsdk.ManifestV2
-	client      *wireclient.Client
-	httpClient  *http.Client
-	tokenSource *OAuth2TokenSource
-	nowFn       func() time.Time
+	cfg               Config
+	manifestV2        *extsdk.ManifestV2
+	client            *wireclient.Client
+	httpClient        *http.Client
+	tokenSource       *OAuth2TokenSource
+	nowFn             func() time.Time
+	rateLimiter       *OutboundRateLimiter
+	approvalVerifier  ApprovalVerifier
+	attachmentFetcher AttachmentFetcher
 
 	seenMu    sync.Mutex
 	seenKeys  map[string]struct{}
 	seenOrder []string
+
+	sentMu    sync.Mutex
+	sentCache map[string]*SendReplyResult
+	sentOrder []string
 }
 
 // NewPlugin validates the embedded manifest and constructs an Enterprise Email channel sidecar.
@@ -259,13 +287,45 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		}
 	}
 
+	approvalVerifier := cfg.ApprovalVerifier
+	attachmentFetcher := cfg.AttachmentFetcher
+	if strings.TrimSpace(cfg.HostAPIBaseURL) != "" {
+		if _, baseErr := parseHostAPIBaseURL(cfg.HostAPIBaseURL); baseErr != nil {
+			return nil, fmt.Errorf("channel-email: invalid host_api_base_url: %w", baseErr)
+		}
+		hostHTTP := &http.Client{
+			Timeout: 30 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return errors.New("redirects disabled for FDBase host control-plane requests")
+			},
+		}
+		if approvalVerifier == nil {
+			approvalVerifier = &HTTPApprovalVerifier{
+				BaseURL: cfg.HostAPIBaseURL,
+				Token:   cfg.Token,
+				Client:  hostHTTP,
+			}
+		}
+		if attachmentFetcher == nil {
+			attachmentFetcher = &HTTPAttachmentFetcher{
+				BaseURL: cfg.HostAPIBaseURL,
+				Token:   cfg.Token,
+				Client:  hostHTTP,
+			}
+		}
+	}
+
 	p := &Plugin{
-		cfg:         cfg,
-		manifestV2:  &mv2,
-		httpClient:  hc,
-		tokenSource: ts,
-		nowFn:       cfg.Now,
-		seenKeys:    make(map[string]struct{}),
+		cfg:               cfg,
+		manifestV2:        &mv2,
+		httpClient:        hc,
+		tokenSource:       ts,
+		nowFn:             cfg.Now,
+		rateLimiter:       NewOutboundRateLimiter(cfg.MaxOutboundPerWindow, cfg.OutboundRateWindow, cfg.Now),
+		approvalVerifier:  approvalVerifier,
+		attachmentFetcher: attachmentFetcher,
+		seenKeys:          make(map[string]struct{}),
+		sentCache:         make(map[string]*SendReplyResult),
 	}
 
 	p.client = wireclient.New(wireclient.Config{
@@ -281,6 +341,10 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 			MethodChannelOutbound,
 			MethodChannelUpdate,
 			MethodChannelInbound,
+			wireclient.MethodToolList,
+			wireclient.MethodToolInvoke,
+			wireclient.MethodActionExecute,
+			wireclient.MethodEventDeliver,
 			wireclient.MethodPluginHealth,
 		},
 		Metadata: map[string]string{
@@ -296,7 +360,10 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 			CheckedAt: p.nowFn(),
 		}
 	}).HandleMethod(MethodChannelOutbound, p.handleOutboundRPC).
-		HandleMethod(MethodChannelUpdate, p.handleUpdateRPC)
+		HandleMethod(MethodChannelUpdate, p.handleUpdateRPC).
+		HandleTool(SendReplyToolSpec(), p.handleSendReplyTool).
+		HandleActionExecute(p.handleActionExecute).
+		HandleEvent(p.HandleDomainEvent)
 
 	return p, nil
 }
@@ -317,10 +384,12 @@ func (p *Plugin) secrets() []string {
 }
 
 // Run starts the ext/wire v2 sidecar session and optional IMAP polling loop.
+// When DisableIMAPPolling is true (e.g., when ext-mail-archive owns mailbox ingestion),
+// IMAP polling is disabled and approval replies arrive via ext.ext-mail-archive.approval_command.detected.
 func (p *Plugin) Run(ctx context.Context) error {
 	defer p.Close()
 
-	if !p.cfg.DryRun && strings.TrimSpace(p.cfg.IMAPHost) != "" && strings.TrimSpace(p.cfg.Username) != "" {
+	if !p.cfg.DisableIMAPPolling && !p.cfg.DryRun && strings.TrimSpace(p.cfg.IMAPHost) != "" && strings.TrimSpace(p.cfg.Username) != "" {
 		go p.runIMAPPoller(ctx)
 	}
 
@@ -356,20 +425,8 @@ func (p *Plugin) runIMAPPoller(ctx context.Context) {
 // NormalizeInboundEmail converts a parsed RFC 5322 email into InboundParams, deduplicating by MessageID/UID.
 func (p *Plugin) NormalizeInboundEmail(em ParsedEmail) (*InboundParams, bool) {
 	dedupKey := firstNonEmpty(em.MessageID, em.UID)
-	if dedupKey != "" {
-		p.seenMu.Lock()
-		if _, exists := p.seenKeys[dedupKey]; exists {
-			p.seenMu.Unlock()
-			return nil, false
-		}
-		if len(p.seenKeys) >= 4096 && len(p.seenOrder) > 0 {
-			evict := p.seenOrder[0]
-			p.seenOrder = p.seenOrder[1:]
-			delete(p.seenKeys, evict)
-		}
-		p.seenKeys[dedupKey] = struct{}{}
-		p.seenOrder = append(p.seenOrder, dedupKey)
-		p.seenMu.Unlock()
+	if !p.markSeen(dedupKey) {
+		return nil, false
 	}
 
 	bodyText := strings.TrimSpace(em.TextBody)
@@ -573,7 +630,63 @@ func (p *Plugin) Send(ctx context.Context, params OutboundParams) (*OutboundResu
 	}
 
 	to := firstNonEmpty(params.Target, params.ChannelID, p.cfg.DefaultRecipient)
-	msgID, err := p.SendMail(ctx, to, subject, plainBody, htmlBody, params.ReplyTo)
+	inReplyTo := firstNonEmpty(params.InReplyTo, params.ReplyTo)
+	if len(params.Cc) > 0 || len(params.References) > 0 || len(params.Attachments) > 0 || strings.TrimSpace(params.OutboundID) != "" {
+		from, err := sanitizeHeaderValue(firstNonEmpty(p.cfg.FromAddress, p.cfg.Username))
+		if err != nil {
+			return nil, fmt.Errorf("channel-email: invalid from_address: %w", err)
+		}
+		if parsedFrom, parseErr := mail.ParseAddress(from); parseErr == nil {
+			from = parsedFrom.Address
+		}
+		toAddrs, ccAddrs, err := p.validateRecipients([]string{to}, params.Cc, nil, true)
+		if err != nil {
+			return nil, err
+		}
+		subject, err = sanitizeHeaderValue(subject)
+		if err != nil {
+			return nil, fmt.Errorf("channel-email: invalid subject: %w", err)
+		}
+		msgID := generateEmailMessageID(from)
+		cleanInReplyTo, cleanRefs, err := SanitizeReferencesChain(inReplyTo, params.References, msgID)
+		if err != nil {
+			return nil, err
+		}
+		fetchedAtts, err := p.fetchAndVerifyAttachments(ctx, params.Attachments)
+		if err != nil {
+			return nil, err
+		}
+		outboundID, err := sanitizeHeaderValue(params.OutboundID)
+		if err != nil {
+			return nil, fmt.Errorf("channel-email: invalid outbound_id: %w", err)
+		}
+		if err := p.sendMailEnvelope(ctx, outboundMailEnvelope{
+			From:        from,
+			To:          toAddrs,
+			Cc:          ccAddrs,
+			Subject:     subject,
+			MessageID:   msgID,
+			InReplyTo:   cleanInReplyTo,
+			References:  cleanRefs,
+			OutboundID:  outboundID,
+			PlainBody:   plainBody,
+			HTMLBody:    htmlBody,
+			Attachments: fetchedAtts,
+			Now:         p.nowFn().UTC(),
+		}); err != nil {
+			return nil, err
+		}
+		return &OutboundResult{
+			OK:                true,
+			ExternalMessageID: msgID,
+			DeliveryID:        params.DeliveryID,
+			Adapter:           "email",
+			Updated:           params.Update,
+			Rendered:          rendered,
+		}, nil
+	}
+
+	msgID, err := p.SendMail(ctx, to, subject, plainBody, htmlBody, inReplyTo)
 	if err != nil {
 		return nil, err
 	}
