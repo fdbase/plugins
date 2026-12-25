@@ -362,3 +362,29 @@ func TestConfluenceConnector_RateLimitRetry_CQLSanitization_And_StalledPaginatio
 		t.Fatalf("expected readBoundedBody to reject oversized payload")
 	}
 }
+
+func BenchmarkConfluence_XHTMLStorageToMarkdown(b *testing.B) {
+	plain := "Plain text confluence note without HTML tags."
+	rich := `<h1>Release Runbook</h1><p>Check <strong>production</strong> <a href="https://example.atlassian.net/wiki/1">dashboard</a> and run <code>make verify</code>.</p><ac:structured-macro ac:name="code"><ac:plain-text-body><![CDATA[go test -race ./...]]></ac:plain-text-body></ac:structured-macro><ul><li>Item &amp; Check</li></ul>`
+	b.Run("plain_fastpath", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = XHTMLStorageToMarkdown(plain)
+		}
+	})
+	b.Run("rich_xhtml", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = XHTMLStorageToMarkdown(rich)
+		}
+	})
+}
+
+func BenchmarkConfluence_ScrubSecrets(b *testing.B) {
+	secrets := []string{"ATATT3x_super_secret_confluence_token"}
+	msg := "confluence api HTTP 503 service unavailable"
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = scrubSecrets(msg, secrets...)
+	}
+}

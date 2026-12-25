@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
@@ -22,10 +25,17 @@ import (
 var embeddedManifest []byte
 
 const (
-	defaultFeishuSlug    = "ext-conn-feishu-docs"
-	defaultFeishuBaseURL = "https://open.feishu.cn"
-	maxFeishuRespBytes   = 4 << 20
+	defaultFeishuSlug         = "ext-conn-feishu-docs"
+	defaultFeishuBaseURL      = "https://open.feishu.cn"
+	maxFeishuRespBytes        = 4 << 20
+	maxFeishuTokenCacheSize   = 64
+	maxFeishuConcurrentFetches = 6
 )
+
+type cachedFeishuToken struct {
+	token   string
+	expires time.Time
+}
 
 // Config configures the Feishu Docs & Wiki Tier C sidecar connector.
 type Config struct {
@@ -47,6 +57,9 @@ type Connector struct {
 	manifest   *extsdk.ManifestV2
 	client     *wireclient.Client
 	httpClient *http.Client
+
+	tokenMu    sync.Mutex
+	tokenCache map[string]cachedFeishuToken
 }
 
 // NewConnector builds a configured Feishu Docs & Wiki connector sidecar.
@@ -219,19 +232,38 @@ type feishuTokenResult struct {
 	RateLimitResetAt   *time.Time
 }
 
+func feishuTokenCacheKey(baseURL, appID, appSecret string) string {
+	h := sha256.Sum256([]byte(appSecret))
+	return baseURL + "\x00" + strings.TrimSpace(appID) + "\x00" + hex.EncodeToString(h[:])
+}
+
 func (c *Connector) fetchTenantAccessToken(ctx context.Context, baseURL string, cfg map[string]any, secrets map[string]string, retryOn429 bool) (feishuTokenResult, error) {
 	appID, _ := cfg["app_id"].(string)
 	if strings.TrimSpace(appID) == "" {
 		appID = secrets["app_id"]
 	}
+	appID = strings.TrimSpace(appID)
 	appSecret := strings.TrimSpace(secrets["app_secret"])
-	if strings.TrimSpace(appID) == "" || appSecret == "" {
+	if appID == "" || appSecret == "" {
 		return feishuTokenResult{ReauthRequired: true}, errors.New("feishu app_id and app_secret are required")
+	}
+
+	// Reuse cached tenant token for syncDelta (retryOn429 == true); probeHealth always verifies live credentials.
+	cacheKey := ""
+	if retryOn429 {
+		cacheKey = feishuTokenCacheKey(baseURL, appID, appSecret)
+		now := time.Now().UTC()
+		c.tokenMu.Lock()
+		if cached, ok := c.tokenCache[cacheKey]; ok && now.Before(cached.expires) {
+			c.tokenMu.Unlock()
+			return feishuTokenResult{Token: cached.token}, nil
+		}
+		c.tokenMu.Unlock()
 	}
 
 	secretVals := collectSecretValues(secrets, appSecret)
 	body, err := json.Marshal(map[string]string{
-		"app_id":     strings.TrimSpace(appID),
+		"app_id":     appID,
 		"app_secret": appSecret,
 	})
 	if err != nil {
@@ -283,6 +315,7 @@ func (c *Connector) fetchTenantAccessToken(ctx context.Context, baseURL string, 
 		Code              int    `json:"code"`
 		Msg               string `json:"msg"`
 		TenantAccessToken string `json:"tenant_access_token"`
+		Expire            int64  `json:"expire"`
 	}
 	_ = json.Unmarshal(raw, &parsed)
 	if parsed.TenantAccessToken != "" {
@@ -297,6 +330,35 @@ func (c *Connector) fetchTenantAccessToken(ctx context.Context, baseURL string, 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || parsed.Code != 0 || strings.TrimSpace(parsed.TenantAccessToken) == "" {
 		return feishuTokenResult{}, fmt.Errorf("feishu token endpoint returned status=%d code=%d msg=%s", resp.StatusCode, parsed.Code, safeMsg)
 	}
+
+	if cacheKey != "" {
+		ttl := time.Duration(parsed.Expire) * time.Second
+		if ttl > 60*time.Second {
+			ttl -= 60 * time.Second
+		} else if ttl <= 0 {
+			ttl = 5 * time.Minute
+		}
+		c.tokenMu.Lock()
+		if c.tokenCache == nil {
+			c.tokenCache = make(map[string]cachedFeishuToken)
+		}
+		if len(c.tokenCache) >= maxFeishuTokenCacheSize {
+			for k, v := range c.tokenCache {
+				if !now.Before(v.expires) {
+					delete(c.tokenCache, k)
+				}
+			}
+			if len(c.tokenCache) >= maxFeishuTokenCacheSize {
+				clear(c.tokenCache)
+			}
+		}
+		c.tokenCache[cacheKey] = cachedFeishuToken{
+			token:   parsed.TenantAccessToken,
+			expires: now.Add(ttl),
+		}
+		c.tokenMu.Unlock()
+	}
+
 	return feishuTokenResult{
 		Token:              parsed.TenantAccessToken,
 		RateLimitRemaining: remaining,
@@ -421,10 +483,12 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 		HasMore:    hasMore,
 	}
 
+	type activeNode struct {
+		node  feishuWikiNode
+		docID string
+	}
+	activeNodes := make([]activeNode, 0, len(nodesResp.Data.Items))
 	for _, node := range nodesResp.Data.Items {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		docID := strings.TrimSpace(node.ObjToken)
 		if docID == "" {
 			docID = strings.TrimSpace(node.NodeToken)
@@ -436,71 +500,113 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 			out.DeletedExternalIDs = append(out.DeletedExternalIDs, docID)
 			continue
 		}
-
-		contentMD, err := c.fetchDocMarkdown(ctx, baseURL, token, docID, secretVals...)
-		if err != nil {
-			return nil, err
-		}
-		aclPrincipals, err := c.fetchDocACLPrincipals(ctx, baseURL, token, docID, node.ObjType, secretVals...)
-		if err != nil {
-			return nil, err
-		}
-
-		var attachments []extsdk.ConnectorAttachmentRef
-		for _, mf := range node.MediaFiles {
-			streamURL := strings.TrimSpace(mf.StreamURL)
-			if streamURL == "" && mf.FileToken != "" {
-				streamURL = fmt.Sprintf("%s/open-apis/drive/v1/medias/%s/download", baseURL, url.PathEscape(mf.FileToken))
-			}
-			cleanURL, ok := sanitizeAttachmentURL(streamURL, baseURL, c.cfg.AllowCustomBase, c.manifest.Permissions.EgressDomains)
-			if !ok {
-				continue
-			}
-			sizeBytes := mf.SizeBytes
-			if sizeBytes < 0 {
-				sizeBytes = 0
-			}
-			attachments = append(attachments, extsdk.ConnectorAttachmentRef{
-				StreamURL: cleanURL,
-				Filename:  sanitizeAttachmentFilename(mf.Name),
-				MimeType:  mf.MimeType,
-				SizeBytes: sizeBytes,
-			})
-		}
-
-		relPath := strings.TrimSpace(node.RelPath)
-		if relPath == "" || strings.Contains(relPath, "..") || strings.ContainsRune(relPath, '\\') || strings.ContainsRune(relPath, 0) {
-			relPath = sanitizeDocPath(node.Title, docID)
-		}
-		fallbackURL := ""
-		if strings.TrimSpace(node.NodeToken) != "" {
-			fallbackURL = baseURL + "/wiki/" + url.PathEscape(node.NodeToken)
-		}
-		extURL := sanitizeExternalURL(node.URL, fallbackURL, baseURL, c.cfg.AllowCustomBase)
-
-		updatedAt := time.Now().UTC()
-		if parsed, err := time.Parse(time.RFC3339, node.UpdatedAt); err == nil {
-			updatedAt = parsed
-		}
-
-		out.Items = append(out.Items, extsdk.ExternalDocDelta{
-			ExternalID:      docID,
-			ExternalRev:     node.Rev,
-			Title:           node.Title,
-			RelPath:         relPath,
-			ExternalURL:     extURL,
-			ContentMarkdown: contentMD,
-			MimeType:        "text/markdown",
-			Attachments:     attachments,
-			ACLPrincipals:   aclPrincipals,
-			Metadata: map[string]any{
-				"node_token": node.NodeToken,
-				"obj_type":   node.ObjType,
-				"source":     "feishu_wiki",
-			},
-			UpdatedAt: updatedAt,
-		})
+		activeNodes = append(activeNodes, activeNode{node: node, docID: docID})
 	}
+
+	if len(activeNodes) == 0 {
+		return out, nil
+	}
+
+	results := make([]extsdk.ExternalDocDelta, len(activeNodes))
+	fetchCtx, cancelFetch := context.WithCancel(ctx)
+	defer cancelFetch()
+
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+		sem      = make(chan struct{}, min(maxFeishuConcurrentFetches, len(activeNodes)))
+	)
+
+	for idx, an := range activeNodes {
+		if fetchCtx.Err() != nil {
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-fetchCtx.Done():
+			break
+		}
+		wg.Add(1)
+		go func(i int, node feishuWikiNode, docID string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			contentMD, fErr := c.fetchDocMarkdown(fetchCtx, baseURL, token, docID, secretVals...)
+			if fErr != nil {
+				errOnce.Do(func() { firstErr = fErr; cancelFetch() })
+				return
+			}
+			aclPrincipals, aErr := c.fetchDocACLPrincipals(fetchCtx, baseURL, token, docID, node.ObjType, secretVals...)
+			if aErr != nil {
+				errOnce.Do(func() { firstErr = aErr; cancelFetch() })
+				return
+			}
+
+			var attachments []extsdk.ConnectorAttachmentRef
+			for _, mf := range node.MediaFiles {
+				streamURL := strings.TrimSpace(mf.StreamURL)
+				if streamURL == "" && mf.FileToken != "" {
+					streamURL = fmt.Sprintf("%s/open-apis/drive/v1/medias/%s/download", baseURL, url.PathEscape(mf.FileToken))
+				}
+				cleanURL, ok := sanitizeAttachmentURL(streamURL, baseURL, c.cfg.AllowCustomBase, c.manifest.Permissions.EgressDomains)
+				if !ok {
+					continue
+				}
+				sizeBytes := mf.SizeBytes
+				if sizeBytes < 0 {
+					sizeBytes = 0
+				}
+				attachments = append(attachments, extsdk.ConnectorAttachmentRef{
+					StreamURL: cleanURL,
+					Filename:  sanitizeAttachmentFilename(mf.Name),
+					MimeType:  mf.MimeType,
+					SizeBytes: sizeBytes,
+				})
+			}
+
+			relPath := strings.TrimSpace(node.RelPath)
+			if relPath == "" || strings.Contains(relPath, "..") || strings.ContainsRune(relPath, '\\') || strings.ContainsRune(relPath, 0) {
+				relPath = sanitizeDocPath(node.Title, docID)
+			}
+			fallbackURL := ""
+			if strings.TrimSpace(node.NodeToken) != "" {
+				fallbackURL = baseURL + "/wiki/" + url.PathEscape(node.NodeToken)
+			}
+			extURL := sanitizeExternalURL(node.URL, fallbackURL, baseURL, c.cfg.AllowCustomBase)
+
+			updatedAt := time.Now().UTC()
+			if parsed, pErr := time.Parse(time.RFC3339, node.UpdatedAt); pErr == nil {
+				updatedAt = parsed
+			}
+
+			results[i] = extsdk.ExternalDocDelta{
+				ExternalID:      docID,
+				ExternalRev:     node.Rev,
+				Title:           node.Title,
+				RelPath:         relPath,
+				ExternalURL:     extURL,
+				ContentMarkdown: contentMD,
+				MimeType:        "text/markdown",
+				Attachments:     attachments,
+				ACLPrincipals:   aclPrincipals,
+				Metadata: map[string]any{
+					"node_token": node.NodeToken,
+					"obj_type":   node.ObjType,
+					"source":     "feishu_wiki",
+				},
+				UpdatedAt: updatedAt,
+			}
+		}(idx, an.node, an.docID)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	out.Items = results
 	return out, nil
 }
 

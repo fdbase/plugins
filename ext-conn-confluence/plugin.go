@@ -621,18 +621,44 @@ var (
 // XHTMLStorageToMarkdown converts Confluence XHTML Storage Format into clean Markdown.
 func XHTMLStorageToMarkdown(raw string) string {
 	s := raw
-	s = reCodeMacro.ReplaceAllString(s, "\n```\n$1\n```\n")
-	s = reH1.ReplaceAllString(s, "\n# $1\n\n")
-	s = reH2.ReplaceAllString(s, "\n## $1\n\n")
-	s = reH3.ReplaceAllString(s, "\n### $1\n\n")
-	s = reLink.ReplaceAllString(s, "[$2]($1)")
-	s = reStrong.ReplaceAllString(s, "**$1**")
-	s = reCode.ReplaceAllString(s, "`$1`")
-	s = reLI.ReplaceAllString(s, "- $1\n")
-	s = reP.ReplaceAllString(s, "$1\n\n")
-	s = reTags.ReplaceAllString(s, "")
-	s = html.UnescapeString(s)
-	s = reMultiNL.ReplaceAllString(s, "\n\n")
+	if strings.IndexByte(s, '<') >= 0 {
+		if containsFoldASCII(s, "structured-macro") {
+			s = reCodeMacro.ReplaceAllString(s, "\n```\n$1\n```\n")
+		}
+		if containsFoldASCII(s, "<h1") {
+			s = reH1.ReplaceAllString(s, "\n# $1\n\n")
+		}
+		if containsFoldASCII(s, "<h2") {
+			s = reH2.ReplaceAllString(s, "\n## $1\n\n")
+		}
+		if containsFoldASCII(s, "<h3") {
+			s = reH3.ReplaceAllString(s, "\n### $1\n\n")
+		}
+		if containsFoldASCII(s, "href=") {
+			s = reLink.ReplaceAllString(s, "[$2]($1)")
+		}
+		if containsFoldASCII(s, "<strong") || containsFoldASCII(s, "<b") {
+			s = reStrong.ReplaceAllString(s, "**$1**")
+		}
+		if containsFoldASCII(s, "<code") {
+			s = reCode.ReplaceAllString(s, "`$1`")
+		}
+		if containsFoldASCII(s, "<li") {
+			s = reLI.ReplaceAllString(s, "- $1\n")
+		}
+		if containsFoldASCII(s, "<p") {
+			s = reP.ReplaceAllString(s, "$1\n\n")
+		}
+		if strings.IndexByte(s, '<') >= 0 {
+			s = reTags.ReplaceAllString(s, "")
+		}
+	}
+	if strings.IndexByte(s, '&') >= 0 {
+		s = html.UnescapeString(s)
+	}
+	if strings.Contains(s, "\n\n\n") {
+		s = reMultiNL.ReplaceAllString(s, "\n\n")
+	}
 	return strings.TrimSpace(s)
 }
 

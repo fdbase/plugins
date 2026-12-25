@@ -307,3 +307,61 @@ func TestNotionConnector_RateLimitRetry_StalledCursor_And_BoundedBody(t *testing
 		t.Fatalf("expected readBoundedBody to reject oversized body")
 	}
 }
+
+func TestNotionConnector_ConcurrentPages_PreserveOrder(t *testing.T) {
+	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/search":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"id": "pg-1", "object": "page", "title": []map[string]any{{"plain_text": "Page One"}}},
+					{"id": "pg-2", "object": "page", "title": []map[string]any{{"plain_text": "Page Two"}}},
+					{"id": "pg-3", "object": "page", "title": []map[string]any{{"plain_text": "Page Three"}}},
+					{"id": "pg-4", "object": "page", "title": []map[string]any{{"plain_text": "Page Four"}}},
+				},
+			})
+		case strings.HasPrefix(r.URL.Path, "/v1/blocks/"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/blocks/"), "/children")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"id": "b-" + id, "type": "paragraph", "paragraph": map[string]any{
+						"rich_text": []map[string]any{{"plain_text": "body-"}, {"plain_text": id}},
+					}},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockAPI.Close()
+
+	conn, err := NewConnector(Config{BaseURL: mockAPI.URL, AllowCustomBase: true})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	out, err := conn.syncDelta(context.Background(), extsdk.ConnectorSyncDeltaInput{
+		BindingID: "b-order",
+		SpaceSlug: "kb",
+		RootRef:   "ws",
+		Secrets:   map[string]string{"integration_token": "ntn_secret"},
+	})
+	if err != nil || len(out.Items) != 4 {
+		t.Fatalf("syncDelta failed: (%+v, %v)", out, err)
+	}
+	for i, wantID := range []string{"pg-1", "pg-2", "pg-3", "pg-4"} {
+		if out.Items[i].ExternalID != wantID || out.Items[i].ContentMarkdown != "body-"+wantID {
+			t.Fatalf("item[%d] = %+v, want %s", i, out.Items[i], wantID)
+		}
+	}
+}
+
+func BenchmarkNotion_ScrubSecrets(b *testing.B) {
+	secrets := []string{"ntn_super_secret_token_123"}
+	msg := "notion api HTTP 503 service unavailable"
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = scrubSecrets(msg, secrets...)
+	}
+}

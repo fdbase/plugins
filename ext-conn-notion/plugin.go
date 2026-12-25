@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
@@ -24,10 +25,11 @@ const (
 	defaultNotionSlug      = "ext-conn-notion"
 	defaultNotionBaseURL   = "https://api.notion.com"
 	defaultNotionVersion   = "2022-06-28"
-	maxNotionRespBytes     = 4 << 20
-	maxNotionBlockDepth    = 4
-	maxNotionBlocksPerPage = 1000
-	maxNotionBlockPages    = 10
+	maxNotionRespBytes         = 4 << 20
+	maxNotionBlockDepth        = 4
+	maxNotionBlocksPerPage     = 1000
+	maxNotionBlockPages        = 10
+	maxNotionConcurrentPages   = 4
 )
 
 // Config configures the Notion Pages & Databases Tier C sidecar connector.
@@ -401,10 +403,12 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 		HasMore:    hasMore,
 	}
 
+	type activeItem struct {
+		item notionSearchItem
+		id   string
+	}
+	active := make([]activeItem, 0, len(searchResp.Results))
 	for _, item := range searchResp.Results {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		id := strings.TrimSpace(item.ID)
 		if id == "" {
 			continue
@@ -413,53 +417,93 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 			out.DeletedExternalIDs = append(out.DeletedExternalIDs, id)
 			continue
 		}
-
-		title := extractNotionTitle(item)
-		var mdBuf strings.Builder
-		var attachments []extsdk.ConnectorAttachmentRef
-		state := &blockRenderState{visited: map[string]struct{}{id: {}}}
-		if err := c.renderBlockTree(ctx, baseURL, token, nVer, id, 0, state, &mdBuf, &attachments, secretVals...); err != nil {
-			return nil, err
-		}
-
-		var aclPrincipals []string
-		for _, em := range item.SharedEmails {
-			if e := strings.ToLower(strings.TrimSpace(em)); e != "" {
-				aclPrincipals = append(aclPrincipals, extsdk.PrincipalPrefixEmail+e)
-			}
-		}
-		if item.LastEditedBy != nil {
-			if em := strings.ToLower(strings.TrimSpace(item.LastEditedBy.Email)); em != "" {
-				aclPrincipals = append(aclPrincipals, extsdk.PrincipalPrefixEmail+em)
-			} else if strings.TrimSpace(item.LastEditedBy.ID) != "" {
-				aclPrincipals = append(aclPrincipals, extsdk.PrincipalPrefixExtUser+"notion:"+strings.TrimSpace(item.LastEditedBy.ID))
-			}
-		}
-
-		updatedAt := time.Now().UTC()
-		if parsed, err := time.Parse(time.RFC3339, item.LastEditedTime); err == nil {
-			updatedAt = parsed
-		}
-
-		extURL := sanitizeExternalURL(item.URL, "", baseURL, c.cfg.AllowCustomBase)
-
-		out.Items = append(out.Items, extsdk.ExternalDocDelta{
-			ExternalID:      id,
-			ExternalRev:     item.LastEditedTime,
-			Title:           title,
-			RelPath:         sanitizeNotionPath(title, id),
-			ExternalURL:     extURL,
-			ContentMarkdown: strings.TrimSpace(mdBuf.String()),
-			MimeType:        "text/markdown",
-			Attachments:     attachments,
-			ACLPrincipals:   aclPrincipals,
-			Metadata: map[string]any{
-				"notion_object": item.Object,
-				"root_ref":      in.RootRef,
-			},
-			UpdatedAt: updatedAt,
-		})
+		active = append(active, activeItem{item: item, id: id})
 	}
+	if len(active) == 0 {
+		return out, nil
+	}
+
+	results := make([]extsdk.ExternalDocDelta, len(active))
+	fetchCtx, cancelFetch := context.WithCancel(ctx)
+	defer cancelFetch()
+
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+		sem      = make(chan struct{}, min(maxNotionConcurrentPages, len(active)))
+	)
+
+	for idx, ai := range active {
+		if fetchCtx.Err() != nil {
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-fetchCtx.Done():
+			break
+		}
+		wg.Add(1)
+		go func(i int, item notionSearchItem, id string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			title := extractNotionTitle(item)
+			var mdBuf strings.Builder
+			var attachments []extsdk.ConnectorAttachmentRef
+			state := &blockRenderState{visited: map[string]struct{}{id: {}}}
+			if rErr := c.renderBlockTree(fetchCtx, baseURL, token, nVer, id, 0, state, &mdBuf, &attachments, secretVals...); rErr != nil {
+				errOnce.Do(func() { firstErr = rErr; cancelFetch() })
+				return
+			}
+
+			var aclPrincipals []string
+			for _, em := range item.SharedEmails {
+				if e := strings.ToLower(strings.TrimSpace(em)); e != "" {
+					aclPrincipals = append(aclPrincipals, extsdk.PrincipalPrefixEmail+e)
+				}
+			}
+			if item.LastEditedBy != nil {
+				if em := strings.ToLower(strings.TrimSpace(item.LastEditedBy.Email)); em != "" {
+					aclPrincipals = append(aclPrincipals, extsdk.PrincipalPrefixEmail+em)
+				} else if strings.TrimSpace(item.LastEditedBy.ID) != "" {
+					aclPrincipals = append(aclPrincipals, extsdk.PrincipalPrefixExtUser+"notion:"+strings.TrimSpace(item.LastEditedBy.ID))
+				}
+			}
+
+			updatedAt := time.Now().UTC()
+			if parsed, pErr := time.Parse(time.RFC3339, item.LastEditedTime); pErr == nil {
+				updatedAt = parsed
+			}
+
+			extURL := sanitizeExternalURL(item.URL, "", baseURL, c.cfg.AllowCustomBase)
+
+			results[i] = extsdk.ExternalDocDelta{
+				ExternalID:      id,
+				ExternalRev:     item.LastEditedTime,
+				Title:           title,
+				RelPath:         sanitizeNotionPath(title, id),
+				ExternalURL:     extURL,
+				ContentMarkdown: strings.TrimSpace(mdBuf.String()),
+				MimeType:        "text/markdown",
+				Attachments:     attachments,
+				ACLPrincipals:   aclPrincipals,
+				Metadata: map[string]any{
+					"notion_object": item.Object,
+					"root_ref":      in.RootRef,
+				},
+				UpdatedAt: updatedAt,
+			}
+		}(idx, ai.item, ai.id)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	out.Items = results
 	return out, nil
 }
 
@@ -505,29 +549,42 @@ func (c *Connector) renderBlockTree(
 			switch blk.Type {
 			case "heading_1":
 				if blk.Heading1 != nil {
-					md.WriteString("# " + joinRichText(blk.Heading1.RichText) + "\n\n")
+					md.WriteString("# ")
+					writeRichText(md, blk.Heading1.RichText)
+					md.WriteString("\n\n")
 				}
 			case "heading_2":
 				if blk.Heading2 != nil {
-					md.WriteString("## " + joinRichText(blk.Heading2.RichText) + "\n\n")
+					md.WriteString("## ")
+					writeRichText(md, blk.Heading2.RichText)
+					md.WriteString("\n\n")
 				}
 			case "heading_3":
 				if blk.Heading3 != nil {
-					md.WriteString("### " + joinRichText(blk.Heading3.RichText) + "\n\n")
+					md.WriteString("### ")
+					writeRichText(md, blk.Heading3.RichText)
+					md.WriteString("\n\n")
 				}
 			case "paragraph":
-				if blk.Paragraph != nil {
-					if txt := joinRichText(blk.Paragraph.RichText); txt != "" {
-						md.WriteString(indent + txt + "\n\n")
-					}
+				if blk.Paragraph != nil && hasRichText(blk.Paragraph.RichText) {
+					md.WriteString(indent)
+					writeRichText(md, blk.Paragraph.RichText)
+					md.WriteString("\n\n")
 				}
 			case "bulleted_list_item":
 				if blk.BulletedListItem != nil {
-					md.WriteString(indent + "- " + joinRichText(blk.BulletedListItem.RichText) + "\n")
+					md.WriteString(indent)
+					md.WriteString("- ")
+					writeRichText(md, blk.BulletedListItem.RichText)
+					md.WriteByte('\n')
 				}
 			case "code":
 				if blk.Code != nil {
-					md.WriteString("```" + blk.Code.Language + "\n" + joinRichText(blk.Code.RichText) + "\n```\n\n")
+					md.WriteString("```")
+					md.WriteString(blk.Code.Language)
+					md.WriteByte('\n')
+					writeRichText(md, blk.Code.RichText)
+					md.WriteString("\n```\n\n")
 				}
 			case "file":
 				if blk.File != nil {
@@ -656,11 +713,30 @@ func (c *Connector) doJSON(ctx context.Context, method, targetURL, token, nVer s
 	return nil
 }
 
-func joinRichText(items []notionRichText) string {
-	var b strings.Builder
+func hasRichText(items []notionRichText) bool {
+	for _, it := range items {
+		if it.PlainText != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func writeRichText(b *strings.Builder, items []notionRichText) {
 	for _, it := range items {
 		b.WriteString(it.PlainText)
 	}
+}
+
+func joinRichText(items []notionRichText) string {
+	if len(items) == 0 {
+		return ""
+	}
+	if len(items) == 1 {
+		return items[0].PlainText
+	}
+	var b strings.Builder
+	writeRichText(&b, items)
 	return b.String()
 }
 

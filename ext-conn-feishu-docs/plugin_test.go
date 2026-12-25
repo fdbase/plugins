@@ -385,3 +385,90 @@ func TestFeishuConnector_RateLimitRetry_StalledPagination_And_ACLFailClosed(t *t
 		t.Fatalf("expected readBoundedBody to reject oversized payload")
 	}
 }
+
+func TestFeishuConnector_TokenCache_AndConcurrentNodeOrder(t *testing.T) {
+	var tokenFetches atomic.Int32
+	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal":
+			tokenFetches.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":                0,
+				"tenant_access_token": "t-cached-tok",
+				"expire":              7200,
+			})
+		case strings.HasPrefix(r.URL.Path, "/open-apis/wiki/v2/spaces/sp_batch/nodes"):
+			items := []map[string]any{
+				{"node_token": "n1", "obj_token": "doc_1", "title": "Doc 1"},
+				{"node_token": "n2", "obj_token": "doc_2", "title": "Doc 2"},
+				{"node_token": "n3", "obj_token": "doc_3", "title": "Doc 3"},
+				{"node_token": "n4", "obj_token": "doc_4", "title": "Doc 4"},
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": items}})
+		case strings.HasPrefix(r.URL.Path, "/open-apis/docx/v1/documents/"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/open-apis/docx/v1/documents/"), "/raw_content")
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"content": "content-" + id}})
+		case strings.HasPrefix(r.URL.Path, "/open-apis/drive/v1/permissions/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []map[string]any{}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockAPI.Close()
+
+	conn, err := NewConnector(Config{BaseURL: mockAPI.URL, AllowCustomBase: true})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	in := extsdk.ConnectorSyncDeltaInput{
+		BindingID: "b-batch",
+		SpaceSlug: "eng",
+		RootRef:   "sp_batch",
+		Config:    map[string]any{"app_id": "cli_cache"},
+		Secrets:   map[string]string{"app_secret": "sec_cache"},
+	}
+	out1, err := conn.syncDelta(context.Background(), in)
+	if err != nil || len(out1.Items) != 4 {
+		t.Fatalf("syncDelta 1 failed: (%+v, %v)", out1, err)
+	}
+	for i, wantID := range []string{"doc_1", "doc_2", "doc_3", "doc_4"} {
+		if out1.Items[i].ExternalID != wantID || out1.Items[i].ContentMarkdown != "content-"+wantID {
+			t.Fatalf("item[%d] = %+v, want %s", i, out1.Items[i], wantID)
+		}
+	}
+	// Second syncDelta reuses cached tenant token (tokenFetches remains 1).
+	if _, err := conn.syncDelta(context.Background(), in); err != nil {
+		t.Fatalf("syncDelta 2 failed: %v", err)
+	}
+	if got := tokenFetches.Load(); got != 1 {
+		t.Fatalf("expected 1 cached token fetch across 2 syncs, got %d", got)
+	}
+	// probeHealth MUST bypass cache and verify live credentials (tokenFetches becomes 2).
+	probe := conn.probeHealth(context.Background(), extsdk.ConnectorHealthProbeInput{
+		Config:  in.Config,
+		Secrets: in.Secrets,
+	})
+	if !probe.OK || tokenFetches.Load() != 2 {
+		t.Fatalf("expected live probeHealth (2 token fetches), got probe=%+v fetches=%d", probe, tokenFetches.Load())
+	}
+}
+
+func BenchmarkFeishu_ScrubSecrets(b *testing.B) {
+	secrets := []string{"sec_super_secret_feishu", "t-tenant-access-token-xyz"}
+	b.Run("clean", func(b *testing.B) {
+		msg := "feishu openapi HTTP 503 service unavailable"
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = scrubSecrets(msg, secrets...)
+		}
+	})
+	b.Run("dirty", func(b *testing.B) {
+		msg := "error Authorization: Bearer t-tenant-access-token-xyz at https://u:p@open.feishu.cn/x?token=abc"
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = scrubSecrets(msg, secrets...)
+		}
+	})
+}

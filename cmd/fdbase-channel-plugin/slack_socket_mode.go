@@ -312,16 +312,19 @@ func (a *slackAdapter) runSocketModeSession(
 
 		select {
 		case sem <- struct{}{}:
-		case <-sessCtx.Done():
+		case <-ctx.Done():
 			return connected, false, nil
 		}
 		inCopy := *inbound
+		envType := env.Type
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if emitErr := emit(sessCtx, inCopy); emitErr != nil && sessCtx.Err() == nil {
-				logger.Warn("slack socket mode inbound forward failed", "type", env.Type, "err", emitErr)
+			// Use the runtime ctx (NOT sessCtx) so already-ACKed envelopes finish forwarding
+			// to the FDBase control plane even if Slack sends `disconnect` or drops the WS right after ACK.
+			if emitErr := emit(ctx, inCopy); emitErr != nil && ctx.Err() == nil {
+				logger.Warn("slack socket mode inbound forward failed", "type", envType, "err", emitErr)
 			}
 		}()
 	}
