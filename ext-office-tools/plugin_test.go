@@ -165,17 +165,17 @@ func TestManifestComplianceAndToolList(t *testing.T) {
 	if err := json.Unmarshal(rawList, &listedTools); err != nil {
 		t.Fatalf("unmarshal tool.list: %v", err)
 	}
-	if len(listedTools) != 8 {
-		t.Fatalf("expected 8 tools, got %d", len(listedTools))
+	if len(listedTools) != 12 {
+		t.Fatalf("expected 12 tools, got %d", len(listedTools))
 	}
-	byName := make(map[string]extsdk.ToolSpec, 8)
+	byName := make(map[string]extsdk.ToolSpec, 12)
 	for _, spec := range listedTools {
 		if err := spec.Validate(); err != nil {
 			t.Fatalf("invalid tool spec %s: %v", spec.Name, err)
 		}
 		byName[spec.Name] = spec
 	}
-	for _, readTool := range []string{ToolInspectTemplate, ToolInspectFidelity, ToolExtractWorkbookIR} {
+	for _, readTool := range []string{ToolInspectTemplate, ToolInspectFidelity, ToolExtractWorkbookIR, ToolVerifyDocument} {
 		spec, ok := byName[readTool]
 		if !ok {
 			t.Fatalf("missing read-only tool %q", readTool)
@@ -184,7 +184,7 @@ func TestManifestComplianceAndToolList(t *testing.T) {
 			t.Fatalf("%s must be ReadOnly L0, got %+v", readTool, spec)
 		}
 	}
-	for _, writeTool := range []string{ToolFillDocxTemplate, ToolRenderXLSXReport, ToolBuildPPTX, ToolFillPPTXTemplate, ToolRenderPDFTypst} {
+	for _, writeTool := range []string{ToolFillDocxTemplate, ToolRenderXLSXReport, ToolBuildPPTX, ToolFillPPTXTemplate, ToolRenderPDFTypst, ToolRenderPresetDoc, ToolWatermarkPDF, ToolSignDocument} {
 		spec, ok := byName[writeTool]
 		if !ok {
 			t.Fatalf("missing tool %q", writeTool)

@@ -1,0 +1,152 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-office-refinery-pro",
+  "slug": "ext-office-refinery-pro",
+  "version": "0.10.0",
+  "name": {
+    "en": "Office Refinery Pro (Tier-3 Sidecars)",
+    "zh-CN": "高精文档解析边车（Refinery Pro）"
+  },
+  "description": {
+    "en": "Tier-3 isolated high-precision document parsing adapter for FDBase: orchestrates local/intranet Kreuzberg/Xberg (MIT) and IBM Docling (MIT) containers into normalized fdb.docir/v2 + .fdbdoc.md with ADR-0007 deterministic zero-tampering numeric integrity verification and zero outbound internet egress.",
+    "zh-CN": "FDBase 3 档容器隔离高精文档解析适配器：编排本地/内网 Kreuzberg/Xberg（MIT 扫描件与 PDF 高吞吐引擎）与 IBM Docling（MIT TableFormer 复杂表格精洗引擎），统一输出 fdb.docir/v2 与 .fdbdoc.md，内置 ADR-0007 确定性数字零篡改校对器，默认零外网出站。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "default_engine": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "xberg",
+          "docling"
+        ],
+        "default": "auto",
+        "title": "Default Parsing Engine",
+        "description": "Engine routing strategy: auto (Docling for complex tables, Xberg for general/OCR PDFs with automatic fallback), xberg, or docling."
+      },
+      "xberg_url": {
+        "type": "string",
+        "default": "http://xberg:8000",
+        "title": "Kreuzberg / Xberg Sidecar URL",
+        "description": "Internal HTTP endpoint of the Kreuzberg/Xberg (MIT) Rust+PDFium container."
+      },
+      "xberg_api_token": {
+        "type": "string",
+        "title": "Xberg Sidecar API Token",
+        "description": "Optional Bearer token for a reverse proxy in front of Xberg, managed exclusively by FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "docling_url": {
+        "type": "string",
+        "default": "http://docling:5001",
+        "title": "IBM Docling Sidecar URL",
+        "description": "Internal HTTP endpoint of the IBM Docling (MIT) TableFormer container."
+      },
+      "docling_api_token": {
+        "type": "string",
+        "title": "Docling Sidecar API Token",
+        "description": "Optional Bearer token for a reverse proxy in front of Docling, managed exclusively by FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "allowed_sidecar_hosts": {
+        "type": "string",
+        "default": "xberg,docling,localhost,127.0.0.1",
+        "title": "Allowed Sidecar Hostnames",
+        "description": "Comma-separated allowlist of internal sidecar hostnames permitted in addition to loopback/RFC1918 addresses."
+      },
+      "max_file_bytes": {
+        "type": "integer",
+        "default": 52428800,
+        "minimum": 1048576,
+        "maximum": 209715200,
+        "title": "Max Input Document Bytes",
+        "description": "Maximum allowed input document size in bytes (default 50 MiB)."
+      },
+      "max_response_bytes": {
+        "type": "integer",
+        "default": 20971520,
+        "minimum": 1048576,
+        "maximum": 104857600,
+        "title": "Max Sidecar Response Bytes",
+        "description": "Safety cap on JSON/Markdown response bytes read from Xberg or Docling (default 20 MiB)."
+      },
+      "request_timeout_seconds": {
+        "type": "integer",
+        "default": 120,
+        "minimum": 5,
+        "maximum": 600,
+        "title": "Per-Document Parse Timeout (Seconds)",
+        "description": "Maximum wall-clock duration for a single sidecar parsing request."
+      },
+      "max_concurrency": {
+        "type": "integer",
+        "default": 2,
+        "minimum": 1,
+        "maximum": 16,
+        "title": "Max Concurrent Parses",
+        "description": "Concurrency semaphore bounding simultaneous sidecar parsing calls."
+      }
+    }
+  },
+  "provides": [
+    "cap.office.refinery_pro/v1",
+    "cap.office.refinery/v2",
+    "tool.refinery_pro.parse_document",
+    "tool.refinery_pro.verify_numbers",
+    "tool.refinery_pro.health"
+  ],
+  "tools": [
+    {
+      "name": "refinery_pro.parse_document",
+      "title": "Parse Document via Tier-3 Sidecar (Xberg / Docling)",
+      "description": "Route complex PDFs, scanned documents, or multi-merge tables to local/intranet Kreuzberg/Xberg (MIT) or IBM Docling (MIT) containers, normalizing output into fdb.docir/v2 + .fdbdoc.md with deterministic ADR-0007 numeric integrity verification.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "refinery_pro.verify_numbers",
+      "title": "Verify Numeric Zero-Tampering Integrity (ADR-0007)",
+      "description": "Deterministically extract and compare monetary amounts, percentages, dates, and clause numbers between raw coarse text and refined Markdown, outputting numeric_integrity {passed, missing_numbers, added_numbers} for 3-second human confirmation cards.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "refinery_pro.health",
+      "title": "Check Tier-3 Refinery Sidecar Health",
+      "description": "Probe readiness and latency of configured Xberg (MIT) and Docling (MIT) Tier-3 parsing containers.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    }
+  ],
+  "declaredScopes": [
+    "space:read"
+  ],
+  "permissions": {
+    "requiredRole": "viewer",
+    "scopes": [
+      "space:read"
+    ],
+    "egressDomains": []
+  }
+}

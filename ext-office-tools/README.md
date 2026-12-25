@@ -14,6 +14,10 @@ Fully offline (`egressDomains: []`), Apache-2.0 / BSD-3-Clause bidirectional OOX
 | `office.build_pptx` | `L1` | Write | Generates 16:9 `.pptx` decks from scratch with a cover slide, bulleted content slides, and speaker notes. |
 | `office.fill_pptx_template` | `L1` | Write | Replaces `{{placeholder}}` tokens in an existing corporate `.pptx` master (across split `<a:r><a:t>` runs) and appends semantic card slides (`content`, `cover`, `section`, `two_col`, `metric_strip`, `quote`) reusing the master's theme and `slideLayout`. |
 | `office.render_pdf_typst` | `L1` | Write | Deterministically transpiles Markdown or `fdb.docir/v2` Document IR into injection-hardened `.typ` source and compiles to PDF via an isolated `--root` Typst CLI subprocess when available (or gracefully returns `typst_available: false` + safe `.typ` source & install guide). |
+| `office.render_preset_doc` | `L1` | Write | Renders 4 built-in corporate master presets (`corp_standard`, `gov_redhead`, `bid_proposal`, `financial_brief`) into injection-hardened Typst (`.typ`) source and/or valid OOXML `.docx` master documents. |
+| `office.watermark_pdf` | `L1` | Write | Pure-Go (`CGO_ENABLED=0`) ISO 32000 Incremental Update watermarking: embeds deterministic `/FDBaseWatermark` blind fingerprints (HMAC-SHA256/SHA-256) and optional visible diagonal text overlays without modifying original PDF bytes; also supports `action="extract"`. |
+| `office.sign_document` | `L1` | Write | Pure-Go `crypto/ed25519` + SHA-256 tamper-evident sealing for `.pdf`/`.docx`/`.xlsx`/`.pptx`, producing standalone `.fdbseal.json` credentials and optional embedded ISO 32000 `/FDBaseSeal` PDF incremental metadata. |
+| `office.verify_document` | `L0` | Read-only | Independently verifies detached `.fdbseal.json` credentials or embedded PDF `/FDBaseSeal` envelopes (rejecting any 1-byte tampering) and extracts/verifies embedded PDF blind watermarks. |
 
 ## Wire HTTP Routes
 
@@ -22,6 +26,10 @@ In addition to AI Agent Tools, `ext-office-tools` serves Wire v2 HTTP routes und
 - `POST /inspect-fidelity` — 90/10 inbound fidelity triage (`FidelityReport`).
 - `POST /extract-workbook-ir` — `fdb.docir/v2` workbook IR extraction.
 - `POST /render-pdf-typst` — safe Typst PDF rendering / `.typ` transpilation.
+- `POST /render-preset-doc` — corporate master preset generation (`.typ` + `.docx`).
+- `POST /watermark-pdf` — ISO 32000 PDF visible & blind watermark injection / extraction.
+- `POST /sign-document` — Ed25519 + SHA-256 tamper-evident document signing.
+- `POST /verify-document` — independent Ed25519 seal & blind watermark verification.
 
 ## Dual I/O Modes (VFS Streaming & Direct Base64)
 
