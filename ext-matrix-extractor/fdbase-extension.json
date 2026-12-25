@@ -1,0 +1,130 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-matrix-extractor",
+  "slug": "ext-matrix-extractor",
+  "version": "0.9.0",
+  "name": {
+    "en": "Batch Document Matrix",
+    "zh-CN": "批量合同与单据对照表"
+  },
+  "description": {
+    "en": "Batch-extract key fields from multiple contracts, quotations, customs forms, and invoices into a structured comparison table with exact page and verbatim snippet traceability, cross-document anomaly and red-line risk checks, and CSV/JSON/Markdown export.",
+    "zh-CN": "一次把多份合同、报价单、报关单或发票批量抽成规范对照表，每个格子保留原页码与原文摘录，自动标出最低最高价、异常金额与条款红线，并支持一键导出 CSV、JSON 或审阅清单。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "max_workers": {
+        "type": "integer",
+        "default": 4,
+        "minimum": 1,
+        "maximum": 32,
+        "title": "Max Concurrent Workers",
+        "description": "Bounded worker pool size used when extracting fields across multiple documents in parallel."
+      },
+      "max_documents": {
+        "type": "integer",
+        "default": 200,
+        "minimum": 1,
+        "maximum": 2000,
+        "title": "Max Documents Per Matrix",
+        "description": "Maximum number of documents allowed in a single batch matrix extraction request."
+      },
+      "max_tasks": {
+        "type": "integer",
+        "default": 128,
+        "minimum": 1,
+        "maximum": 1000,
+        "title": "Max Stored Matrices",
+        "description": "Maximum number of matrix tasks retained in memory before evicting the oldest completed task."
+      },
+      "outlier_z_threshold": {
+        "type": "number",
+        "default": 1.5,
+        "minimum": 0.5,
+        "maximum": 5.0,
+        "title": "Outlier Sensitivity Threshold",
+        "description": "Statistical deviation threshold used to flag unusually high or low numeric values across documents."
+      }
+    }
+  },
+  "provides": [
+    "cap.document.matrix/v1",
+    "tool.matrix.create_and_extract",
+    "tool.matrix.get_matrix",
+    "tool.matrix.compare_and_audit",
+    "tool.matrix.update_cell",
+    "tool.matrix.export"
+  ],
+  "tools": [
+    {
+      "name": "matrix.create_and_extract",
+      "title": "Create Batch Document Matrix",
+      "description": "Extract structured columns from multiple paginated documents concurrently with exact page numbers, character ranges, and verbatim snippets.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "matrix.get_matrix",
+      "title": "Get Document Matrix",
+      "description": "Retrieve a previously extracted document comparison matrix, including all cells, provenance metadata, and latest audit summary.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "matrix.compare_and_audit",
+      "title": "Compare Documents & Scan Red Lines",
+      "description": "Run cross-document comparison (min/max, mean, statistical outliers, clause inconsistencies) and scan custom or built-in risk red-line rules.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "matrix.update_cell",
+      "title": "Update Matrix Cell",
+      "description": "Correct or annotate an extracted cell value while preserving provenance metadata and audit trail.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "matrix.export",
+      "title": "Export Document Matrix",
+      "description": "Export a document comparison matrix to Excel-ready UTF-8 BOM RFC 4180 CSV, structured JSON, or a Markdown review table with verbatim excerpts.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    }
+  ],
+  "declaredScopes": [
+    "space:read",
+    "space:write"
+  ],
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": []
+  }
+}
