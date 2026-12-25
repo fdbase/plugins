@@ -459,6 +459,11 @@ func (s *SMTPSink) handleConn(parentCtx context.Context, rawConn net.Conn) {
 				}
 				continue
 			}
+			// Guard against RFC 3207 / CVE-2011-0411 plaintext command pipelining injection.
+			if br.Buffered() > 0 {
+				_ = writeLine("501 5.5.4 Pipelining not permitted with STARTTLS")
+				return
+			}
 			if err := writeLine("220 2.0.0 Ready to start TLS"); err != nil {
 				return
 			}
@@ -615,6 +620,7 @@ func (s *SMTPSink) streamDataIntoHandler(
 
 	var total int64
 	tooLarge := false
+	sawTerminator := false
 	var readErr error
 	atLineStart := true
 
@@ -627,6 +633,7 @@ func (s *SMTPSink) streamDataIntoHandler(
 			break
 		}
 		if atLineStart && !isPrefix && isSMTPDataTerminator(line) {
+			sawTerminator = true
 			break
 		}
 		// RFC 5321 §4.5.2 dot-unstuffing: leading ".." at the start of a line becomes ".".
@@ -642,7 +649,7 @@ func (s *SMTPSink) streamDataIntoHandler(
 			break
 		}
 		if _, wErr := pw.Write(out); wErr != nil {
-			// Handler stopped reading early; stop streaming and report handler result.
+			// Handler stopped reading early before <CRLF>.<CRLF>; must close connection to prevent SMTP desync.
 			break
 		}
 	}
@@ -655,6 +662,14 @@ func (s *SMTPSink) streamDataIntoHandler(
 		_ = pw.CloseWithError(readErr)
 		<-cbErrCh
 		return 451, "4.3.0 Stream read interrupted", true
+	}
+	if !sawTerminator {
+		_ = pw.CloseWithError(errors.New("smtp_journal: DATA terminated early before end-of-data marker"))
+		cbErr := <-cbErrCh
+		if errors.Is(cbErr, ErrSMTPMessageTooLarge) {
+			return 552, "5.3.4 Message size exceeds fixed maximum", true
+		}
+		return 451, "4.3.0 Temporary local archival error; closing desynchronized stream", true
 	}
 	_ = pw.Close()
 	cbErr := <-cbErrCh

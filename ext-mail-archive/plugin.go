@@ -1240,7 +1240,38 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 	}
 }
 
-func (p *Plugin) handleHTTPM365Webhook(ctx context.Context, principal extsdk.Principal, orgID string, q url.Values, body json.RawMessage) wireclient.HTTPInvokeResult {
+// resolveWebhookTarget validates tenant-scoped account/folder bindings so PG17 UUID foreign keys
+// never receive non-UUID strings and callers cannot spoof cross-tenant account IDs.
+func (p *Plugin) resolveWebhookTarget(ctx context.Context, targetOrg, rawAccountID, rawFolderID string) (accountUUID, folderUUID string, errResp *wireclient.HTTPInvokeResult) {
+	if strings.TrimSpace(targetOrg) == "" {
+		r := wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"code": "INVALID_WEBHOOK", "error": "org_id is required"})
+		return "", "", &r
+	}
+	acctIn := strings.TrimSpace(rawAccountID)
+	fldIn := strings.TrimSpace(rawFolderID)
+	if acctIn != "" {
+		acc, err := p.store.GetAccount(ctx, targetOrg, acctIn)
+		if err != nil {
+			r := wireclient.JSONResponse(http.StatusNotFound, map[string]string{"code": "ACCOUNT_NOT_FOUND", "error": "account_id not found in target org"})
+			return "", "", &r
+		}
+		accountUUID = acc.ID
+	}
+	if fldIn != "" && accountUUID != "" {
+		folders, err := p.store.ListFolders(ctx, targetOrg, accountUUID)
+		if err == nil {
+			for _, f := range folders {
+				if f.ID == fldIn || strings.EqualFold(f.RemoteName, fldIn) {
+					folderUUID = f.ID
+					break
+				}
+			}
+		}
+	}
+	return accountUUID, folderUUID, nil
+}
+
+func (p *Plugin) handleHTTPM365Webhook(ctx context.Context, _ extsdk.Principal, orgID string, q url.Values, body json.RawMessage) wireclient.HTTPInvokeResult {
 	res, err := driver.ValidateM365Webhook(q.Get("validationToken"), p.cfg.M365WebhookClientState, []byte(body))
 	if err != nil {
 		switch {
@@ -1258,12 +1289,14 @@ func (p *Plugin) handleHTTPM365Webhook(ctx context.Context, principal extsdk.Pri
 			"Cache-Control":          "no-store",
 		})
 	}
-	targetOrg := orgID
-	if strings.TrimSpace(principal.OrgID) == "" && strings.TrimSpace(q.Get("org_id")) != "" {
+	targetOrg := strings.TrimSpace(orgID)
+	if targetOrg == "" {
 		targetOrg = strings.TrimSpace(q.Get("org_id"))
 	}
-	accountID := firstNonEmpty(strings.TrimSpace(q.Get("account_id")), "acct-m365-webhook")
-	folderID := strings.TrimSpace(q.Get("folder_id"))
+	accountID, folderID, errResp := p.resolveWebhookTarget(ctx, targetOrg, q.Get("account_id"), q.Get("folder_id"))
+	if errResp != nil {
+		return *errResp
+	}
 	jobs := driver.BuildM365SyncJobs(targetOrg, accountID, folderID, res.Events, p.now())
 	enqueued := make([]*storage.MailSyncJob, 0, len(jobs))
 	for _, j := range jobs {
@@ -1282,7 +1315,7 @@ func (p *Plugin) handleHTTPM365Webhook(ctx context.Context, principal extsdk.Pri
 	})
 }
 
-func (p *Plugin) handleHTTPGmailWebhook(ctx context.Context, principal extsdk.Principal, orgID string, q url.Values, headers map[string]string, body json.RawMessage) wireclient.HTTPInvokeResult {
+func (p *Plugin) handleHTTPGmailWebhook(ctx context.Context, _ extsdk.Principal, orgID string, q url.Values, headers map[string]string, body json.RawMessage) wireclient.HTTPInvokeResult {
 	token := strings.TrimSpace(q.Get("token"))
 	for k, v := range headers {
 		if strings.EqualFold(k, "authorization") && strings.TrimSpace(v) != "" {
@@ -1301,12 +1334,14 @@ func (p *Plugin) handleHTTPGmailWebhook(ctx context.Context, principal extsdk.Pr
 			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"code": "INVALID_WEBHOOK", "error": err.Error()})
 		}
 	}
-	targetOrg := orgID
-	if strings.TrimSpace(principal.OrgID) == "" && strings.TrimSpace(q.Get("org_id")) != "" {
+	targetOrg := strings.TrimSpace(orgID)
+	if targetOrg == "" {
 		targetOrg = strings.TrimSpace(q.Get("org_id"))
 	}
-	accountID := firstNonEmpty(strings.TrimSpace(q.Get("account_id")), notif.EmailAddress)
-	folderID := strings.TrimSpace(q.Get("folder_id"))
+	accountID, folderID, errResp := p.resolveWebhookTarget(ctx, targetOrg, q.Get("account_id"), q.Get("folder_id"))
+	if errResp != nil {
+		return *errResp
+	}
 	job := driver.BuildGmailSyncJob(targetOrg, accountID, folderID, notif, p.now())
 	saved, created, jErr := p.store.EnqueueJob(ctx, job)
 	if jErr != nil {

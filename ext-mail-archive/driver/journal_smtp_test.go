@@ -355,3 +355,75 @@ func TestJournalMailboxDriver_TagsJournalWrapper(t *testing.T) {
 		t.Fatalf("expected IsJournalWrapper=true, got err=%v env=%+v", err, gotEnv)
 	}
 }
+
+func TestSMTPSink_EarlyHandlerExitClosesConnAndBlocksSTARTTLSPipelining(t *testing.T) {
+	tlsCfg := generateTestTLSConfig(t)
+
+	// Part A: OnMessage fails immediately WITHOUT reading rawStream -> sink must return 451 AND close conn
+	// so trailing body lines can NEVER be interpreted as SMTP commands.
+	sink, err := NewSMTPSink(SMTPSinkConfig{
+		ListenAddr:      "127.0.0.1:0",
+		AllowedCIDRs:    []string{"127.0.0.1/32"},
+		TLSConfig:       tlsCfg,
+		MaxMessageBytes: 1 << 20,
+		OnMessage: func(_ context.Context, _ RawMessageEnvelope, _ io.Reader) error {
+			// Return immediately without draining r.
+			return errors.New("early reject")
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSMTPSink: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := sink.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer sink.Close()
+
+	// Test STARTTLS plaintext pipelining injection guard (RFC 3207 / CVE-2011-0411)
+	pipeConn, err := net.DialTimeout("tcp", sink.Addr(), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial pipeConn: %v", err)
+	}
+	pipeBR := bufio.NewReader(pipeConn)
+	smtpExpect(t, pipeBR, "220")
+	smtpCmd(t, pipeConn, pipeBR, "EHLO attacker.local", "250")
+	// Send STARTTLS + injected plaintext command in a single write
+	if _, err := io.WriteString(pipeConn, "STARTTLS\r\nMAIL FROM:<injected@evil.com>\r\n"); err != nil {
+		t.Fatalf("write pipelined STARTTLS: %v", err)
+	}
+	smtpExpect(t, pipeBR, "501")
+	_ = pipeConn.Close()
+
+	// Now test normal STARTTLS followed by early-exiting OnMessage during DATA
+	rawConn, err := net.DialTimeout("tcp", sink.Addr(), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial rawConn: %v", err)
+	}
+	defer rawConn.Close()
+	br := bufio.NewReader(rawConn)
+	smtpExpect(t, br, "220")
+	smtpCmd(t, rawConn, br, "EHLO mta.acme.com", "250")
+	smtpCmd(t, rawConn, br, "STARTTLS", "220")
+	tlsConn := tls.Client(rawConn, &tls.Config{InsecureSkipVerify: true, ServerName: "127.0.0.1"})
+	if err := tlsConn.Handshake(); err != nil {
+		t.Fatalf("STARTTLS handshake: %v", err)
+	}
+	br = bufio.NewReader(tlsConn)
+	smtpCmd(t, tlsConn, br, "EHLO mta.acme.com", "250")
+	smtpCmd(t, tlsConn, br, "MAIL FROM:<a@acme.com>", "250")
+	smtpCmd(t, tlsConn, br, "RCPT TO:<b@acme.com>", "250")
+	smtpCmd(t, tlsConn, br, "DATA", "354")
+	// Write a multi-line body with a fake SMTP command inside (no terminator yet or large body)
+	_, _ = io.WriteString(tlsConn, "Subject: desync\r\n\r\n"+strings.Repeat("line\r\n", 100)+"NOOP\r\n.\r\n")
+	smtpExpect(t, br, "451")
+
+	// Connection MUST be closed immediately after 451 (no further SMTP commands accepted).
+	_ = tlsConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(tlsConn, "NOOP\r\n"); err == nil {
+		if line, rErr := br.ReadString('\n'); rErr == nil {
+			t.Fatalf("expected closed connection after early DATA abort, got reply %q", line)
+		}
+	}
+}

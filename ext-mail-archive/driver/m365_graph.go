@@ -195,7 +195,9 @@ func (d *M365GraphDriver) acquireToken(ctx context.Context, authBase string, acc
 	}
 
 	tokenURL := authBase + "/" + url.PathEscape(tenantID) + "/oauth2/v2.0/token"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+	reqCtx, cancel := withCloudMetadataTimeout(ctx)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return "", false, 0, errors.New(scrubDriverSecrets(err.Error(), secrets...))
 	}
@@ -298,7 +300,9 @@ func (d *M365GraphDriver) Probe(ctx context.Context, acc storage.MailAccount, cr
 		return &ProbeResult{OK: false, Message: err.Error()}, err
 	}
 	probeURL := graphBase + userSeg + "/mailFolders/inbox?$select=id,displayName"
-	resp, rateLimited, retryAfter, err := d.doGraphRequest(ctx, authBase, acc, creds, http.MethodGet, probeURL, map[string]string{"Accept": "application/json"})
+	reqCtx, cancel := withCloudMetadataTimeout(ctx)
+	defer cancel()
+	resp, rateLimited, retryAfter, err := d.doGraphRequest(reqCtx, authBase, acc, creds, http.MethodGet, probeURL, map[string]string{"Accept": "application/json"})
 	if err != nil {
 		return &ProbeResult{OK: false, Message: err.Error()}, err
 	}
@@ -344,15 +348,19 @@ func (d *M365GraphDriver) DiscoverFolders(ctx context.Context, acc storage.MailA
 	nextURL := graphBase + userSeg + "/mailFolders?$top=100&$select=id,displayName,wellKnownName"
 	var out []RemoteFolder
 	for pages := 0; nextURL != "" && pages < 20; pages++ {
-		resp, rateLimited, retryAfter, err := d.doGraphRequest(ctx, authBase, acc, creds, http.MethodGet, nextURL, map[string]string{"Accept": "application/json"})
+		reqCtx, cancel := withCloudMetadataTimeout(ctx)
+		resp, rateLimited, retryAfter, err := d.doGraphRequest(reqCtx, authBase, acc, creds, http.MethodGet, nextURL, map[string]string{"Accept": "application/json"})
 		if err != nil {
+			cancel()
 			return nil, err
 		}
 		if rateLimited {
+			cancel()
 			return nil, fmt.Errorf("m365_graph DiscoverFolders rate limited (retry after %s)", retryAfter)
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxCloudJSONRespBytes))
 		_ = resp.Body.Close()
+		cancel()
 		if readErr != nil {
 			return nil, readErr
 		}
@@ -483,17 +491,21 @@ func (d *M365GraphDriver) SyncWindow(
 		if ctx.Err() != nil {
 			return res, ctx.Err()
 		}
-		resp, rateLimited, retryAfter, err := d.doGraphRequest(ctx, authBase, req.Account, creds, http.MethodGet, nextURL, deltaHeaders)
+		pageCtx, pageCancel := withCloudMetadataTimeout(ctx)
+		resp, rateLimited, retryAfter, err := d.doGraphRequest(pageCtx, authBase, req.Account, creds, http.MethodGet, nextURL, deltaHeaders)
 		if err != nil {
+			pageCancel()
 			return res, err
 		}
 		if rateLimited {
+			pageCancel()
 			res.RateLimited = true
 			res.RetryAfter = retryAfter
 			return res, nil
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxCloudJSONRespBytes))
 		_ = resp.Body.Close()
+		pageCancel()
 		if readErr != nil {
 			return res, readErr
 		}
@@ -640,8 +652,12 @@ type M365WebhookResult struct {
 }
 
 // ValidateM365Webhook validates either the Graph subscription handshake (?validationToken=...)
-// or an inbound change notification payload (fail-closed constant-time clientState check, <= 1 MiB body).
+// or an inbound change notification payload (fail-closed: expectedClientState MUST be configured
+// even for handshakes, constant-time clientState check, <= 1 MiB body).
 func ValidateM365Webhook(validationToken, expectedClientState string, body []byte) (*M365WebhookResult, error) {
+	if strings.TrimSpace(expectedClientState) == "" {
+		return nil, fmt.Errorf("%w: expected clientState not configured", ErrM365WebhookAuthFailed)
+	}
 	if validationToken != "" {
 		if len(validationToken) > 512 || strings.ContainsAny(validationToken, "\r\n\x00<>") {
 			return nil, errors.New("m365_graph: invalid validationToken format")
@@ -650,9 +666,6 @@ func ValidateM365Webhook(validationToken, expectedClientState string, body []byt
 			IsHandshake:     true,
 			ValidationToken: validationToken,
 		}, nil
-	}
-	if strings.TrimSpace(expectedClientState) == "" {
-		return nil, fmt.Errorf("%w: expected clientState not configured", ErrM365WebhookAuthFailed)
 	}
 	if int64(len(body)) > maxWebhookBodyBytes {
 		return nil, ErrM365WebhookTooLarge

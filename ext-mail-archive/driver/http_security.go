@@ -16,13 +16,13 @@ import (
 )
 
 const (
-	defaultCloudHTTPTimeout   = 30 * time.Second
-	maxCloudJSONRespBytes     = 8 << 20   // 8 MiB cap for JSON metadata / delta / history pages
-	maxCloudRawMessageBytes   = 128 << 20 // 128 MiB hard cap per raw .eml stream
-	maxWebhookBodyBytes       = 1 << 20   // 1 MiB hard cap for inbound webhook notifications
-	maxOAuthTokenCacheEntries = 64
-	tokenExpirySkewMargin     = 60 * time.Second
-	maxScrubbedErrLen         = 512
+	defaultCloudMetadataTimeout = 30 * time.Second
+	maxCloudJSONRespBytes       = 8 << 20   // 8 MiB cap for JSON metadata / delta / history pages
+	maxCloudRawMessageBytes     = 128 << 20 // 128 MiB hard cap per raw .eml stream
+	maxWebhookBodyBytes         = 1 << 20   // 1 MiB hard cap for inbound webhook notifications
+	maxOAuthTokenCacheEntries   = 64
+	tokenExpirySkewMargin       = 60 * time.Second
+	maxScrubbedErrLen           = 512
 )
 
 var (
@@ -191,19 +191,18 @@ func makeCloudCheckRedirect(allowCustomBase bool, egressDomains []string) func(r
 	}
 }
 
+// newHardenedCloudHTTPClient constructs a hardened HTTP client with Timeout=0 so large
+// 25-128 MiB raw .eml streams are governed by caller ctx while transport enforces dial/TLS/header timeouts.
 func newHardenedCloudHTTPClient(allowCustomBase bool, egressDomains []string, provided *http.Client) *http.Client {
 	checkRedirect := makeCloudCheckRedirect(allowCustomBase, egressDomains)
 	if provided == nil {
 		return &http.Client{
-			Timeout:       defaultCloudHTTPTimeout,
+			Timeout:       0,
 			Transport:     newHardenedCloudTransport(allowCustomBase),
 			CheckRedirect: checkRedirect,
 		}
 	}
 	cp := *provided
-	if cp.Timeout <= 0 {
-		cp.Timeout = defaultCloudHTTPTimeout
-	}
 	if cp.Transport == nil {
 		cp.Transport = newHardenedCloudTransport(allowCustomBase)
 	}
@@ -211,6 +210,14 @@ func newHardenedCloudHTTPClient(allowCustomBase bool, egressDomains []string, pr
 		cp.CheckRedirect = checkRedirect
 	}
 	return &cp
+}
+
+// withCloudMetadataTimeout bounds small JSON/OAuth requests without truncating large raw message streams.
+func withCloudMetadataTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, defaultCloudMetadataTimeout)
 }
 
 func validateCloudBaseURL(raw string, allowCustomBase bool, egressDomains []string, label string) (string, error) {

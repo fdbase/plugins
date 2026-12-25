@@ -280,12 +280,16 @@ func TestM365GraphDriver_RateLimitExpiredDeltaAndSecurityGuards(t *testing.T) {
 }
 
 func TestValidateM365Webhook(t *testing.T) {
-	// Handshake
-	res, err := ValidateM365Webhook("abc-handshake-token-123", "", nil)
+	// Fail-closed handshake when expectedClientState is unconfigured
+	if _, err := ValidateM365Webhook("abc-handshake-token-123", "", nil); !errors.Is(err, ErrM365WebhookAuthFailed) {
+		t.Fatalf("expected fail-closed handshake rejection when secret empty, got %v", err)
+	}
+	// Handshake with configured secret
+	res, err := ValidateM365Webhook("abc-handshake-token-123", "my-secret", nil)
 	if err != nil || !res.IsHandshake || res.ValidationToken != "abc-handshake-token-123" {
 		t.Fatalf("expected handshake ok, got err=%v res=%+v", err, res)
 	}
-	if _, err := ValidateM365Webhook("bad\r\nInjected: 1", "", nil); err == nil {
+	if _, err := ValidateM365Webhook("bad\r\nInjected: 1", "my-secret", nil); err == nil {
 		t.Fatalf("expected CRLF validationToken rejection")
 	}
 

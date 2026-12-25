@@ -203,7 +203,9 @@ func (d *GmailAPIDriver) acquireToken(ctx context.Context, authBase string, acc 
 	form.Set("refresh_token", refreshToken)
 
 	tokenURL := authBase + "/token"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+	reqCtx, cancel := withCloudMetadataTimeout(ctx)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return "", false, 0, errors.New(scrubDriverSecrets(err.Error(), secrets...))
 	}
@@ -297,7 +299,9 @@ type gmailProfileResp struct {
 }
 
 func (d *GmailAPIDriver) fetchProfile(ctx context.Context, apiBase, authBase, userSeg string, acc storage.MailAccount, creds *TransientCreds) (*gmailProfileResp, bool, time.Duration, error) {
-	resp, rateLimited, retryAfter, err := d.doGmailRequest(ctx, authBase, acc, creds, apiBase+userSeg+"/profile")
+	reqCtx, cancel := withCloudMetadataTimeout(ctx)
+	defer cancel()
+	resp, rateLimited, retryAfter, err := d.doGmailRequest(reqCtx, authBase, acc, creds, apiBase+userSeg+"/profile")
 	if err != nil {
 		return nil, false, 0, err
 	}
@@ -349,7 +353,9 @@ func (d *GmailAPIDriver) DiscoverFolders(ctx context.Context, acc storage.MailAc
 		return nil, err
 	}
 	userSeg := d.gmailUserSegment(acc)
-	resp, rateLimited, retryAfter, err := d.doGmailRequest(ctx, authBase, acc, creds, apiBase+userSeg+"/labels")
+	reqCtx, cancel := withCloudMetadataTimeout(ctx)
+	defer cancel()
+	resp, rateLimited, retryAfter, err := d.doGmailRequest(reqCtx, authBase, acc, creds, apiBase+userSeg+"/labels")
 	if err != nil {
 		return nil, err
 	}
@@ -443,10 +449,12 @@ func (d *GmailAPIDriver) SyncWindow(
 	}
 
 	var refs []gmailMsgRef
+	pendingHistoryID := req.Folder.HistoryID
+	truncated := false
 	needHotFallback := req.Folder.HistoryID <= 0 || req.Mode == "hot_window"
 
 	if !needHotFallback {
-		histRefs, newHistID, expired, rateLim, retryAfter, hErr := d.listHistoryAdded(ctx, apiBase, authBase, userSeg, folderID, req.Folder.HistoryID, maxMessages, req.Account, creds)
+		histRefs, newHistID, histTruncated, expired, rateLim, retryAfter, hErr := d.listHistoryAdded(ctx, apiBase, authBase, userSeg, folderID, req.Folder.HistoryID, maxMessages, req.Account, creds)
 		if hErr != nil {
 			return res, hErr
 		}
@@ -459,8 +467,9 @@ func (d *GmailAPIDriver) SyncWindow(
 			needHotFallback = true
 		} else {
 			refs = histRefs
-			if newHistID > res.HistoryID {
-				res.HistoryID = newHistID
+			truncated = histTruncated
+			if newHistID > pendingHistoryID {
+				pendingHistoryID = newHistID
 			}
 		}
 	}
@@ -479,7 +488,7 @@ func (d *GmailAPIDriver) SyncWindow(
 		if hotSince.IsZero() {
 			hotSince = d.now().Add(-30 * 24 * time.Hour)
 		}
-		hotRefs, rl2, ra2, mErr := d.listHotWindowMessages(ctx, apiBase, authBase, userSeg, folderID, hotSince, maxMessages, req.Account, creds)
+		hotRefs, hotTruncated, rl2, ra2, mErr := d.listHotWindowMessages(ctx, apiBase, authBase, userSeg, folderID, hotSince, maxMessages, req.Account, creds)
 		if mErr != nil {
 			return res, mErr
 		}
@@ -489,8 +498,9 @@ func (d *GmailAPIDriver) SyncWindow(
 			return res, nil
 		}
 		refs = hotRefs
+		truncated = hotTruncated
 		if int64(prof.HistoryID) > 0 {
-			res.HistoryID = int64(prof.HistoryID)
+			pendingHistoryID = int64(prof.HistoryID)
 		}
 	}
 
@@ -509,7 +519,11 @@ func (d *GmailAPIDriver) SyncWindow(
 		}
 		res.FetchedCount++
 	}
-	res.BackfillDone = len(refs) < maxMessages
+	// Advance HistoryID ONLY after every message in this batch streamed cleanly without error or 429.
+	if !truncated || pendingHistoryID > req.Folder.HistoryID {
+		res.HistoryID = pendingHistoryID
+	}
+	res.BackfillDone = !truncated
 	return res, nil
 }
 
@@ -520,11 +534,12 @@ func (d *GmailAPIDriver) listHistoryAdded(
 	maxMessages int,
 	acc storage.MailAccount,
 	creds *TransientCreds,
-) ([]gmailMsgRef, int64, bool, bool, time.Duration, error) {
+) ([]gmailMsgRef, int64, bool, bool, bool, time.Duration, error) {
 	seen := make(map[string]struct{})
 	var refs []gmailMsgRef
-	latestHistoryID := startHistoryID
+	lastCompletedHistoryID := startHistoryID
 	pageToken := ""
+	var finalTopHistoryID int64
 
 	for page := 0; page < 50; page++ {
 		q := url.Values{}
@@ -537,24 +552,28 @@ func (d *GmailAPIDriver) listHistoryAdded(
 			q.Set("pageToken", pageToken)
 		}
 		u := apiBase + userSeg + "/history?" + q.Encode()
-		resp, rateLim, retryAfter, err := d.doGmailRequest(ctx, authBase, acc, creds, u)
+		reqCtx, cancel := withCloudMetadataTimeout(ctx)
+		resp, rateLim, retryAfter, err := d.doGmailRequest(reqCtx, authBase, acc, creds, u)
 		if err != nil {
-			return nil, latestHistoryID, false, false, 0, err
+			cancel()
+			return nil, lastCompletedHistoryID, false, false, false, 0, err
 		}
 		if rateLim {
-			return nil, latestHistoryID, false, true, retryAfter, nil
+			cancel()
+			return nil, lastCompletedHistoryID, false, false, true, retryAfter, nil
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxCloudJSONRespBytes))
 		_ = resp.Body.Close()
+		cancel()
 		if readErr != nil {
-			return nil, latestHistoryID, false, false, 0, readErr
+			return nil, lastCompletedHistoryID, false, false, false, 0, readErr
 		}
 		if resp.StatusCode == http.StatusNotFound {
 			// Gmail History ID expired (> ~7 days or out of retention): signal graceful 30-day fallback.
-			return nil, latestHistoryID, true, false, 0, nil
+			return nil, lastCompletedHistoryID, false, true, false, 0, nil
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, latestHistoryID, false, false, 0, fmt.Errorf("gmail_api history HTTP %d: %s", resp.StatusCode, scrubDriverSecrets(string(body), collectCredSecrets(creds)...))
+			return nil, lastCompletedHistoryID, false, false, false, 0, fmt.Errorf("gmail_api history HTTP %d: %s", resp.StatusCode, scrubDriverSecrets(string(body), collectCredSecrets(creds)...))
 		}
 		var parsed struct {
 			History []struct {
@@ -570,15 +589,15 @@ func (d *GmailAPIDriver) listHistoryAdded(
 			HistoryID     flexInt64 `json:"historyId"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
-			return nil, latestHistoryID, false, false, 0, fmt.Errorf("gmail_api decode history: %w", err)
+			return nil, lastCompletedHistoryID, false, false, false, 0, fmt.Errorf("gmail_api decode history: %w", err)
 		}
-		if int64(parsed.HistoryID) > latestHistoryID {
-			latestHistoryID = int64(parsed.HistoryID)
+		if int64(parsed.HistoryID) > finalTopHistoryID {
+			finalTopHistoryID = int64(parsed.HistoryID)
 		}
 		for _, h := range parsed.History {
-			if int64(h.ID) > latestHistoryID {
-				latestHistoryID = int64(h.ID)
-			}
+			// Collect unique new messages belonging to this history record.
+			var recordNew []gmailMsgRef
+			recordSeen := make(map[string]struct{})
 			for _, added := range h.MessagesAdded {
 				id := strings.TrimSpace(added.Message.ID)
 				if id == "" {
@@ -587,19 +606,41 @@ func (d *GmailAPIDriver) listHistoryAdded(
 				if _, dup := seen[id]; dup {
 					continue
 				}
-				seen[id] = struct{}{}
-				refs = append(refs, gmailMsgRef{ID: id, ThreadID: added.Message.ThreadID})
-				if len(refs) >= maxMessages {
-					return refs, latestHistoryID, false, false, 0, nil
+				if _, dup := recordSeen[id]; dup {
+					continue
 				}
+				recordSeen[id] = struct{}{}
+				recordNew = append(recordNew, gmailMsgRef{ID: id, ThreadID: added.Message.ThreadID})
+			}
+
+			// If adding this entire history record would overflow maxMessages, stop cleanly BEFORE it
+			// (unless refs is still empty, in which case take up to maxMessages without advancing cursor past h).
+			if len(refs)+len(recordNew) > maxMessages {
+				if len(refs) == 0 {
+					for _, m := range recordNew[:maxMessages] {
+						seen[m.ID] = struct{}{}
+						refs = append(refs, m)
+					}
+				}
+				return refs, lastCompletedHistoryID, true, false, false, 0, nil
+			}
+			for _, m := range recordNew {
+				seen[m.ID] = struct{}{}
+				refs = append(refs, m)
+			}
+			if int64(h.ID) > lastCompletedHistoryID {
+				lastCompletedHistoryID = int64(h.ID)
 			}
 		}
 		if strings.TrimSpace(parsed.NextPageToken) == "" {
-			break
+			if finalTopHistoryID > lastCompletedHistoryID {
+				lastCompletedHistoryID = finalTopHistoryID
+			}
+			return refs, lastCompletedHistoryID, false, false, false, 0, nil
 		}
 		pageToken = parsed.NextPageToken
 	}
-	return refs, latestHistoryID, false, false, 0, nil
+	return refs, lastCompletedHistoryID, true, false, false, 0, nil
 }
 
 func (d *GmailAPIDriver) listHotWindowMessages(
@@ -609,7 +650,7 @@ func (d *GmailAPIDriver) listHotWindowMessages(
 	maxMessages int,
 	acc storage.MailAccount,
 	creds *TransientCreds,
-) ([]gmailMsgRef, bool, time.Duration, error) {
+) ([]gmailMsgRef, bool, bool, time.Duration, error) {
 	var refs []gmailMsgRef
 	seen := make(map[string]struct{})
 	pageToken := ""
@@ -629,20 +670,24 @@ func (d *GmailAPIDriver) listHotWindowMessages(
 			q.Set("pageToken", pageToken)
 		}
 		u := apiBase + userSeg + "/messages?" + q.Encode()
-		resp, rateLim, retryAfter, err := d.doGmailRequest(ctx, authBase, acc, creds, u)
+		reqCtx, cancel := withCloudMetadataTimeout(ctx)
+		resp, rateLim, retryAfter, err := d.doGmailRequest(reqCtx, authBase, acc, creds, u)
 		if err != nil {
-			return nil, false, 0, err
+			cancel()
+			return nil, false, false, 0, err
 		}
 		if rateLim {
-			return nil, true, retryAfter, nil
+			cancel()
+			return nil, false, true, retryAfter, nil
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxCloudJSONRespBytes))
 		_ = resp.Body.Close()
+		cancel()
 		if readErr != nil {
-			return nil, false, 0, readErr
+			return nil, false, false, 0, readErr
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, false, 0, fmt.Errorf("gmail_api messages list HTTP %d: %s", resp.StatusCode, scrubDriverSecrets(string(body), collectCredSecrets(creds)...))
+			return nil, false, false, 0, fmt.Errorf("gmail_api messages list HTTP %d: %s", resp.StatusCode, scrubDriverSecrets(string(body), collectCredSecrets(creds)...))
 		}
 		var parsed struct {
 			Messages []struct {
@@ -652,7 +697,7 @@ func (d *GmailAPIDriver) listHotWindowMessages(
 			NextPageToken string `json:"nextPageToken"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
-			return nil, false, 0, fmt.Errorf("gmail_api decode messages list: %w", err)
+			return nil, false, false, 0, fmt.Errorf("gmail_api decode messages list: %w", err)
 		}
 		for _, m := range parsed.Messages {
 			id := strings.TrimSpace(m.ID)
@@ -665,15 +710,18 @@ func (d *GmailAPIDriver) listHotWindowMessages(
 			seen[id] = struct{}{}
 			refs = append(refs, gmailMsgRef{ID: id, ThreadID: m.ThreadID})
 			if len(refs) >= maxMessages {
-				break
+				if strings.TrimSpace(parsed.NextPageToken) != "" {
+					return refs, true, false, 0, nil
+				}
+				return refs, false, false, 0, nil
 			}
 		}
 		if strings.TrimSpace(parsed.NextPageToken) == "" {
-			break
+			return refs, false, false, 0, nil
 		}
 		pageToken = parsed.NextPageToken
 	}
-	return refs, false, 0, nil
+	return refs, true, false, 0, nil
 }
 
 func (d *GmailAPIDriver) streamRawMessage(
@@ -938,32 +986,38 @@ func readSmallJSONValue(br *bufio.Reader, maxLen int) ([]byte, error) {
 
 // jsonBase64StringReader streams base64url bytes out of a JSON string value,
 // normalizing standard '+'/'/' to '-'/'_' and stripping '=' padding so RawURLEncoding accepts all variants.
+// Any premature EOF (before closing '"') or underlying I/O error is preserved and returned (never masked as io.EOF).
 type jsonBase64StringReader struct {
 	br        *bufio.Reader
 	remaining int64
 	done      bool
+	err       error
 }
 
 func (r *jsonBase64StringReader) Read(p []byte) (int, error) {
 	if r.done {
-		return 0, io.EOF
+		return 0, r.err
 	}
 	n := 0
 	for n < len(p) {
 		if r.remaining <= 0 {
 			r.done = true
-			return n, errors.New("gmail_api: raw message exceeds maximum encoded size")
+			r.err = errors.New("gmail_api: raw message exceeds maximum encoded size")
+			return n, r.err
 		}
 		b, err := r.br.ReadByte()
 		if err != nil {
 			r.done = true
-			if n > 0 {
-				return n, nil
+			if errors.Is(err, io.EOF) {
+				r.err = io.ErrUnexpectedEOF
+			} else {
+				r.err = err
 			}
-			return 0, err
+			return n, r.err
 		}
 		if b == '"' {
 			r.done = true
+			r.err = io.EOF
 			if n > 0 {
 				return n, nil
 			}
@@ -974,7 +1028,12 @@ func (r *jsonBase64StringReader) Read(p []byte) (int, error) {
 			next, nErr := r.br.ReadByte()
 			if nErr != nil {
 				r.done = true
-				return n, nErr
+				if errors.Is(nErr, io.EOF) {
+					r.err = io.ErrUnexpectedEOF
+				} else {
+					r.err = nErr
+				}
+				return n, r.err
 			}
 			b = next
 		}
@@ -1081,7 +1140,11 @@ func BuildGmailSyncJob(orgID, accountID, folderID string, notif *GmailPushNotifi
 		"message_id":    notif.MessageID,
 		"subscription":  notif.Subscription,
 	})
-	dedupe := fmt.Sprintf("gmail:%s:%d", accountID, notif.HistoryID)
+	dedupeTarget := strings.TrimSpace(accountID)
+	if dedupeTarget == "" {
+		dedupeTarget = notif.EmailAddress
+	}
+	dedupe := fmt.Sprintf("gmail:%s:%d", dedupeTarget, notif.HistoryID)
 	return storage.MailSyncJob{
 		OrgID:          orgID,
 		AccountID:      accountID,

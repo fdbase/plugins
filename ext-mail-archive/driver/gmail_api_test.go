@@ -252,3 +252,118 @@ func TestParseGmailPubSubPush(t *testing.T) {
 		t.Fatalf("unexpected gmail sync job: %+v", job)
 	}
 }
+
+func TestGmailAPIDriver_TruncatedRawStreamFails(t *testing.T) {
+	// Truncated JSON without closing quote on "raw" must return io.ErrUnexpectedEOF (never silently archive).
+	validPrefix := base64.RawURLEncoding.EncodeToString([]byte("From: a@b.com\r\nSubject: Partial\r\n\r\nTruncated body"))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/gmail/v1/users/bob@acme.com/history":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"historyId": "60500",
+				"history": []map[string]any{
+					{"id": "60100", "messagesAdded": []map[string]any{{"message": map[string]any{"id": "gm-trunc", "threadId": "gt-1"}}}},
+				},
+			})
+		case "/gmail/v1/users/bob@acme.com/messages/gm-trunc":
+			// Write valid JSON prefix + base64url bytes, then abruptly close WITHOUT closing '"' or '}'
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"gm-trunc","raw":"`+validPrefix)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	drv := NewGmailAPIDriver(GmailAPIOptions{
+		APIBaseURL:      srv.URL,
+		AuthBaseURL:     srv.URL,
+		AllowCustomBase: true,
+	})
+	res, err := drv.SyncWindow(context.Background(), SyncWindowRequest{
+		Account: storage.MailAccount{EmailAddress: "bob@acme.com"},
+		Folder:  storage.MailFolder{RemoteName: "INBOX", HistoryID: 60000},
+		Mode:    "incremental",
+	}, &TransientCreds{AccessToken: "tok"}, func(_ context.Context, _ RawMessageEnvelope, r io.Reader) error {
+		_, rErr := io.ReadAll(r)
+		return rErr
+	})
+	if err == nil || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected io.ErrUnexpectedEOF on truncated raw JSON stream, got err=%v", err)
+	}
+	if res.HistoryID != 60000 {
+		t.Fatalf("HistoryID must NOT advance on truncated stream error, got %d", res.HistoryID)
+	}
+}
+
+func TestGmailAPIDriver_NoPrematureHistoryAdvanceOnRateLimitOrTruncation(t *testing.T) {
+	eml1 := base64.RawURLEncoding.EncodeToString([]byte("From: a@b.com\r\nSubject: 1\r\n\r\nOne"))
+	var hit429OnMsg2 atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/gmail/v1/users/bob@acme.com/history":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"historyId": "50999",
+				"history": []map[string]any{
+					{"id": "50100", "messagesAdded": []map[string]any{{"message": map[string]any{"id": "gm-1", "threadId": "gt-1"}}}},
+					{"id": "50200", "messagesAdded": []map[string]any{{"message": map[string]any{"id": "gm-2", "threadId": "gt-2"}}}},
+				},
+			})
+		case "/gmail/v1/users/bob@acme.com/messages/gm-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "gm-1", "raw": eml1})
+		case "/gmail/v1/users/bob@acme.com/messages/gm-2":
+			if hit429OnMsg2.Load() {
+				w.Header().Set("Retry-After", "30")
+				http.Error(w, "rate limited", http.StatusTooManyRequests)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "gm-2", "raw": eml1})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	drv := NewGmailAPIDriver(GmailAPIOptions{
+		APIBaseURL:      srv.URL,
+		AuthBaseURL:     srv.URL,
+		AllowCustomBase: true,
+	})
+	acc := storage.MailAccount{EmailAddress: "bob@acme.com"}
+
+	// Case 1: MaxMessages=1 truncates before h2 (50200) -> cursor advances ONLY to 50100, NEVER 50999!
+	resTrunc, err := drv.SyncWindow(context.Background(), SyncWindowRequest{
+		Account:     acc,
+		Folder:      storage.MailFolder{RemoteName: "INBOX", HistoryID: 50000},
+		Mode:        "incremental",
+		MaxMessages: 1,
+	}, &TransientCreds{AccessToken: "tok"}, func(_ context.Context, _ RawMessageEnvelope, r io.Reader) error {
+		_, rErr := io.ReadAll(r)
+		return rErr
+	})
+	if err != nil {
+		t.Fatalf("truncated SyncWindow failed: %v", err)
+	}
+	if resTrunc.FetchedCount != 1 || resTrunc.HistoryID != 50100 || resTrunc.BackfillDone {
+		t.Fatalf("expected HistoryID=50100 (not 50999), FetchedCount=1, BackfillDone=false; got %+v", resTrunc)
+	}
+
+	// Case 2: Mid-batch 429 on gm-2 -> RateLimited=true, HistoryID MUST remain 50000 (unchanged)!
+	hit429OnMsg2.Store(true)
+	resRL, err := drv.SyncWindow(context.Background(), SyncWindowRequest{
+		Account:     acc,
+		Folder:      storage.MailFolder{RemoteName: "INBOX", HistoryID: 50000},
+		Mode:        "incremental",
+		MaxMessages: 10,
+	}, &TransientCreds{AccessToken: "tok"}, func(_ context.Context, _ RawMessageEnvelope, r io.Reader) error {
+		_, rErr := io.ReadAll(r)
+		return rErr
+	})
+	if err != nil {
+		t.Fatalf("mid-batch 429 returned unexpected err: %v", err)
+	}
+	if !resRL.RateLimited || resRL.RetryAfter != 30*time.Second || resRL.HistoryID != 50000 {
+		t.Fatalf("expected RateLimited=true RetryAfter=30s and unchanged HistoryID=50000, got %+v", resRL)
+	}
+}
