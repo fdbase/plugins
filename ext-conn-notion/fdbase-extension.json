@@ -2,7 +2,7 @@
   "schemaVersion": "fdbase.ext/v2",
   "id": "fdbase.ext-conn-notion",
   "slug": "ext-conn-notion",
-  "version": "0.8.2",
+  "version": "0.9.0",
   "name": {
     "en": "Notion",
     "zh-CN": "Notion"

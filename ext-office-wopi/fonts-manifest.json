@@ -1,0 +1,18 @@
+{
+  "kind": "fontconfiguration",
+  "server": "fdbase-office-fonts",
+  "fonts": [
+    {
+      "uri": "http://office-fonts:8088/fonts/NotoSansCJKsc-Regular.otf",
+      "stamp": "2026-01-01T00:00:00Z"
+    },
+    {
+      "uri": "http://office-fonts:8088/fonts/NotoSansCJKsc-Bold.otf",
+      "stamp": "2026-01-01T00:00:00Z"
+    },
+    {
+      "uri": "http://office-fonts:8088/fonts/NotoSerifCJKsc-Regular.otf",
+      "stamp": "2026-01-01T00:00:00Z"
+    }
+  ]
+}

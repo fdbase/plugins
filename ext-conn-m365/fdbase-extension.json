@@ -1,0 +1,89 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-conn-m365",
+  "slug": "ext-conn-m365",
+  "version": "0.9.0",
+  "name": {
+    "en": "Microsoft 365 (OneDrive & SharePoint)",
+    "zh-CN": "Microsoft 365 企业云盘"
+  },
+  "description": {
+    "en": "Incrementally sync OneDrive and SharePoint document libraries into FDBase with Microsoft Graph delta cursors, streaming attachments, and mirrored ACL permissions.",
+    "zh-CN": "通过 Microsoft Graph 增量游标同步 OneDrive 与 SharePoint 企业文档库，零 Base64 流式拉取附件并镜像继承原权限。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "tenant_id",
+      "client_id",
+      "client_secret"
+    ],
+    "properties": {
+      "tenant_id": {
+        "type": "string",
+        "title": "Microsoft Entra Tenant ID",
+        "description": "Directory (tenant) ID from your Microsoft Entra ID (Azure AD) app registration."
+      },
+      "client_id": {
+        "type": "string",
+        "title": "Application (Client) ID",
+        "description": "Application (client) ID registered in Microsoft Entra ID with Files.Read.All / Sites.Read.All permissions."
+      },
+      "client_secret": {
+        "type": "string",
+        "title": "Client Secret",
+        "description": "OAuth2 Client Credentials secret managed exclusively by the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "drive_id": {
+        "type": "string",
+        "title": "Drive ID",
+        "description": "Target OneDrive or SharePoint document library Drive ID. Optional if site_id or binding root_ref is provided."
+      },
+      "site_id": {
+        "type": "string",
+        "title": "SharePoint Site ID",
+        "description": "Optional SharePoint Site ID used to resolve the default document library drive when drive_id is omitted."
+      },
+      "root_path": {
+        "type": "string",
+        "title": "Root Folder Path",
+        "description": "Optional relative folder path within the drive (e.g. /Engineering/Knowledge) to scope delta synchronization."
+      },
+      "sync_acl": {
+        "type": "boolean",
+        "default": true,
+        "title": "Mirror External Permissions (ACL)",
+        "description": "Fetch /items/{id}/permissions from Microsoft Graph and project users, groups, and organization grants into FDBase ACLs."
+      }
+    }
+  },
+  "provides": [
+    "cap.kb.connector/v1"
+  ],
+  "events": {
+    "emits": [
+      "resource.upserted",
+      "resource.deleted"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read"
+    ],
+    "egressDomains": [
+      "graph.microsoft.com",
+      "login.microsoftonline.com"
+    ]
+  }
+}

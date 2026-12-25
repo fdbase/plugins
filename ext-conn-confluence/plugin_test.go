@@ -27,8 +27,8 @@ func TestConfluenceConnector_ManifestCompliance(t *testing.T) {
 	if err := extsdk.ValidateConnectorManifest(m); err != nil {
 		t.Fatalf("ValidateConnectorManifest: %v", err)
 	}
-	if m.Version != "0.8.2" {
-		t.Fatalf("expected version 0.8.2, got %q", m.Version)
+	if m.Version != "0.9.0" {
+		t.Fatalf("expected version 0.9.0, got %q", m.Version)
 	}
 	if m.License != "Apache-2.0" {
 		t.Fatalf("expected Apache-2.0 license, got %q", m.License)

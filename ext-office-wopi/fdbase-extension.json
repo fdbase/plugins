@@ -1,0 +1,155 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-office-wopi",
+  "slug": "ext-office-wopi",
+  "version": "0.9.0",
+  "name": {
+    "en": "Office WOPI Collaborative Editor",
+    "zh-CN": "Office 在线预览与协同编辑 (WOPI)"
+  },
+  "description": {
+    "en": "High-fidelity Office preview and real-time collaborative editing via WOPI (Collabora Online / ONLYOFFICE >= 10.0).",
+    "zh-CN": "基于标准 WOPI 协议的 Office 高保真预览与多人协同编辑插件，支持 Collabora Online 与 ONLYOFFICE >= 10.0。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "engine_kind",
+      "engine_public_url",
+      "engine_internal_url",
+      "wopi_callback_base_url",
+      "wopi_token_secret"
+    ],
+    "properties": {
+      "engine_kind": {
+        "type": "string",
+        "enum": [
+          "collabora",
+          "onlyoffice"
+        ],
+        "default": "collabora",
+        "title": "WOPI Engine",
+        "description": "Self-hosted Office WOPI engine. Collabora Online (MPL-2.0) is recommended by default; ONLYOFFICE requires >= 10.0.0 and strict container isolation (AGPLv3)."
+      },
+      "engine_public_url": {
+        "type": "string",
+        "format": "uri",
+        "title": "Engine Public HTTPS URL (Browser)",
+        "description": "Dedicated HTTPS origin reachable by user browsers for iframe POST form launch (e.g. https://office.example.com). Must be a separate subdomain from FDBase to isolate HostOnly cookies."
+      },
+      "engine_internal_url": {
+        "type": "string",
+        "format": "uri",
+        "title": "Engine Internal URL (Sidecar -> Engine)",
+        "description": "Internal container/LAN URL used by ext-office-wopi to fetch /hosting/discovery XML and health probes without NAT hairpinning (e.g. http://collabora:9980)."
+      },
+      "wopi_callback_base_url": {
+        "type": "string",
+        "format": "uri",
+        "title": "WOPI Host Callback Base URL (Engine -> Sidecar)",
+        "description": "Internal URL embedded in WOPISrc so Collabora/ONLYOFFICE calls back to this sidecar directly over the private network (e.g. http://ext-office-wopi:8092)."
+      },
+      "allow_edit": {
+        "type": "boolean",
+        "default": false,
+        "title": "Allow Collaborative Editing",
+        "description": "Enable write-back and WOPI locking. Disabled by default (read-only view mode). Effective write permission is always intersected with UserRBAC and SpaceACL."
+      },
+      "wopi_token_secret": {
+        "type": "string",
+        "title": "WOPI HMAC Signing Secret",
+        "description": "High-entropy secret (>= 32 bytes recommended) used to sign short-lived HMAC-SHA256 WOPI access tokens. Managed exclusively by the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "onlyoffice_min_version": {
+        "type": "string",
+        "default": "10.0.0",
+        "title": "Minimum ONLYOFFICE Version Guard",
+        "description": "Minimum SemVer enforced when engine_kind=onlyoffice. Hard floor is 10.0.0 to block vulnerable 9.4.x builds."
+      },
+      "session_ttl_seconds": {
+        "type": "integer",
+        "default": 1800,
+        "minimum": 60,
+        "maximum": 7200,
+        "title": "WOPI Session TTL (Seconds)",
+        "description": "Lifetime in seconds for short-lived HMAC-SHA256 WOPI access tokens (default 1800s / 30 minutes)."
+      }
+    }
+  },
+  "provides": [
+    "cap.office.wopi/v1",
+    "tool:office.wopi_session",
+    "tool:office.wopi_status"
+  ],
+  "permissions": {
+    "requiredRole": "viewer",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": []
+  },
+  "uiSlots": [
+    {
+      "id": "office-wopi-preview",
+      "slot": "space.previewTab",
+      "title": {
+        "en": "Office (WOPI)",
+        "zh-CN": "Office 协同编辑"
+      },
+      "icon": "file-spreadsheet",
+      "order": 30,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "session_tool": "office.wopi_session",
+        "status_tool": "office.wopi_status",
+        "modes": [
+          "view",
+          "edit"
+        ],
+        "file_match": {
+          "extensions": [
+            ".docx",
+            ".doc",
+            ".xlsx",
+            ".xls",
+            ".xlsm",
+            ".pptx",
+            ".ppt",
+            ".odt",
+            ".ods",
+            ".odp"
+          ],
+          "max_bytes": 104857600
+        },
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": {
+          "mode": "summary_card",
+          "title_en": "Office Collaborative Editor (WOPI)",
+          "title_zh": "Office 在线预览与协同编辑",
+          "hint_en": "Full WOPI document layout and real-time collaborative editing are supported on Web and Desktop. On mobile, use the lightweight preview or open the file in a local app.",
+          "hint_zh": "完整 Office 排版与多人协同编辑请在 Web 端或桌面端打开；移动端请使用轻量预览或下载后通过本机应用查看。",
+          "action_label_en": "Open in Browser",
+          "action_label_zh": "在浏览器中打开"
+        }
+      }
+    }
+  ]
+}

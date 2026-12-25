@@ -15,7 +15,7 @@ on:
       version:
         description: "Release version (without leading v)"
         required: true
-        default: "0.8.2"
+        default: "0.9.0"
         type: string
       push_oci:
         description: "Push GHCR multi-arch OCI plugin images"
@@ -107,6 +107,42 @@ jobs:
                   "pkg": "./ext-conn-confluence",
                   "bin": "ext-conn-confluence",
                   "target": "runtime-plugin",
+              },
+              "ext-conn-m365": {
+                  "image": "ext-conn-m365",
+                  "pkg": "./ext-conn-m365",
+                  "bin": "ext-conn-m365",
+                  "target": "ext-conn-m365",
+              },
+              "ext-office-preview": {
+                  "image": "ext-office-preview",
+                  "pkg": "./ext-office-preview",
+                  "bin": "ext-office-preview",
+                  "target": "ext-office-preview",
+              },
+              "ext-office-tools": {
+                  "image": "ext-office-tools",
+                  "pkg": "./ext-office-tools",
+                  "bin": "ext-office-tools",
+                  "target": "ext-office-tools",
+              },
+              "ext-office-wopi": {
+                  "image": "ext-office-wopi",
+                  "pkg": "./ext-office-wopi",
+                  "bin": "ext-office-wopi",
+                  "target": "ext-office-wopi",
+              },
+              "ext-office-wps": {
+                  "image": "ext-office-wps",
+                  "pkg": "./ext-office-wps",
+                  "bin": "ext-office-wps",
+                  "target": "ext-office-wps",
+              },
+              "ext-office-yozo": {
+                  "image": "ext-office-yozo",
+                  "pkg": "./ext-office-yozo",
+                  "bin": "ext-office-yozo",
+                  "target": "ext-office-yozo",
               },
           }
 

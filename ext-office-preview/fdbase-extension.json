@@ -1,0 +1,182 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-office-preview",
+  "slug": "ext-office-preview",
+  "version": "0.9.0",
+  "name": {
+    "en": "Office Preview",
+    "zh-CN": "Office 文档预览"
+  },
+  "description": {
+    "en": "Lightweight read-only Office document preview via streaming PDF conversion with Gotenberg v9 or local LibreOffice.",
+    "zh-CN": "轻量级只读 Office 文档流式 PDF 预览插件，自适应支持 Gotenberg v9 容器与零 Docker 本机 LibreOffice 双后端。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "backend": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "gotenberg",
+          "local_soffice",
+          "unoserver"
+        ],
+        "default": "auto",
+        "title": "Conversion Backend",
+        "description": "Conversion engine mode: auto-detect (Gotenberg first, then local LibreOffice/unoserver), gotenberg, local_soffice, or unoserver."
+      },
+      "gotenberg_url": {
+        "type": "string",
+        "default": "http://gotenberg:3000",
+        "title": "Gotenberg v9 URL",
+        "description": "Internal HTTP endpoint of the Gotenberg v9 LibreOffice container (e.g. http://gotenberg:3000)."
+      },
+      "gotenberg_basic_auth_username": {
+        "type": "string",
+        "title": "Gotenberg Basic Auth Username",
+        "description": "Optional HTTP Basic Auth username if Gotenberg is protected by authentication."
+      },
+      "gotenberg_basic_auth_password": {
+        "type": "string",
+        "title": "Gotenberg Basic Auth Password",
+        "description": "Optional HTTP Basic Auth password managed exclusively by the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "gotenberg_api_token": {
+        "type": "string",
+        "title": "Gotenberg API Token",
+        "description": "Optional Bearer token sent to a reverse proxy in front of Gotenberg, managed exclusively by the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "soffice_bin": {
+        "type": "string",
+        "title": "Local soffice Binary Path",
+        "description": "Optional explicit path to soffice or libreoffice for zero-Docker bare-metal deployments."
+      },
+      "unoserver_bin": {
+        "type": "string",
+        "title": "Local unoconvert Binary Path",
+        "description": "Optional explicit path to unoconvert when using a persistent local unoserver daemon."
+      },
+      "unoserver_interface": {
+        "type": "string",
+        "default": "127.0.0.1",
+        "title": "Unoserver Host",
+        "description": "Bind address of the local unoserver daemon."
+      },
+      "unoserver_port": {
+        "type": "integer",
+        "default": 2003,
+        "minimum": 1,
+        "maximum": 65535,
+        "title": "Unoserver Port",
+        "description": "TCP port of the local unoserver daemon."
+      },
+      "cache_dir": {
+        "type": "string",
+        "default": "/var/cache/fdbase-office-preview",
+        "title": "Disk Cache Directory",
+        "description": "Directory for SHA-256 content-addressed PDF preview cache."
+      },
+      "cache_max_bytes": {
+        "type": "integer",
+        "default": 1073741824,
+        "minimum": 10485760,
+        "title": "Disk Cache Capacity (Bytes)",
+        "description": "Maximum total size of cached preview PDFs before LRU eviction (default 1 GiB)."
+      },
+      "max_concurrency": {
+        "type": "integer",
+        "default": 1,
+        "minimum": 1,
+        "maximum": 16,
+        "title": "Max Concurrent Conversions",
+        "description": "Maximum simultaneous document conversions (default 1 to protect 2C4G hosts)."
+      },
+      "convert_timeout_seconds": {
+        "type": "integer",
+        "default": 60,
+        "minimum": 5,
+        "maximum": 300,
+        "title": "Conversion Timeout (Seconds)",
+        "description": "Per-document conversion timeout before cancelling or terminating the converter."
+      },
+      "spreadsheet_single_page": {
+        "type": "boolean",
+        "default": true,
+        "title": "Single-Page Spreadsheet Preview",
+        "description": "Enable Gotenberg v9 singlePage=true for spreadsheets (.xlsx, .xls, .xlsm, .ods) to avoid fractured column splits."
+      }
+    }
+  },
+  "provides": [
+    "fdb.tool.provider",
+    "cap.office.preview/v1"
+  ],
+  "permissions": {
+    "requiredRole": "viewer",
+    "scopes": [
+      "space:read"
+    ],
+    "egressDomains": []
+  },
+  "uiSlots": [
+    {
+      "id": "office-preview",
+      "slot": "space.previewTab",
+      "title": {
+        "en": "Office Preview",
+        "zh-CN": "Office 预览"
+      },
+      "icon": "file-text",
+      "uri_pattern": "fdb://*/vfs/file/*",
+      "order": 10,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "stream_pdf",
+        "default_for_binary": true,
+        "modes": [
+          "view"
+        ],
+        "platforms": [
+          "web",
+          "desktop",
+          "mobile"
+        ],
+        "file_match": {
+          "extensions": [
+            ".docx",
+            ".doc",
+            ".xlsx",
+            ".xls",
+            ".xlsm",
+            ".pptx",
+            ".ppt",
+            ".odt",
+            ".ods",
+            ".odp",
+            ".rtf"
+          ],
+          "max_bytes": 52428800
+        },
+        "render_tool": "office.render_preview",
+        "status_tool": "office.preview_status"
+      }
+    }
+  ]
+}

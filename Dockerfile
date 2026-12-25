@@ -4,13 +4,7 @@
 #   - Minimal scratch runtime with CA certificates, running strictly as UID 10002
 # ==============================================================================
 
-FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS builder
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
-ARG VERSION=0.8.2
-ARG PLUGIN_PKG=./cmd/fdbase-channel-plugin
-ARG PLUGIN_BIN=fdbase-channel-plugin
-
+FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS builder-base
 WORKDIR /src
 ENV GOPROXY=https://proxy.golang.org,direct
 
@@ -18,6 +12,15 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
+
+# Generic parameterized builder (used by runtime and runtime-plugin targets)
+FROM builder-base AS builder
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.9.0
+ARG PLUGIN_PKG=./cmd/fdbase-channel-plugin
+ARG PLUGIN_BIN=fdbase-channel-plugin
+
 RUN mkdir -p /out && \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
       go build -trimpath -buildvcs=false \
@@ -47,3 +50,127 @@ COPY --from=builder /out/fdbase-channel-plugin /usr/local/bin/fdbase-channel-plu
 
 USER 10002:10002
 ENTRYPOINT ["/usr/local/bin/fdbase-channel-plugin"]
+
+# ==============================================================================
+# Dedicated multi-arch targets for Office Suite & M365 sidecar plugins
+# ==============================================================================
+
+FROM builder-base AS builder-ext-office-preview
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.9.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-office-preview && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-office-preview
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-office-preview sidecar plugin (UID 10002)"
+COPY --from=builder-ext-office-preview /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-office-preview /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-office-tools
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.9.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-office-tools && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-office-tools
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-office-tools sidecar plugin (UID 10002)"
+COPY --from=builder-ext-office-tools /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-office-tools /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-office-wopi
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.9.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-office-wopi && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-office-wopi
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-office-wopi sidecar plugin (UID 10002)"
+COPY --from=builder-ext-office-wopi /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-office-wopi /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-office-wps
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.9.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-office-wps && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-office-wps
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-office-wps sidecar plugin (UID 10002)"
+COPY --from=builder-ext-office-wps /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-office-wps /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-office-yozo
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.9.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-office-yozo && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-office-yozo
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-office-yozo sidecar plugin (UID 10002)"
+COPY --from=builder-ext-office-yozo /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-office-yozo /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-conn-m365
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.9.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-conn-m365 && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-conn-m365
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-conn-m365 sidecar plugin (UID 10002)"
+COPY --from=builder-ext-conn-m365 /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-conn-m365 /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]

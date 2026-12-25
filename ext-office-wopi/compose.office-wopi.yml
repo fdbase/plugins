@@ -1,0 +1,142 @@
+# FDBase ext-office-wopi — Internal Network WOPI Compose Stack
+#
+# Three-URL Separation (prevents NAT hairpinning & isolates HostOnly cookies):
+#   1. WOPI_ENGINE_PUBLIC_URL   : Dedicated HTTPS subdomain for browsers (e.g. https://office.example.com)
+#   2. WOPI_ENGINE_INTERNAL_URL : Internal Docker URL (http://collabora:9980 or http://onlyoffice:80)
+#   3. WOPI_CALLBACK_BASE_URL   : Internal callback URL embedded into WOPISrc (http://ext-office-wopi:8092)
+#
+# Also add WOPI_ENGINE_PUBLIC_URL to FDBASE_ALLOWED_UI_ENTRY_ORIGINS on fdbased.
+
+services:
+  # ---------------------------------------------------------------------------
+  # Default Engine: Collabora Online Development Edition (MPL-2.0, recommended)
+  # ---------------------------------------------------------------------------
+  collabora:
+    image: collabora/code:25.04.3.1.1
+    container_name: fdbase-collabora
+    restart: unless-stopped
+    environment:
+      # Allow WOPI callbacks from ext-office-wopi over the private network.
+      aliasgroup1: "http://ext-office-wopi:8092"
+      # Terminate TLS at your reverse proxy (Caddy/Nginx/Traefik) on https://office.example.com.
+      extra_params: >-
+        --o:ssl.enable=false
+        --o:ssl.termination=true
+        --o:user_interface.mode=notebookbar
+        --o:remote_font_config.url=http://office-fonts:8088/fonts-manifest.json
+      DONT_GEN_SSL_CERT: "true"
+      dictionaries: "en_US zh_CN"
+    cap_drop:
+      - ALL
+    cap_add:
+      # Required by Collabora coolforkit mount namespace jail.
+      - MKNOD
+      - SYS_CHROOT
+      - FOWNER
+      - CHOWN
+    networks:
+      - fdbase-wopi-internal
+    # Expose port 9980 ONLY to your TLS reverse proxy (https://office.example.com),
+    # never directly to untrusted networks without TLS termination.
+    ports:
+      - "127.0.0.1:9980:9980"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9980/hosting/discovery >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # ---------------------------------------------------------------------------
+  # Optional CJK Font Server for Collabora remote_font_config hot-loading.
+  # Place your .ttf/.otf/.ttc fonts (e.g. NotoSansCJKsc-Regular.otf) under ./fonts
+  # alongside ./fonts-manifest.json.
+  # ---------------------------------------------------------------------------
+  office-fonts:
+    image: nginx:1.27-alpine
+    container_name: fdbase-office-fonts
+    restart: unless-stopped
+    read_only: true
+    volumes:
+      - ./fonts-manifest.json:/usr/share/nginx/html/fonts-manifest.json:ro
+      - ./fonts:/usr/share/nginx/html/fonts:ro
+    tmpfs:
+      - /var/cache/nginx
+      - /var/run
+    command: ["nginx", "-g", "daemon off;"]
+    networks:
+      - fdbase-wopi-internal
+
+  # ---------------------------------------------------------------------------
+  # Alternative Engine: ONLYOFFICE Docs (>= 10.0.0 REQUIRED, AGPLv3 isolated)
+  #
+  # WARNING: ext-office-wopi enforces a hard security floor of >= 10.0.0 and
+  # refuses vulnerable 9.4.x builds (Rapid7 privilege-escalation chain).
+  # To switch to ONLYOFFICE:
+  #   1. Comment out `collabora` (and `office-fonts` if unused).
+  #   2. Uncomment the `onlyoffice` service below.
+  #   3. Set WOPI_ENGINE_KIND=onlyoffice and WOPI_ENGINE_INTERNAL_URL=http://onlyoffice:80.
+  # ---------------------------------------------------------------------------
+  # onlyoffice:
+  #   image: onlyoffice/documentserver:10.0
+  #   container_name: fdbase-onlyoffice
+  #   restart: unless-stopped
+  #   environment:
+  #     WOPI_ENABLED: "true"
+  #     JWT_ENABLED: "false"
+  #     ALLOW_PRIVATE_IP_ADDRESS: "true"
+  #     ALLOW_META_IP_ADDRESS: "false"
+  #   volumes:
+  #     # Mount custom CJK fonts into /usr/share/fonts/truetype/custom and run documentserver-generate-allfonts.sh
+  #     - ./fonts:/usr/share/fonts/truetype/custom:ro
+  #   networks:
+  #     - fdbase-wopi-internal
+  #   ports:
+  #     - "127.0.0.1:9980:80"
+  #   healthcheck:
+  #     test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:80/healthcheck | grep -qx true"]
+  #     interval: 30s
+  #     timeout: 5s
+  #     retries: 5
+  #     start_period: 45s
+
+  # ---------------------------------------------------------------------------
+  # FDBase WOPI Sidecar Plugin (Apache-2.0, non-root UID 10002)
+  # ---------------------------------------------------------------------------
+  ext-office-wopi:
+    image: ghcr.io/fdbase/ext-office-wopi:0.9.0
+    container_name: fdbase-ext-office-wopi
+    restart: unless-stopped
+    user: "10002:10002"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      FDBASE_WIRE_TRANSPORT: "reverse_ws"
+      FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-ws://fdbased:8080/api/v1/ext/wire/ws}"
+      FDBASE_PLUGIN_TOKEN: "${FDBASE_PLUGIN_TOKEN:?set FDBASE_PLUGIN_TOKEN}"
+      WOPI_LISTEN_ADDR: ":8092"
+      WOPI_ENGINE_KIND: "${WOPI_ENGINE_KIND:-collabora}"
+      WOPI_ENGINE_PUBLIC_URL: "${WOPI_ENGINE_PUBLIC_URL:?set dedicated HTTPS subdomain e.g. https://office.example.com}"
+      WOPI_ENGINE_INTERNAL_URL: "${WOPI_ENGINE_INTERNAL_URL:-http://collabora:9980}"
+      WOPI_CALLBACK_BASE_URL: "${WOPI_CALLBACK_BASE_URL:-http://ext-office-wopi:8092}"
+      WOPI_ALLOW_EDIT: "${WOPI_ALLOW_EDIT:-false}"
+      WOPI_TOKEN_SECRET: "${WOPI_TOKEN_SECRET:?set high-entropy HMAC secret}"
+      WOPI_ONLYOFFICE_MIN_VERSION: "${WOPI_ONLYOFFICE_MIN_VERSION:-10.0.0}"
+      WOPI_SESSION_TTL_SECONDS: "${WOPI_SESSION_TTL_SECONDS:-1800}"
+    networks:
+      - fdbase-wopi-internal
+    depends_on:
+      collabora:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8092/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 20s
+      timeout: 3s
+      retries: 3
+
+networks:
+  fdbase-wopi-internal:
+    driver: bridge

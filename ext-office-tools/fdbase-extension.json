@@ -1,0 +1,119 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-office-tools",
+  "slug": "ext-office-tools",
+  "version": "0.9.0",
+  "name": {
+    "en": "Office Tools",
+    "zh-CN": "Office 文档工具集"
+  },
+  "description": {
+    "en": "Offline OOXML template inspection, Word template filling, Excel report rendering, and PowerPoint deck generation for AI Agents.",
+    "zh-CN": "纯离线 OOXML 模板变量提取、Word 模板套打、Excel 报表渲染与 PowerPoint 演示文稿生成工具集。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "max_archive_bytes": {
+        "type": "integer",
+        "default": 20971520,
+        "minimum": 1048576,
+        "maximum": 104857600,
+        "title": "Max Input Archive Bytes",
+        "description": "Maximum allowed compressed size (bytes) for uploaded or streamed Office templates."
+      },
+      "max_uncompressed_bytes": {
+        "type": "integer",
+        "default": 52428800,
+        "minimum": 1048576,
+        "maximum": 209715200,
+        "title": "Max Uncompressed OOXML Bytes",
+        "description": "Zip-Bomb guardrail capping total uncompressed XML/media bytes per OOXML archive."
+      },
+      "max_zip_entries": {
+        "type": "integer",
+        "default": 1000,
+        "minimum": 16,
+        "maximum": 10000,
+        "title": "Max ZIP Entries",
+        "description": "Zip-Bomb guardrail capping the maximum number of file entries in a single OOXML archive."
+      },
+      "max_compression_ratio": {
+        "type": "number",
+        "default": 100,
+        "minimum": 10,
+        "maximum": 500,
+        "title": "Max Compression Ratio",
+        "description": "Zip-Bomb guardrail rejecting entries whose uncompressed-to-compressed ratio exceeds this threshold."
+      }
+    }
+  },
+  "provides": [
+    "cap.office.tools/v1",
+    "tool.office.inspect_template",
+    "tool.office.fill_docx_template",
+    "tool.office.render_xlsx_report",
+    "tool.office.build_pptx"
+  ],
+  "tools": [
+    {
+      "name": "office.inspect_template",
+      "title": "Inspect Office Template",
+      "description": "Extract deduplicated {{var}} and {{#rows}}...{{/rows}} placeholders from .docx, .xlsx, or .pptx templates.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "office.fill_docx_template",
+      "title": "Fill Word (.docx) Template",
+      "description": "Fill .docx templates (body, headers, footers, and repeating table rows) while preserving styles and formatting.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "office.render_xlsx_report",
+      "title": "Render Excel (.xlsx) Report",
+      "description": "Generate multi-sheet OOXML .xlsx spreadsheets with bold headers, frozen header rows, numbers, text, and formulas.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "office.build_pptx",
+      "title": "Build PowerPoint (.pptx) Deck",
+      "description": "Generate OOXML .pptx slide decks with a cover slide, bullet-point content slides, and speaker notes.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    }
+  ],
+  "declaredScopes": [
+    "space:read",
+    "space:write"
+  ],
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": []
+  }
+}

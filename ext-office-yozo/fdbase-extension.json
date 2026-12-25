@@ -1,0 +1,120 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-office-yozo",
+  "slug": "ext-office-yozo",
+  "version": "0.9.0",
+  "name": {
+    "en": "Yozo DCS Office Preview",
+    "zh-CN": "永中 DCS 文档预览"
+  },
+  "description": {
+    "en": "Thin preview adapter connecting FDBase spaces to a customer-hosted Yozo DCS server for high-fidelity HTML/PDF viewing of Office, OFD, UOF, and PDF documents.",
+    "zh-CN": "连接企业自备永中 DCS 文档转换服务的薄适配器，支持 Office、OFD、UOF 与 PDF 高清在线预览与水印。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "dcs_endpoint",
+      "api_key"
+    ],
+    "properties": {
+      "dcs_endpoint": {
+        "type": "string",
+        "format": "uri",
+        "title": "Yozo DCS Endpoint",
+        "description": "Base URL of your customer-hosted Yozo DCS server (e.g. https://dcs.corp.example.com)."
+      },
+      "api_key": {
+        "type": "string",
+        "title": "Yozo DCS API Key",
+        "description": "API key / access credential for Yozo DCS REST conversion, managed exclusively by the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "convert_type": {
+        "type": "string",
+        "default": "html_hd",
+        "enum": [
+          "html_hd",
+          "pdf",
+          "html_standard"
+        ],
+        "title": "Conversion Mode",
+        "description": "Target rendering mode: html_hd (high-definition HTML), pdf (PDF preview), or html_standard (lightweight HTML)."
+      },
+      "watermark_text": {
+        "type": "string",
+        "title": "Watermark Text",
+        "description": "Optional watermark overlay text (supports {user} placeholder) when watermark_enabled is true."
+      },
+      "watermark_enabled": {
+        "type": "boolean",
+        "default": false,
+        "title": "Enable Watermark",
+        "description": "Overlay dynamic watermark text onto Yozo DCS rendered previews."
+      }
+    }
+  },
+  "provides": [
+    "cap.office.preview/v1",
+    "fdb.tool.provider"
+  ],
+  "uiSlots": [
+    {
+      "id": "yozo-dcs-preview",
+      "slot": "space.previewTab",
+      "title": {
+        "en": "Yozo Preview",
+        "zh-CN": "永中预览"
+      },
+      "icon": "eye",
+      "uri_pattern": "fdb://*/vfs/file/*",
+      "order": 35,
+      "required_role": "member",
+      "props": {
+        "render_mode": "iframe",
+        "modes": [
+          "view"
+        ],
+        "preview_tool": "office.yozo_preview",
+        "status_tool": "office.yozo_status",
+        "file_match": {
+          "extensions": [
+            ".docx",
+            ".doc",
+            ".xlsx",
+            ".xls",
+            ".pptx",
+            ".ppt",
+            ".ofd",
+            ".uof",
+            ".pdf"
+          ]
+        },
+        "platforms": [
+          "web",
+          "desktop",
+          "mobile"
+        ]
+      }
+    }
+  ],
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "vfs:read"
+    ],
+    "egressDomains": [
+      "dcs.yozosoft.com",
+      "fcscloud.yozosoft.com"
+    ]
+  }
+}
