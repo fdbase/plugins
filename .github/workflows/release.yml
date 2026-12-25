@@ -144,6 +144,36 @@ jobs:
                   "bin": "ext-office-yozo",
                   "target": "ext-office-yozo",
               },
+              "ext-pm": {
+                  "image": "ext-pm",
+                  "pkg": "./ext-pm",
+                  "bin": "ext-pm",
+                  "target": "ext-pm",
+              },
+              "ext-conn-github": {
+                  "image": "ext-conn-github",
+                  "pkg": "./ext-conn-github",
+                  "bin": "ext-conn-github",
+                  "target": "ext-conn-github",
+              },
+              "ext-conn-linear": {
+                  "image": "ext-conn-linear",
+                  "pkg": "./ext-conn-linear",
+                  "bin": "ext-conn-linear",
+                  "target": "ext-conn-linear",
+              },
+              "ext-conn-jira": {
+                  "image": "ext-conn-jira",
+                  "pkg": "./ext-conn-jira",
+                  "bin": "ext-conn-jira",
+                  "target": "ext-conn-jira",
+              },
+              "ext-conn-feishu-project": {
+                  "image": "ext-conn-feishu-project",
+                  "pkg": "./ext-conn-feishu-project",
+                  "bin": "ext-conn-feishu-project",
+                  "target": "ext-conn-feishu-project",
+              },
           }
 
           if event == "workflow_dispatch":
