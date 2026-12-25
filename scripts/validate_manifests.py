@@ -113,8 +113,30 @@ def validate_manifest(path: pathlib.Path) -> list[str]:
             errs.append(f"{rel}: {i18n_field} must include both 'en' and 'zh-CN'")
 
     runtime = data.get("runtime")
-    if not isinstance(runtime, dict) or runtime.get("tier") != "sidecar":
-        errs.append(f"{rel}: runtime.tier must be 'sidecar'")
+    tier = runtime.get("tier") if isinstance(runtime, dict) else None
+    ui = data.get("ui")
+    is_trusted_esm = isinstance(ui, dict) and ui.get("renderMode") == "trusted_esm"
+    if is_trusted_esm:
+        if not isinstance(runtime, dict) or tier != "declarative" or runtime.get("transport") != "none":
+            errs.append(f"{rel}: trusted_esm plugin must declare runtime.tier='declarative' and runtime.transport='none'")
+        sdk_range = str(ui.get("hostSdkRange") or data.get("hostSdkRange") or "").strip()
+        if not sdk_range:
+            errs.append(f"{rel}: trusted_esm plugin must declare hostSdkRange")
+        platforms = ui.get("platforms")
+        if not isinstance(platforms, list) or not platforms or not set(platforms).issubset({"web", "desktop", "mobile"}):
+            errs.append(f"{rel}: trusted_esm plugin ui.platforms must be a non-empty subset of web|desktop|mobile")
+        if not str(ui.get("mobileFallback", "")).strip():
+            errs.append(f"{rel}: trusted_esm plugin must declare ui.mobileFallback")
+        entry = str(ui.get("entry", "")).strip()
+        if not entry or ".." in pathlib.PurePosixPath(entry).parts or entry.startswith("/") or "://" in entry:
+            errs.append(f"{rel}: trusted_esm plugin ui.entry {entry!r} must be a safe relative path")
+        elif not (path.parent / entry).is_file():
+            errs.append(f"{rel}: trusted_esm plugin ui.entry {entry!r} does not exist")
+        egress = (data.get("permissions") or {}).get("egressDomains") or []
+        if egress:
+            errs.append(f"{rel}: trusted_esm frontend plugin must not declare extraneous permissions.egressDomains")
+    elif not isinstance(runtime, dict) or tier != "sidecar":
+        errs.append(f"{rel}: runtime.tier must be 'sidecar' (or 'declarative' for Tier 1.5 trusted_esm)")
 
     props = (data.get("configSchema") or {}).get("properties") or {}
     if isinstance(props, dict):

@@ -1,8 +1,8 @@
 # FDBase Official Plugins (`github.com/fdbase/plugins`)
 
-Official plugins for [FDBase](https://github.com/fdbase/fdbase) — 17 standalone plugins covering IM chat channels, enterprise knowledge base & data connectors, and Office document preview, editing, and AI generation suites. Each plugin lives in its own folder with a manifest, an `icon.svg`, and user-facing docs (`README.md` / `README.zh-CN.md`), following the [FDBase Extension Standard](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md).
+Official plugins for [FDBase](https://github.com/fdbase/fdbase) — 18 standalone plugins covering IM chat channels, enterprise knowledge base & data connectors, Office document suites, and official Tier 1.5 Trusted ESM workbenches. Each plugin lives in its own folder with a manifest, an `icon.svg`, and user-facing docs (`README.md` / `README.zh-CN.md`), following the [FDBase Extension Standard](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md).
 
-## Included Plugins (17)
+## Included Plugins (18)
 
 ### IM Channels (7)
 Connect your team's daily chat tool so members can ask AI questions and approve actions right inside chat:
@@ -29,6 +29,10 @@ Preview, collaboratively edit, and AI-generate Office documents (Word, Excel, Po
 - [`ext-office-wopi`](ext-office-wopi/) — Office WOPI Collaborative Editor (Collabora Online / ONLYOFFICE >= 10.0)
 - [`ext-office-wps`](ext-office-wps/) — WPS WebOffice (thin callback adapter for customer-hosted WPS server)
 - [`ext-office-yozo`](ext-office-yozo/) — Yozo DCS Office Preview (thin preview adapter for customer-hosted Yozo DCS server)
+
+### Official Frontend Workbenches (Tier 1.5 Trusted ESM) (1)
+Ed25519-signed first-party frontend workbenches hosted same-origin by `fdbased` with zero main-shell bundle bloat and zero CSP relaxation:
+- [`plugin-tables-pro`](plugin-tables-pro/) — Tables Pro Workbench (VisActor VTable 60fps canvas grid, 7 views, Tone UI v1.3 overlay editors, and 4 in-table extension slots)
 
 ## Standard Plugin Folder Structure
 

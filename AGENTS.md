@@ -26,7 +26,8 @@
 - `cmd/fdbase-channel-plugin/` — Multi-channel sidecar binary serving all 7 IM channel manifests (`channel-{slack,telegram,dingtalk,wechat-clawbot,discord,whatsapp-cloud,teams}`).
 - `ext-conn-{feishu-docs,feishu-bitable,notion,confluence,m365}/` — 5 Enterprise KB & Bitable connector sidecars (`cap.kb.connector/v1`).
 - `ext-office-{preview,tools,wopi,wps,yozo}/` — 5 Office Suite & adapter sidecars (streaming PDF preview, offline OOXML AI tools, WOPI collaborative editing, WPS WebOffice, Yozo DCS).
-- `scripts/` — `validate_manifests.py` (manifest + hygiene gate for all 17 plugins) and `package-tier2.sh` (deterministic Tier 2 `.fdbpkg` packager).
+- `plugin-tables-pro/` — Official Tier 1.5 Ed25519-signed Trusted ESM workbench (`@fdbase/plugin-tables-pro`) for `mod-tables` (VisActor VTable 60fps canvas grid, 7 views, and 4 standard in-table extension slots).
+- `scripts/` — `validate_manifests.py` (manifest + hygiene gate for all 18 plugins) and `package-tier2.sh` (deterministic Tier 2 `.fdbpkg` packager).
 - `Dockerfile` & `.github/workflows/{ci,release}.yml` — CI verification and Tier 2/3 release automation.
 
 ## 3. Mandatory Verification Gates Before Commit / PR
