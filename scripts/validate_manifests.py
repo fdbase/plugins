@@ -3,13 +3,19 @@
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import ipaddress
 import json
 import pathlib
 import re
 import sys
+import tarfile
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
+HARDCODED_DEFAULT_VERSION_RE = re.compile(r'^\s*VERSION=["\']?[0-9]+\.[0-9]+\.[0-9]+', re.MULTILINE)
+PYPROJECT_VERSION_RE = re.compile(r'^\s*version\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
 
 SECRET_FIELD_HINTS = (
     "secret",
@@ -104,6 +110,22 @@ def validate_manifest(path: pathlib.Path) -> list[str]:
         if not str(data.get(req, "")).strip():
             errs.append(f"{rel}: missing required field {req!r}")
 
+    slug = str(data.get("slug", "")).strip()
+    if slug and slug != path.parent.name:
+        errs.append(f"{rel}: slug {slug!r} does not match directory {path.parent.name!r}")
+
+    version = str(data.get("version", "")).strip()
+    if version and not SEMVER_RE.match(version):
+        errs.append(f"{rel}: invalid SemVer version {version!r}")
+
+    pyproject = path.parent / "pyproject.toml"
+    if pyproject.is_file() and version:
+        m_py = PYPROJECT_VERSION_RE.search(pyproject.read_text(encoding="utf-8"))
+        if m_py and m_py.group(1).strip() != version:
+            errs.append(
+                f"{rel}: version {version!r} drifts from {pyproject.relative_to(REPO_ROOT)} ({m_py.group(1).strip()!r})"
+            )
+
     if data.get("license") != "Apache-2.0":
         errs.append(f"{rel}: expected Apache-2.0 license, got {data.get('license')!r}")
 
@@ -178,7 +200,109 @@ def scan_hygiene() -> list[str]:
     return errs
 
 
-def main() -> int:
+def validate_package_tier2_version_wiring(repo_root: pathlib.Path = REPO_ROOT) -> list[str]:
+    """Verify package-tier2.sh reads per-plugin versions instead of hardcoding a default version."""
+    errs: list[str] = []
+    script_path = repo_root / "scripts" / "package-tier2.sh"
+    if not script_path.is_file():
+        return ["scripts/package-tier2.sh: file not found"]
+
+    text = script_path.read_text(encoding="utf-8")
+    if HARDCODED_DEFAULT_VERSION_RE.search(text):
+        errs.append("scripts/package-tier2.sh: must not hardcode a default SemVer VERSION= fallback")
+
+    m_plugins = re.search(r"ALL_PLUGINS=\((.*?)\)", text, re.DOTALL)
+    if not m_plugins:
+        errs.append("scripts/package-tier2.sh: could not parse ALL_PLUGINS array")
+        return errs
+
+    pkg_slugs = re.findall(r'"([a-z0-9-]+)"', m_plugins.group(1))
+    if not pkg_slugs:
+        errs.append("scripts/package-tier2.sh: ALL_PLUGINS array is empty")
+        return errs
+
+    for slug in pkg_slugs:
+        manifest_path = repo_root / slug / "fdbase-extension.json"
+        if not manifest_path.is_file():
+            errs.append(f"scripts/package-tier2.sh: ALL_PLUGINS entry {slug!r} missing fdbase-extension.json")
+            continue
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errs.append(f"{slug}/fdbase-extension.json: invalid JSON: {exc}")
+            continue
+        ver = str(data.get("version", "")).strip()
+        if not SEMVER_RE.match(ver):
+            errs.append(f"{slug}/fdbase-extension.json: invalid SemVer version {ver!r}")
+        if str(data.get("slug", "")).strip() != slug:
+            errs.append(f"{slug}/fdbase-extension.json: slug {data.get('slug')!r} != {slug!r}")
+    return errs
+
+
+def verify_dist_packages(dist_dir: pathlib.Path) -> list[str]:
+    """Verify every .fdbpkg in dist_dir has filename version == embedded manifest version and valid checksums."""
+    errs: list[str] = []
+    if not dist_dir.is_dir():
+        return [f"{dist_dir}: dist directory does not exist"]
+
+    pkgs = sorted(dist_dir.glob("*.fdbpkg"))
+    if not pkgs:
+        return [f"{dist_dir}: no .fdbpkg archives found"]
+
+    for pkg in pkgs:
+        try:
+            with tarfile.open(pkg, "r:gz") as tf:
+                names = set(tf.getnames())
+                if "fdbase-extension.json" not in names:
+                    errs.append(f"{pkg.name}: missing fdbase-extension.json")
+                    continue
+                manifest = json.loads(tf.extractfile("fdbase-extension.json").read().decode("utf-8"))
+                slug = str(manifest.get("slug", "")).strip()
+                version = str(manifest.get("version", "")).strip()
+                if not slug or not SEMVER_RE.match(version):
+                    errs.append(f"{pkg.name}: invalid embedded manifest slug={slug!r} version={version!r}")
+                    continue
+
+                stem = pkg.name[: -len(".fdbpkg")]
+                expected_prefix = f"{slug}-{version}-"
+                if not stem.startswith(expected_prefix):
+                    errs.append(
+                        f"{pkg.name}: archive filename version drifts from embedded manifest {slug}@{version}"
+                    )
+                else:
+                    target_part = stem[len(expected_prefix) :]
+                    if not re.match(r"^[a-z0-9]+-[a-z0-9]+$", target_part):
+                        errs.append(f"{pkg.name}: unexpected target suffix {target_part!r} after {expected_prefix!r}")
+
+                if "checksums.json" not in names:
+                    errs.append(f"{pkg.name}: missing checksums.json")
+                else:
+                    sums = json.loads(tf.extractfile("checksums.json").read().decode("utf-8"))
+                    if sums.get("algorithm") != "sha256":
+                        errs.append(f"{pkg.name}: unsupported checksum algorithm {sums.get('algorithm')!r}")
+                    for rel, expected in (sums.get("files") or {}).items():
+                        member = tf.extractfile(rel)
+                        if member is None:
+                            errs.append(f"{pkg.name}: checksums.json references missing file {rel!r}")
+                            continue
+                        actual = hashlib.sha256(member.read()).hexdigest()
+                        if actual != expected:
+                            errs.append(f"{pkg.name}:{rel}: sha256 mismatch")
+        except Exception as exc:
+            errs.append(f"{pkg.name}: failed to inspect archive: {exc}")
+    return errs
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Validate FDBase plugin manifests, version consistency, and hygiene.")
+    parser.add_argument(
+        "--verify-dist",
+        type=pathlib.Path,
+        default=None,
+        help="Optional dist directory containing .fdbpkg archives to verify filename/manifest version consistency.",
+    )
+    args = parser.parse_args(argv)
+
     manifests = sorted(REPO_ROOT.glob("*/fdbase-extension.json"))
     if len(manifests) < 41:
         print(f"ERROR: expected >= 41 plugin manifests, found {len(manifests)}", file=sys.stderr)
@@ -197,6 +321,9 @@ def main() -> int:
         except Exception:
             pass
 
+    errors.extend(validate_package_tier2_version_wiring(REPO_ROOT))
+    if args.verify_dist is not None:
+        errors.extend(verify_dist_packages(args.verify_dist))
     errors.extend(scan_hygiene())
 
     if errors:
@@ -204,7 +331,8 @@ def main() -> int:
             print(f"FAIL: {e}", file=sys.stderr)
         return 1
 
-    print(f"PLUGINS_MANIFEST_PASS: {len(manifests)} plugin manifests validated, 0 hygiene issues.")
+    extra = f", dist verified ({args.verify_dist})" if args.verify_dist is not None else ""
+    print(f"PLUGINS_MANIFEST_PASS: {len(manifests)} plugin manifests validated, 0 hygiene issues{extra}.")
     return 0
 
 
