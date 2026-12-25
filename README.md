@@ -1,8 +1,8 @@
 # FDBase Official Plugins (`github.com/fdbase/plugins`)
 
-Official plugins for [FDBase](https://github.com/fdbase/fdbase) — 40 standalone plugins covering IM chat channels, enterprise knowledge base, cloud drive & data connectors, Office document suites, official Project Management, bidirectional external PM connectors, Wave-1 & Wave-2 L2 business operations & AI governance flagship plugins, local voice/ASR & speaker diarization, isolated Tier D ecosystem runtimes, and official Tier 1.5 Trusted ESM workbenches. Each plugin lives in its own folder with a manifest, an `icon.svg`, and user-facing docs (`README.md` / `README.zh-CN.md`), following the [FDBase Extension Standard](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md).
+Official plugins for [FDBase](https://github.com/fdbase/fdbase) — 42 standalone plugins covering IM chat channels, enterprise knowledge base, cloud drive & data connectors, Office document suites, official Project Management, bidirectional external PM connectors, Wave-1 & Wave-2 L2 business operations & AI governance flagship plugins, local voice/ASR, universal voice webhooks & Tier 1 Omi device cards, isolated Tier D ecosystem runtimes, and official Tier 1.5 Trusted ESM workbenches. Each plugin lives in its own folder with a manifest, an `icon.svg`, and user-facing docs (`README.md` / `README.zh-CN.md`), following the [FDBase Extension Standard](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md).
 
-## Included Plugins (40)
+## Included Plugins (42)
 
 ### IM Channels (10)
 Connect your team's daily chat tool or enterprise mailbox so members can ask AI questions and approve actions right inside chat:
@@ -64,9 +64,10 @@ All 5/5 Wave-1 and all 5/5 Wave-2 flagship plugins ship as full FDBase L2 App Pl
 - [`ext-ai-ledger`](ext-ai-ledger/) — AI Workload & Cost Ledger (`app_ai_ledger` + `/apps/ext-ai-ledger`; exact integer micro-unit AI cost accounting, model pricing catalog, multi-dimensional attribution, human-hours ROI calculation, monthly budget guardrails with spike anomaly detection, and Excel-ready BOM CSV / Markdown cost statements)
 - [`ext-erp-sync`](ext-erp-sync/) — Kingdee, Yonyou & Database Sync (`app_erp_sync` + `/apps/ext-erp-sync`; incremental sync for customers, products, inventory, orders, receivables, and invoices from Kingdee K3Cloud, Yonyou YonSuite/U8, PostgreSQL read-only views, and CSV/structured bridges with dry-run reconciliation, conflict guardrails, and strict SSRF & secret protection)
 
-### Local Voice & Speech AI (1)
-Privacy-first, zero-egress speech-to-text, 192d CAM++ speaker diarization, 0.1s zero-GPU reprocessing, and vocabulary evolution over `ext/wire` v2:
+### Local Voice, Speech AI & Webhook Ingest (2)
+Privacy-first, pure-software speech-to-text, 192d CAM++ speaker diarization, universal inbound voice webhooks, and Tier 1 Ed25519 declarative device cards over `ext/wire` v2:
 - [`ext-local-asr`](ext-local-asr/) — Local ASR & Speaker Diarization (dual-form Python sidecar: Mac Tier C zero-resident-VRAM MLX/ANE + Linux GPU Tier D OCI container)
+- [`ext-webhook-ingest`](ext-webhook-ingest/) — Universal Webhook & Omi Voice Ingest (Go sidecar for Omi memory/transcript and generic audio/transcript webhooks, HMAC-SHA256 replay protection, audio magic-byte validation, pure-Go `env32:v1` audio fingerprinting, and Tier 1 Ed25519 pure JSON Omi device card `devices/omi-ble-v1.json`)
 
 ### Ecosystem Runtimes (Tier D Container, 1)
 Isolated container runtimes bridging third-party plugin ecosystems safely over FDBase `ext/wire` v2:
@@ -125,11 +126,12 @@ Every plugin folder follows the same layout so FDBase and the website store can 
   - `ghcr.io/fdbase/ext-ai-ledger:<version>`
   - `ghcr.io/fdbase/ext-erp-sync:<version>`
   - `ghcr.io/fdbase/ext-tencent-meeting:<version>`
+  - `ghcr.io/fdbase/ext-webhook-ingest:<version>`
   - `ghcr.io/fdbase/ext-dify-runtime:<version>` *(Tier D glibc `python:3.12-slim` + `uv` container runtime)*
 - **Tier D Linux GPU container (`ext-local-asr`)**: Built from [`ext-local-asr/Dockerfile`](ext-local-asr/Dockerfile) with [`ext-local-asr/compose.local-asr-gpu.yml`](ext-local-asr/compose.local-asr-gpu.yml) (`USER 10002:10002`, `cap_drop: [ALL]`, `no-new-privileges:true`).
 - **Release tags**:
-  - Full release (all 38 sidecar plugins + 1 Tier D runtime + 1 Tier 1.5 ESM): `v<semver>` (e.g. `v0.10.0`)
-  - Single-plugin release: `<slug>/v<semver>` (e.g. `channel-dingtalk/v0.10.0`, `channel-feishu/v0.10.0`, `ext-pm/v0.10.0`, `ext-conn-feishu-bitable/v0.10.0`, `ext-external-portal/v0.10.0`, `ext-approval-flow/v0.10.0`, `ext-local-asr/v0.10.0`, `ext-dify-runtime/v0.1.0`)
+  - Full release (all 40 sidecar plugins + 1 Tier D runtime + 1 Tier 1.5 ESM): `v<semver>` (e.g. `v0.10.0`)
+  - Single-plugin release: `<slug>/v<semver>` (e.g. `channel-dingtalk/v0.10.0`, `channel-feishu/v0.10.0`, `ext-pm/v0.10.0`, `ext-conn-feishu-bitable/v0.10.0`, `ext-external-portal/v0.10.0`, `ext-approval-flow/v0.10.0`, `ext-local-asr/v0.10.0`, `ext-webhook-ingest/v0.10.0`, `ext-dify-runtime/v0.1.0`)
 
 ## Local Development & Verification
 

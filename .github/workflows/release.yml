@@ -288,6 +288,12 @@ jobs:
                   "bin": "ext-tencent-meeting",
                   "target": "ext-tencent-meeting",
               },
+              "ext-webhook-ingest": {
+                  "image": "ext-webhook-ingest",
+                  "pkg": "./ext-webhook-ingest",
+                  "bin": "ext-webhook-ingest",
+                  "target": "ext-webhook-ingest",
+              },
           }
           for entry in all_oci.values():
               entry.setdefault("context", ".")
