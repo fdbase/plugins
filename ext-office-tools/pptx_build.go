@@ -1148,7 +1148,7 @@ func buildPPTXCardSlideXML(slideNum, totalSlides int, card PPTXCardSlideSpec, ac
 		return buildPPTXSectionCardSlideXML(card.Title, card.Subtitle, accentHex)
 	case "two_col", "two-col", "split":
 		return buildPPTXTwoColCardSlideXML(slideNum, totalSlides, card, accentHex)
-	case "metric_strip", "metrics":
+	case "metric_strip", "metric-strip", "metrics":
 		return buildPPTXMetricStripCardSlideXML(slideNum, totalSlides, card, accentHex)
 	case "quote":
 		return buildPPTXQuoteCardSlideXML(slideNum, totalSlides, card, accentHex)

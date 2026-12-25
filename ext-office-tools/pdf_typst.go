@@ -716,8 +716,20 @@ func writeTypstIRBlocks(b *strings.Builder, blocks []TypstDocBlockIR, accentHex 
 			}
 			for _, child := range blk.Children {
 				b.WriteString(marker)
+				if child.Props != nil {
+					if checked, ok := child.Props["checked"].(bool); ok {
+						if checked {
+							b.WriteString(`\[x\] `)
+						} else {
+							b.WriteString(`\[ \] `)
+						}
+					}
+				}
 				b.WriteString(renderIRInlinesToTypst(child.Inlines, child.Text))
 				b.WriteByte('\n')
+				if len(child.Children) > 0 {
+					writeTypstIRBlocks(b, child.Children, accentHex)
+				}
 			}
 			b.WriteByte('\n')
 
@@ -769,6 +781,8 @@ func writeTypstIRBlocks(b *strings.Builder, blocks []TypstDocBlockIR, accentHex 
 			if blk.Props != nil {
 				if v, ok := blk.Props["variant"].(string); ok && strings.TrimSpace(v) != "" {
 					variant = v
+				} else if tVal, ok := blk.Props["tone"].(string); ok && strings.TrimSpace(tVal) != "" {
+					variant = tVal
 				}
 				if t, ok := blk.Props["title"].(string); ok {
 					title = t
@@ -800,10 +814,59 @@ func writeTypstIRBlocks(b *strings.Builder, blocks []TypstDocBlockIR, accentHex 
 			}
 			writeTypstBlockquote(b, body, accentHex)
 
+		case "columns":
+			if len(blk.Children) == 0 {
+				continue
+			}
+			colCount := len(blk.Children)
+			if colCount > 6 {
+				colCount = 6
+			}
+			colSpec := make([]string, colCount)
+			for i := 0; i < colCount; i++ {
+				colSpec[i] = "1fr"
+			}
+			if blk.Props != nil {
+				if ratios, ok := blk.Props["ratios"].([]any); ok && len(ratios) == colCount {
+					validRatios := true
+					parsed := make([]string, colCount)
+					for i, rv := range ratios {
+						f, err := coerceFloat64(rv)
+						if err != nil || f <= 0 || f > 10 {
+							validRatios = false
+							break
+						}
+						parsed[i] = fmt.Sprintf("%.2ffr", f)
+					}
+					if validRatios {
+						colSpec = parsed
+					}
+				}
+			}
+			fmt.Fprintf(b, "#grid(\n  columns: (%s),\n  gutter: 12pt,\n", strings.Join(colSpec, ", "))
+			for i := 0; i < colCount; i++ {
+				colBlk := blk.Children[i]
+				var colBuf strings.Builder
+				if strings.EqualFold(colBlk.Type, "column") {
+					writeTypstIRBlocks(&colBuf, colBlk.Children, accentHex)
+				} else {
+					writeTypstIRBlocks(&colBuf, []TypstDocBlockIR{colBlk}, accentHex)
+				}
+				fmt.Fprintf(b, "  [\n%s  ],\n", colBuf.String())
+			}
+			b.WriteString(")\n\n")
+
+		case "column":
+			if len(blk.Children) > 0 {
+				writeTypstIRBlocks(b, blk.Children, accentHex)
+			}
+
 		case "toggle":
 			summary := blk.Text
 			if blk.Props != nil {
 				if s, ok := blk.Props["title"].(string); ok && strings.TrimSpace(s) != "" {
+					summary = s
+				} else if s, ok := blk.Props["summary"].(string); ok && strings.TrimSpace(s) != "" {
 					summary = s
 				}
 			}

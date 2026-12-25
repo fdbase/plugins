@@ -897,3 +897,134 @@ printf '%%s\n%%s\n' '%%PDF-1.7' '%%%%EOF' > "$last"
 		}
 	})
 }
+
+
+// --- 5. Cross-Repo Interop Regression Tests (open-office-kit fdb.docir/v2 + ext-slides layout aliases) ---
+
+func TestInterop_OpenOfficeKitDocIR_And_SlidesHyphenLayoutHint(t *testing.T) {
+	t.Run("typst_consumes_docir_v2_tone_summary_and_columns_tree", func(t *testing.T) {
+		ir := &TypstDocumentIR{
+			Schema:   "fdb.docir/v2",
+			Modality: "document",
+			DocMeta:  &TypstDocMetaIR{Title: "Q4 Architecture Handbook"},
+			Body: &TypstDocBodyIR{
+				Blocks: []TypstDocBlockIR{
+					{
+						ID:    "blk_call1",
+						Type:  "callout",
+						Props: map[string]any{"tone": "warning", "icon": "alert-triangle"},
+						Children: []TypstDocBlockIR{
+							{
+								ID:      "blk_call1_p1",
+								Type:    "paragraph",
+								Inlines: []TypstInlineRunIR{{Kind: "text", Text: "Discounts above 15% require director approval."}},
+							},
+						},
+					},
+					{
+						ID:    "blk_cols1",
+						Type:  "columns",
+						Props: map[string]any{"ratios": []any{0.6, 0.4}},
+						Children: []TypstDocBlockIR{
+							{
+								ID:   "blk_col_left",
+								Type: "column",
+								Children: []TypstDocBlockIR{
+									{
+										ID:    "blk_list1",
+										Type:  "list",
+										Props: map[string]any{"ordered": false, "task": true},
+										Children: []TypstDocBlockIR{
+											{
+												ID:      "blk_li1",
+												Type:    "list_item",
+												Props:   map[string]any{"checked": true},
+												Inlines: []TypstInlineRunIR{{Kind: "text", Text: "Freeze fdb.docir/v2 golden vectors"}},
+											},
+										},
+									},
+								},
+							},
+							{
+								ID:   "blk_col_right",
+								Type: "column",
+								Children: []TypstDocBlockIR{
+									{
+										ID:    "blk_tog1",
+										Type:  "toggle",
+										Props: map[string]any{"summary": "Performance SLA", "open": false},
+										Children: []TypstDocBlockIR{
+											{
+												ID:    "blk_tbl1",
+												Type:  "table",
+												Props: map[string]any{"header_rows": 1},
+												Rows: []TypstTableRowIR{
+													{Cells: []TypstTableCellIR{{Inlines: []TypstInlineRunIR{{Text: "Metric"}}}, {Inlines: []TypstInlineRunIR{{Text: "Target"}}}}},
+													{Cells: []TypstTableCellIR{{Inlines: []TypstInlineRunIR{{Text: "First Paint"}}}, {Inlines: []TypstInlineRunIR{{Text: "< 120ms"}}}}},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		typSrc, err := TranspileToTypst(RenderPDFTypstRequest{DocumentIR: ir})
+		if err != nil {
+			t.Fatalf("TranspileToTypst(open-office-kit IR): %v", err)
+		}
+		if err := ValidateSafeTypstSource(typSrc); err != nil {
+			t.Fatalf("ValidateSafeTypstSource failed: %v\n%s", err, typSrc)
+		}
+		for _, want := range []string{
+			`"WARNING"`,
+			`rgb("#D97706")`,
+			`Discounts above 15% require director approval.`,
+			`#grid(`,
+			`columns: (0.60fr, 0.40fr)`,
+			`Freeze fdb.docir\/v2 golden vectors`,
+			`#strong[Performance SLA]`,
+			`#table(`,
+			`First Paint`,
+		} {
+			if !strings.Contains(typSrc, want) {
+				t.Fatalf("expected %q in transpiled Typst source:\n%s", want, typSrc)
+			}
+		}
+	})
+
+	t.Run("pptx_fill_accepts_hyphenated_metric_strip_layout_hint", func(t *testing.T) {
+		master, _, err := BuildPPTX(PPTXBuildRequest{Title: "Corp Master"})
+		if err != nil {
+			t.Fatalf("BuildPPTX: %v", err)
+		}
+		out, stats, err := FillPPTXTemplate(master, PPTXTemplateFillRequest{
+			AppendSlides: []PPTXCardSlideSpec{
+				{
+					LayoutHint: "metric-strip",
+					Title:      "Hyphenated KPI Slide",
+					Metrics: []PPTXMetricItem{
+						{Label: "ARR", Value: "$1.8M", Delta: "+42%"},
+						{Label: "NRR", Value: "126%", Delta: "+6pp"},
+					},
+				},
+			},
+		}, DefaultZipLimits())
+		if err != nil {
+			t.Fatalf("FillPPTXTemplate(metric-strip): %v", err)
+		}
+		if stats.SlidesAppended != 1 || stats.TotalSlides != 2 {
+			t.Fatalf("unexpected stats: %+v", stats)
+		}
+		arch := verifyAllXMLWellFormed(t, out)
+		verifyAllPackageRelationships(t, arch)
+		slide2 := string(arch.Files["ppt/slides/slide2.xml"])
+		if !strings.Contains(slide2, "Metric Card 1") || !strings.Contains(slide2, "$1.8M") || !strings.Contains(slide2, "126%") {
+			t.Fatalf("expected metric-strip layout rendered with KPI cards, got:\n%s", slide2)
+		}
+	})
+}
