@@ -238,6 +238,21 @@ func (s *OAuth2TokenSource) Invalidate() {
 	s.mu.Unlock()
 }
 
+type outboundMailEnvelope struct {
+	From        string
+	To          []string
+	Cc          []string
+	Subject     string
+	MessageID   string
+	InReplyTo   string
+	References  []string
+	OutboundID  string
+	PlainBody   string
+	HTMLBody    string
+	Attachments []fetchedAttachment
+	Now         time.Time
+}
+
 // SendMail connects via TLS SMTP (STARTTLS or implicit TLS on 465), authenticates via XOAUTH2 or PLAIN,
 // and delivers an RFC 5322 multipart/alternative email with optional In-Reply-To / References headers.
 func (p *Plugin) SendMail(ctx context.Context, to, subject, plainBody, htmlBody, inReplyTo string) (string, error) {
@@ -262,33 +277,67 @@ func (p *Plugin) SendMail(ctx context.Context, to, subject, plainBody, htmlBody,
 	}
 
 	msgID := generateEmailMessageID(from)
-	rawMsg := buildMultipartEmailMessage(from, to, subject, msgID, inReplyTo, plainBody, htmlBody, p.nowFn())
+	var refs []string
+	if inReplyTo != "" {
+		ref := inReplyTo
+		if !strings.HasPrefix(ref, "<") {
+			ref = "<" + ref + ">"
+		}
+		inReplyTo = ref
+		refs = []string{ref}
+	}
+	env := outboundMailEnvelope{
+		From:       from,
+		To:         []string{to},
+		Subject:    subject,
+		MessageID:  msgID,
+		InReplyTo:  inReplyTo,
+		References: refs,
+		PlainBody:  plainBody,
+		HTMLBody:   htmlBody,
+		Now:        p.nowFn().UTC(),
+	}
+	if err := p.sendMailEnvelope(ctx, env); err != nil {
+		return "", err
+	}
+	return msgID, nil
+}
+
+func (p *Plugin) sendMailEnvelope(ctx context.Context, env outboundMailEnvelope) error {
+	rawMsg := buildMultipartEnvelopeMessage(env)
 
 	client, err := p.dialAndAuthenticateSMTP(ctx)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer client.Close()
 
-	if err := client.Mail(from); err != nil {
-		return "", fmt.Errorf("smtp MAIL FROM failed: %w", err)
+	if err := client.Mail(env.From); err != nil {
+		return fmt.Errorf("smtp MAIL FROM failed: %w", err)
 	}
-	if err := client.Rcpt(to); err != nil {
-		return "", fmt.Errorf("smtp RCPT TO failed: %w", err)
+	for _, rcpt := range env.To {
+		if err := client.Rcpt(rcpt); err != nil {
+			return fmt.Errorf("smtp RCPT TO failed: %w", err)
+		}
+	}
+	for _, rcpt := range env.Cc {
+		if err := client.Rcpt(rcpt); err != nil {
+			return fmt.Errorf("smtp RCPT TO (cc) failed: %w", err)
+		}
 	}
 	w, err := client.Data()
 	if err != nil {
-		return "", fmt.Errorf("smtp DATA failed: %w", err)
+		return fmt.Errorf("smtp DATA failed: %w", err)
 	}
 	if _, err := w.Write(rawMsg); err != nil {
 		_ = w.Close()
-		return "", fmt.Errorf("smtp write message failed: %w", err)
+		return fmt.Errorf("smtp write message failed: %w", err)
 	}
 	if err := w.Close(); err != nil {
-		return "", fmt.Errorf("smtp finalize DATA failed: %w", err)
+		return fmt.Errorf("smtp finalize DATA failed: %w", err)
 	}
 	_ = client.Quit()
-	return msgID, nil
+	return nil
 }
 
 func (p *Plugin) dialAndAuthenticateSMTP(ctx context.Context) (*smtp.Client, error) {
@@ -400,42 +449,104 @@ func generateEmailMessageID(from string) string {
 }
 
 func buildMultipartEmailMessage(from, to, subject, messageID, inReplyTo, plainBody, htmlBody string, now time.Time) []byte {
-	var rnd [8]byte
-	_, _ = rand.Read(rnd[:])
-	boundary := "fdbase-" + hex.EncodeToString(rnd[:])
-
-	var b bytes.Buffer
-	fmt.Fprintf(&b, "From: %s\r\n", from)
-	fmt.Fprintf(&b, "To: %s\r\n", to)
-	fmt.Fprintf(&b, "Subject: %s\r\n", mime.QEncoding.Encode("utf-8", subject))
-	fmt.Fprintf(&b, "Date: %s\r\n", now.UTC().Format(time.RFC1123Z))
-	fmt.Fprintf(&b, "Message-ID: %s\r\n", messageID)
+	var refs []string
 	if inReplyTo != "" {
 		ref := inReplyTo
 		if !strings.HasPrefix(ref, "<") {
 			ref = "<" + ref + ">"
 		}
+		inReplyTo = ref
+		refs = []string{ref}
+	}
+	return buildMultipartEnvelopeMessage(outboundMailEnvelope{
+		From:       from,
+		To:         []string{to},
+		Subject:    subject,
+		MessageID:  messageID,
+		InReplyTo:  inReplyTo,
+		References: refs,
+		PlainBody:  plainBody,
+		HTMLBody:   htmlBody,
+		Now:        now,
+	})
+}
+
+func buildMultipartEnvelopeMessage(env outboundMailEnvelope) []byte {
+	var altRnd [8]byte
+	_, _ = rand.Read(altRnd[:])
+	altBoundary := "fdbase-alt-" + hex.EncodeToString(altRnd[:])
+
+	var b bytes.Buffer
+	fmt.Fprintf(&b, "From: %s\r\n", env.From)
+	fmt.Fprintf(&b, "To: %s\r\n", strings.Join(env.To, ", "))
+	if len(env.Cc) > 0 {
+		fmt.Fprintf(&b, "Cc: %s\r\n", strings.Join(env.Cc, ", "))
+	}
+	fmt.Fprintf(&b, "Subject: %s\r\n", mime.QEncoding.Encode("utf-8", env.Subject))
+	fmt.Fprintf(&b, "Date: %s\r\n", env.Now.UTC().Format(time.RFC1123Z))
+	fmt.Fprintf(&b, "Message-ID: %s\r\n", env.MessageID)
+	if env.InReplyTo != "" {
+		ref := env.InReplyTo
+		if !strings.HasPrefix(ref, "<") {
+			ref = "<" + ref + ">"
+		}
 		fmt.Fprintf(&b, "In-Reply-To: %s\r\n", ref)
-		fmt.Fprintf(&b, "References: %s\r\n", ref)
+	}
+	if len(env.References) > 0 {
+		fmt.Fprintf(&b, "References: %s\r\n", strings.Join(env.References, " "))
+	}
+	if env.OutboundID != "" {
+		fmt.Fprintf(&b, "%s: %s\r\n", HeaderOutboundID, env.OutboundID)
 	}
 	fmt.Fprintf(&b, "MIME-Version: 1.0\r\n")
 
-	if strings.TrimSpace(htmlBody) == "" {
-		fmt.Fprintf(&b, "Content-Type: text/plain; charset=utf-8\r\n\r\n")
-		b.WriteString(plainBody)
-		b.WriteString("\r\n")
+	if len(env.Attachments) == 0 {
+		writeAlternativeOrPlainPart(&b, altBoundary, env.PlainBody, env.HTMLBody)
 		return b.Bytes()
 	}
 
-	fmt.Fprintf(&b, "Content-Type: multipart/alternative; boundary=%q\r\n\r\n", boundary)
-	fmt.Fprintf(&b, "--%s\r\n", boundary)
-	fmt.Fprintf(&b, "Content-Type: text/plain; charset=utf-8\r\n\r\n")
+	var mixRnd [8]byte
+	_, _ = rand.Read(mixRnd[:])
+	mixBoundary := "fdbase-mix-" + hex.EncodeToString(mixRnd[:])
+	fmt.Fprintf(&b, "Content-Type: multipart/mixed; boundary=%q\r\n\r\n", mixBoundary)
+
+	fmt.Fprintf(&b, "--%s\r\n", mixBoundary)
+	writeAlternativeOrPlainPart(&b, altBoundary, env.PlainBody, env.HTMLBody)
+
+	for _, att := range env.Attachments {
+		fmt.Fprintf(&b, "--%s\r\n", mixBoundary)
+		ct := mime.FormatMediaType(att.MimeType, map[string]string{"name": att.Filename})
+		if ct == "" {
+			ct = "application/octet-stream"
+		}
+		cd := mime.FormatMediaType("attachment", map[string]string{"filename": att.Filename})
+		if cd == "" {
+			cd = "attachment"
+		}
+		fmt.Fprintf(&b, "Content-Type: %s\r\n", ct)
+		fmt.Fprintf(&b, "Content-Disposition: %s\r\n", cd)
+		fmt.Fprintf(&b, "Content-Transfer-Encoding: base64\r\n\r\n")
+		writeBase64Wrapped(&b, att.Data)
+	}
+	fmt.Fprintf(&b, "--%s--\r\n", mixBoundary)
+	return b.Bytes()
+}
+
+func writeAlternativeOrPlainPart(b *bytes.Buffer, boundary, plainBody, htmlBody string) {
+	if strings.TrimSpace(htmlBody) == "" {
+		fmt.Fprintf(b, "Content-Type: text/plain; charset=utf-8\r\n\r\n")
+		b.WriteString(plainBody)
+		b.WriteString("\r\n")
+		return
+	}
+	fmt.Fprintf(b, "Content-Type: multipart/alternative; boundary=%q\r\n\r\n", boundary)
+	fmt.Fprintf(b, "--%s\r\n", boundary)
+	fmt.Fprintf(b, "Content-Type: text/plain; charset=utf-8\r\n\r\n")
 	b.WriteString(plainBody)
 	b.WriteString("\r\n")
-	fmt.Fprintf(&b, "--%s\r\n", boundary)
-	fmt.Fprintf(&b, "Content-Type: text/html; charset=utf-8\r\n\r\n")
+	fmt.Fprintf(b, "--%s\r\n", boundary)
+	fmt.Fprintf(b, "Content-Type: text/html; charset=utf-8\r\n\r\n")
 	b.WriteString(htmlBody)
 	b.WriteString("\r\n")
-	fmt.Fprintf(&b, "--%s--\r\n", boundary)
-	return b.Bytes()
+	fmt.Fprintf(b, "--%s--\r\n", boundary)
 }

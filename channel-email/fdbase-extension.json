@@ -8,8 +8,8 @@
     "zh-CN": "企业邮箱（SMTP/IMAP & XOAUTH2）"
   },
   "description": {
-    "en": "Poll inbound emails over IMAP, parse MIME threads and attachments, and send approval cards and replies via TLS SMTP with XOAUTH2 or password authentication.",
-    "zh-CN": "通过 IMAP 轮询解析入站邮件与附件，支持 Gmail/M365 XOAUTH2 凭据刷新，经由 TLS SMTP 发送审批通知与线程回复。"
+    "en": "Controlled enterprise email channel and governed outbound reply sidecar with L1 approval hash verification, anti-loop circuit breaking, streaming CAS attachments, and optional IMAP approval polling.",
+    "zh-CN": "受控企业邮箱通道与合规线程外发插件：支持 L1 终态审批哈希验签、出站防循环熔断、流式 CAS 附件与可选 IMAP 审批回邮监听。"
   },
   "license": "Apache-2.0",
   "runtime": {
@@ -155,6 +155,50 @@
         "default": false,
         "title": "Dry-Run Mode",
         "description": "When true, renders RFC 5322 approval emails without connecting to SMTP."
+      },
+      "disable_imap_polling": {
+        "type": "boolean",
+        "default": false,
+        "title": "Disable Standalone IMAP Polling",
+        "description": "When true (recommended alongside ext-mail-archive), disables direct IMAP UNSEEN polling and consumes ext.ext-mail-archive.approval_command.detected events instead."
+      },
+      "host_api_base_url": {
+        "type": "string",
+        "format": "uri",
+        "title": "FDBase Host API Base URL",
+        "description": "Control-plane API origin used to verify L1 approval terminal hashes and stream controlled CAS/VFS attachments."
+      },
+      "allowed_recipient_domains": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "title": "Allowed Recipient Domains",
+        "description": "Optional recipient domain allowlist (e.g. partner.com or *.partner.com) enforced on governed outbound replies."
+      },
+      "max_outbound_per_window": {
+        "type": "integer",
+        "default": 5,
+        "minimum": 1,
+        "maximum": 100,
+        "title": "Max Outbound Emails Per Window",
+        "description": "Anti-loop circuit-breaker ceiling per thread and per external recipient within the sliding rate window."
+      },
+      "outbound_rate_window_seconds": {
+        "type": "integer",
+        "default": 600,
+        "minimum": 60,
+        "maximum": 86400,
+        "title": "Outbound Rate Window (Seconds)",
+        "description": "Sliding window duration (default 600s / 10m) for outbound anti-loop circuit breaking."
+      },
+      "max_attachment_bytes": {
+        "type": "integer",
+        "default": 26214400,
+        "minimum": 1024,
+        "maximum": 52428800,
+        "title": "Max Single Attachment Bytes",
+        "description": "Hard per-attachment streaming byte limit (default 25 MiB) for governed outbound replies."
       }
     }
   },
@@ -173,11 +217,13 @@
     "subscribes": [
       "approval.created",
       "approval.decided",
-      "conv.message.created"
+      "conv.message.created",
+      "ext.ext-mail-archive.approval_command.detected"
     ],
     "emits": [
       "ext.channel-email.message.received",
-      "ext.channel-email.card.action"
+      "ext.channel-email.card.action",
+      "ext.channel-email.message.sent"
     ]
   },
   "permissions": {
