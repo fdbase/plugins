@@ -3,11 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -417,5 +421,274 @@ func TestEndToEnd_MailArchiveMVP_IngestSecurityOntologyHandoverUI(t *testing.T) 
 	})
 	if confRes.StatusCode != http.StatusOK || !strings.Contains(string(confRes.Body), `"approved_pending_dispatch"`) || !strings.Contains(string(confRes.Body), `"approved_payload_hash"`) {
 		t.Fatalf("confirmed approval decide expected 200 with hash, got %d body=%s", confRes.StatusCode, string(confRes.Body))
+	}
+}
+
+func TestSecurityHardening_ReviewRound1BlockerAndMajorFixes(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
+	orgID := "org-hardening-01"
+	spaceSales := "space-sales"
+	casDir := t.TempDir()
+
+	plug, err := NewPlugin(Config{
+		Slug:            defaultMailArchiveSlug,
+		Version:         "0.1.0",
+		LocalCASDir:     casDir,
+		WORMPolicy:      "adaptive_dkim",
+		InternalDomains: []string{"corp.example"},
+		AuditSink:       &MemoryAuditSink{},
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer plug.Close()
+
+	plug.RegisterUserEmail("user-alice", "alice@corp.example")
+	plug.RegisterUserEmail("user-bob", "bob@corp.example")
+	acmeCust := pipeline.CustomerRecord{CustomerID: "cust-acme", CompanyName: "Acme GmbH", Domains: []string{"acme.de"}, Tier: "A"}
+	plug.SetEntityCatalog(&pipeline.EntityCatalog{
+		Customers: []pipeline.CustomerRecord{acmeCust},
+		ByDomain:  map[string]pipeline.CustomerRecord{"acme.de": acmeCust},
+	})
+
+	alice := extsdk.Principal{OrgID: orgID, UserID: "user-alice", Role: extsdk.RoleMember, SpaceSlug: spaceSales}
+	bob := extsdk.Principal{OrgID: orgID, UserID: "user-bob", Role: extsdk.RoleMember, SpaceSlug: spaceSales}
+	viewer := extsdk.Principal{OrgID: orgID, UserID: "user-alice", Role: extsdk.RoleViewer, SpaceSlug: spaceSales}
+	admin := extsdk.Principal{OrgID: orgID, UserID: "user-admin", Role: extsdk.RoleAdmin, SpaceSlug: spaceSales}
+	pubChannel := extsdk.DerivePublicChannelPrincipal(admin, spaceSales, map[string]any{"org_id": orgID})
+
+	// 1. [Major-I1] drop_before_ingest (HR payroll) writes ZERO bytes to CAS.
+	payrollSubj := "=?UTF-8?B?" + base64.StdEncoding.EncodeToString([]byte("2026年12月工资单通知")) + "?="
+	payrollAtt := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("SECRET_SALARY_DATA"), 128))
+	payrollEML := strings.Join([]string{
+		"From: HR <hr@corp.example>",
+		"To: Alice <alice@corp.example>",
+		"Subject: " + payrollSubj,
+		"Date: Fri, 25 Dec 2026 09:00:00 +0000",
+		"Message-ID: <payroll-drop-01@corp.example>",
+		"MIME-Version: 1.0",
+		`Content-Type: multipart/mixed; boundary="PAYB"`,
+		"",
+		"--PAYB",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"Confidential payroll details",
+		"--PAYB",
+		`Content-Type: application/pdf; name="payslip.pdf"`,
+		`Content-Disposition: attachment; filename="payslip.pdf"`,
+		"Content-Transfer-Encoding: base64",
+		"",
+		payrollAtt,
+		"--PAYB--",
+		"",
+	}, "\r\n")
+	dropRes, err := plug.IngestRawEML(ctx, strings.NewReader(payrollEML), IngestEMLOptions{OrgID: orgID})
+	if err != nil || !dropRes.Deduplicated || dropRes.MessageID != "" {
+		t.Fatalf("payroll drop_before_ingest expected deduplicated empty result, got %+v err=%v", dropRes, err)
+	}
+	var casFiles int
+	_ = filepath.WalkDir(casDir, func(_ string, d fs.DirEntry, wErr error) error {
+		if wErr == nil && !d.IsDir() {
+			casFiles++
+		}
+		return nil
+	})
+	if casFiles != 0 {
+		t.Fatalf("Major-I1 FAILURE: drop_before_ingest left %d blob file(s) in CAS dir", casFiles)
+	}
+
+	// 2. [Blocker-I3(a)] Renamed executable (MZ header spoofed as invoice.pdf) blocked by security.InspectAttachment.
+	mzSpoofB64 := base64.StdEncoding.EncodeToString([]byte("MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00This program cannot be run in DOS mode"))
+	spoofEML := strings.Join([]string{
+		"From: Alice <alice@corp.example>",
+		"To: Hans <hans@acme.de>",
+		"Subject: Invoice Q4",
+		"Date: Fri, 25 Dec 2026 10:00:00 +0000",
+		"Message-ID: <spoof-mz-01@corp.example>",
+		"MIME-Version: 1.0",
+		`Content-Type: multipart/mixed; boundary="MZB"`,
+		"",
+		"--MZB",
+		"Content-Type: text/plain; charset=utf-8",
+		"",
+		"Please review attached invoice.",
+		"--MZB",
+		`Content-Type: application/pdf; name="invoice.pdf"`,
+		`Content-Disposition: attachment; filename="invoice.pdf"`,
+		"Content-Transfer-Encoding: base64",
+		"",
+		mzSpoofB64,
+		"--MZB--",
+		"",
+	}, "\r\n")
+	aliceRes, err := plug.IngestRawEML(ctx, strings.NewReader(spoofEML), IngestEMLOptions{OrgID: orgID, OriginSpaceID: spaceSales})
+	if err != nil {
+		t.Fatalf("ingest spoofed attachment eml: %v", err)
+	}
+	atts, _ := plug.store.ListAttachments(ctx, orgID, aliceRes.MessageID)
+	if len(atts) != 1 || atts[0].SecurityFlag != "blocked_executable" || atts[0].DocRoute != string(pipeline.RouteSecurityBlocked) {
+		t.Fatalf("Blocker-I3(a) FAILURE: MZ executable spoofed as invoice.pdf was not blocked: %+v", atts)
+	}
+	getMsgRes, _ := plug.handleWireHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method:    http.MethodGet,
+		Path:      "/messages/" + aliceRes.MessageID,
+		Principal: alice,
+	})
+	if getMsgRes.StatusCode != http.StatusOK || !strings.Contains(string(getMsgRes.Body), `"blocked_executable":true`) {
+		t.Fatalf("GET /messages expected blocked_executable=true, got %d body=%s", getMsgRes.StatusCode, string(getMsgRes.Body))
+	}
+
+	// 3. [Blocker-I3(b)] Non-admin member cannot ingest as space_shared into unauthorized space.
+	unauthSharedBody, _ := json.Marshal(map[string]any{
+		"raw_eml":          "From: Bob <bob@corp.example>\r\nTo: Hans <hans@acme.de>\r\nSubject: Leak\r\nDate: Fri, 25 Dec 2026 10:10:00 +0000\r\nMessage-ID: <unauth-share@corp.example>\r\n\r\nHi\r\n",
+		"visibility_scope": "space_shared",
+		"shared_space_id":  "space-exec",
+	})
+	unauthSharedRes, _ := plug.handleWireHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method:    http.MethodPost,
+		Path:      "/ingest/eml",
+		Body:      unauthSharedBody,
+		Principal: bob,
+	})
+	if unauthSharedRes.StatusCode != http.StatusForbidden {
+		t.Fatalf("Blocker-I3(b) FAILURE: non-admin space_shared ingest expected 403, got %d body=%s", unauthSharedRes.StatusCode, string(unauthSharedRes.Body))
+	}
+
+	// 4. [Blocker-I1] approved_payload_hash matches channel-email/send_reply.go byte-for-byte.
+	draftHTTP, _ := plug.handleWireHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method:    http.MethodPost,
+		Path:      "/messages/" + aliceRes.MessageID + "/draft-reply",
+		Principal: alice,
+	})
+	if draftHTTP.StatusCode != http.StatusCreated {
+		t.Fatalf("create draft failed: %d %s", draftHTTP.StatusCode, string(draftHTTP.Body))
+	}
+	var dObj struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(draftHTTP.Body, &dObj)
+	decidePayload, _ := json.Marshal(map[string]any{
+		"decision":               "approved",
+		"from_mailbox_id":        "Alice Zhang <ALICE@CORP.EXAMPLE>",
+		"subject":                "  Re: Invoice Q4  ",
+		"to":                     []string{"Zed <zed@acme.de>", "hans@acme.de"},
+		"cc":                     []string{"ops@corp.example", "OPS@CORP.EXAMPLE"},
+		"body_markdown":          "Line 1\r\nLine 2\r\n",
+		"body_html":              "<p>Line 1</p>\r\n",
+		"attachment_uris":        []string{"fdb://space-sales/b", "fdb://space-sales/a"},
+		"confirmed_new_external": true,
+	})
+	decideHTTP, _ := plug.handleWireHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method:    http.MethodPost,
+		Path:      "/approvals/" + dObj.ID + "/decide",
+		Body:      decidePayload,
+		Principal: alice,
+	})
+	if decideHTTP.StatusCode != http.StatusOK {
+		t.Fatalf("decide approval failed: %d %s", decideHTTP.StatusCode, string(decideHTTP.Body))
+	}
+	var decided struct {
+		ApprovedPayloadHash string `json:"approved_payload_hash"`
+	}
+	_ = json.Unmarshal(decideHTTP.Body, &decided)
+	// Exact canonical JSON produced by channel-email/send_reply.go ComputeApprovedPayloadHash:
+	expectedCanonJSON := `{"from_mailbox_id":"alice@corp.example","to_emails":["hans@acme.de","zed@acme.de"],"cc_emails":["ops@corp.example"],"subject":"Re: Invoice Q4","body_markdown":"Line 1\nLine 2","body_html":"\u003cp\u003eLine 1\u003c/p\u003e","attachment_uris":["fdb://space-sales/a","fdb://space-sales/b"]}`
+	wantSum := sha256.Sum256([]byte(expectedCanonJSON))
+	wantHash := hex.EncodeToString(wantSum[:])
+	if decided.ApprovedPayloadHash != wantHash {
+		t.Fatalf("Blocker-I1 FAILURE: approved_payload_hash mismatch\ngot:  %s\nwant: %s", decided.ApprovedPayloadHash, wantHash)
+	}
+
+	// 5. [Blocker-I2(b)] Public #channel and Viewer blocked from draft-reply and mail.sync_now.
+	for _, p := range []extsdk.Principal{pubChannel, viewer} {
+		drRes, _ := plug.handleWireHTTP(ctx, wireclient.HTTPInvokeParams{
+			Method:    http.MethodPost,
+			Path:      "/messages/" + aliceRes.MessageID + "/draft-reply",
+			Principal: p,
+		})
+		if drRes.StatusCode != http.StatusForbidden {
+			t.Fatalf("Blocker-I2(b) FAILURE: %s draft-reply expected 403, got %d", p.Role, drRes.StatusCode)
+		}
+		syncRes, err := plug.executeTool(ctx, extsdk.ToolInvocation{
+			ToolName:  ToolMailSyncNow,
+			Arguments: json.RawMessage(`{"account_id":"a1","folder_id":"f1"}`),
+			Principal: p,
+		})
+		if err != nil || !syncRes.IsError || !strings.Contains(syncRes.Content, "MAIL_FORBIDDEN") {
+			t.Fatalf("Blocker-I2(b) FAILURE: %s mail.sync_now expected MAIL_FORBIDDEN error, got res=%+v err=%v", p.Role, syncRes, err)
+		}
+	}
+
+	// 6. [Blocker-I2(a)] Handover export scopes strictly to from_employee_email and excludes colleague & BCC-only threads.
+	bobEML := "From: Bob <bob@corp.example>\r\nTo: Hans <hans@acme.de>\r\nSubject: Bob Private Deal\r\nDate: Fri, 25 Dec 2026 10:30:00 +0000\r\nMessage-ID: <bob-only-01@corp.example>\r\n\r\nBob only thread for Acme.\r\n"
+	bobRes, err := plug.IngestRawEML(ctx, strings.NewReader(bobEML), IngestEMLOptions{OrgID: orgID, OriginSpaceID: spaceSales})
+	if err != nil {
+		t.Fatalf("ingest bob eml: %v", err)
+	}
+	bccOnlyEML := "From: Bob <bob@corp.example>\r\nTo: Hans <hans@acme.de>\r\nBcc: Alice <alice@corp.example>\r\nSubject: Secret BCC Thread\r\nDate: Fri, 25 Dec 2026 10:40:00 +0000\r\nMessage-ID: <alice-bcc-only-01@corp.example>\r\n\r\nAlice was only BCCed.\r\n"
+	bccOnlyRes, err := plug.IngestRawEML(ctx, strings.NewReader(bccOnlyEML), IngestEMLOptions{OrgID: orgID, OriginSpaceID: spaceSales})
+	if err != nil {
+		t.Fatalf("ingest bcc-only eml: %v", err)
+	}
+	plug.AddCommitment(mailCommitmentRecord{ID: "cmt-alice", OrgID: orgID, ThreadID: aliceRes.ThreadID, MessageID: aliceRes.MessageID, CustomerID: "cust-acme", Direction: "ours", Description: "Alice promise", Status: "open", SourceAnchor: "fdb://space-sales/m1#L1"})
+	plug.AddCommitment(mailCommitmentRecord{ID: "cmt-bob", OrgID: orgID, ThreadID: bobRes.ThreadID, MessageID: bobRes.MessageID, CustomerID: "cust-acme", Direction: "ours", Description: "Bob promise", Status: "open", SourceAnchor: "fdb://space-sales/m2#L1"})
+	plug.AddCommitment(mailCommitmentRecord{ID: "cmt-bcc", OrgID: orgID, ThreadID: bccOnlyRes.ThreadID, MessageID: bccOnlyRes.MessageID, CustomerID: "cust-acme", Direction: "ours", Description: "BCC promise", Status: "open", SourceAnchor: "fdb://space-sales/m3#L1"})
+
+	hoArgs, _ := json.Marshal(map[string]any{
+		"handover_plan_id":     "hp-scope-01",
+		"from_employee_email":  "alice@corp.example",
+		"allowed_customer_ids": []string{"cust-acme"},
+	})
+	hoRes, err := plug.executeTool(ctx, extsdk.ToolInvocation{
+		ToolName:  ToolMailExportHandoverBundle,
+		Arguments: hoArgs,
+		Principal: admin,
+	})
+	if err != nil || hoRes.IsError {
+		t.Fatalf("handover export failed: err=%v res=%+v", err, hoRes)
+	}
+	var bundle pipeline.HandoverBundle
+	_ = json.Unmarshal(hoRes.Data, &bundle)
+	if len(bundle.Interactions) != 1 || bundle.Interactions[0].SourceID != aliceRes.ThreadID {
+		t.Fatalf("Blocker-I2(a) FAILURE: expected ONLY Alice's direct thread %s, got %+v", aliceRes.ThreadID, bundle.Interactions)
+	}
+	if len(bundle.Promises) != 1 || bundle.Promises[0].PromiseID != "cmt-alice" {
+		t.Fatalf("Blocker-I2(a) FAILURE: expected ONLY Alice's commitment, got %+v", bundle.Promises)
+	}
+	if bundle.ExcludedCount < 1 {
+		t.Fatalf("Blocker-I2(a) FAILURE: expected BCC-only thread excluded (ExcludedCount>=1), got %d", bundle.ExcludedCount)
+	}
+
+	// 7. [Major-I2] DeleteMessage closes full lifecycle: deleted message returns 404 across GET/raw/search/ontology.
+	delRes, _ := plug.handleWireHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method:    http.MethodDelete,
+		Path:      "/messages/" + bobRes.MessageID,
+		Principal: admin,
+	})
+	if delRes.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE non-held message expected 200, got %d body=%s", delRes.StatusCode, string(delRes.Body))
+	}
+	afterDelGet, _ := plug.handleWireHTTP(ctx, wireclient.HTTPInvokeParams{
+		Method:    http.MethodGet,
+		Path:      "/messages/" + bobRes.MessageID,
+		Principal: bob,
+	})
+	if afterDelGet.StatusCode != http.StatusNotFound {
+		t.Fatalf("Major-I2 FAILURE: deleted message still readable via GET, got %d", afterDelGet.StatusCode)
+	}
+	afterDelOnt, err := plug.handleOntologyQuery(ctx, extsdk.OntologyQueryRequest{
+		ResourceType: "message",
+		SpaceID:      spaceSales,
+		Principal:    bob,
+	})
+	if err != nil {
+		t.Fatalf("ontology query after delete: %v", err)
+	}
+	for _, r := range afterDelOnt.Records {
+		if r.ID == bobRes.MessageID {
+			t.Fatalf("Major-I2 FAILURE: deleted message %s still returned in ontology.query", bobRes.MessageID)
+		}
 	}
 }

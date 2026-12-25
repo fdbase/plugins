@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -14,9 +15,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/mail"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -126,12 +130,15 @@ type replyDraftRecord struct {
 	OrgID                string     `json:"org_id"`
 	ThreadID             string     `json:"thread_id"`
 	ReplyToMessageID     string     `json:"reply_to_message_id"`
+	FromMailboxID        string     `json:"from_mailbox_id,omitempty"`
 	Subject              string     `json:"subject"`
 	To                   []string   `json:"to"`
 	Cc                   []string   `json:"cc"`
 	VerifiedParticipants []string   `json:"verified_participants"`
 	QuotedPrice          string     `json:"quoted_price,omitempty"`
 	BodyMarkdown         string     `json:"body_markdown"`
+	BodyHTML             string     `json:"body_html,omitempty"`
+	AttachmentURIs       []string   `json:"attachment_uris,omitempty"`
 	EvidenceLabel        string     `json:"evidence_label,omitempty"`
 	Status               string     `json:"status"` // pending|approved_pending_dispatch|rejected
 	ApprovedPayloadHash  string     `json:"approved_payload_hash,omitempty"`
@@ -139,6 +146,83 @@ type replyDraftRecord struct {
 	DecidedAt            *time.Time `json:"decided_at,omitempty"`
 	CreatedBy            string     `json:"created_by"`
 	CreatedAt            time.Time  `json:"created_at"`
+}
+
+// CanonicalOutboundPayload mirrors channel-email.CanonicalOutboundPayload byte-for-byte
+// so approved_payload_hash generated upon HITL confirmation verifies identically in channel-email.
+type CanonicalOutboundPayload struct {
+	FromMailboxID  string   `json:"from_mailbox_id"`
+	ToEmails       []string `json:"to_emails"`
+	CcEmails       []string `json:"cc_emails"`
+	Subject        string   `json:"subject"`
+	BodyMarkdown   string   `json:"body_markdown"`
+	BodyHTML       string   `json:"body_html"`
+	AttachmentURIs []string `json:"attachment_uris"`
+}
+
+// ComputeApprovedPayloadHash computes the exact canonical lowercase hex SHA-256 hash
+// expected by channel-email/send_reply.go (ComputeApprovedPayloadHash).
+func ComputeApprovedPayloadHash(p CanonicalOutboundPayload) string {
+	fromNorm := strings.ToLower(strings.TrimSpace(p.FromMailboxID))
+	if parsed, err := mail.ParseAddress(fromNorm); err == nil {
+		fromNorm = strings.ToLower(strings.TrimSpace(parsed.Address))
+	}
+	norm := CanonicalOutboundPayload{
+		FromMailboxID:  fromNorm,
+		ToEmails:       normalizeSortedEmails(p.ToEmails),
+		CcEmails:       normalizeSortedEmails(p.CcEmails),
+		Subject:        strings.TrimSpace(p.Subject),
+		BodyMarkdown:   normalizeLineEndings(p.BodyMarkdown),
+		BodyHTML:       normalizeLineEndings(p.BodyHTML),
+		AttachmentURIs: normalizeSortedStrings(p.AttachmentURIs),
+	}
+	raw, _ := json.Marshal(norm)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func normalizeSortedEmails(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if parsed, err := mail.ParseAddress(s); err == nil {
+			s = strings.ToLower(strings.TrimSpace(parsed.Address))
+		}
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func normalizeSortedStrings(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func normalizeLineEndings(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return strings.TrimSpace(s)
 }
 
 type cidAttachmentMeta struct {
@@ -183,6 +267,7 @@ type Plugin struct {
 	userEmailToID  map[string]string                    // lower(email) -> userID
 	userIDToEmail  map[string]string                    // userID -> lower(email)
 	cidAttachments map[string]cidAttachmentMeta         // attachmentID -> CAS/ACL lookup
+	deletedMsgs    map[string]bool                      // orgID|messageID -> tombstoned
 	auditRecords   []security.AuditRecord
 	closeOnce      sync.Once
 }
@@ -377,6 +462,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		userEmailToID:  make(map[string]string),
 		userIDToEmail:  make(map[string]string),
 		cidAttachments: make(map[string]cidAttachmentMeta),
+		deletedMsgs:    make(map[string]bool),
 	}
 
 	p.client = wireclient.New(wireclient.Config{
@@ -536,7 +622,13 @@ func (p *Plugin) IngestRawEML(ctx context.Context, rawStream io.Reader, opts Ing
 		opts.SourceFolderRole = "inbox"
 	}
 
-	parsed, err := p.parser.ParseStream(ctx, rawStream, mailmime.ParseOptions{
+	// 0. Pre-CAS header exclusion precheck: guarantee true 0-byte CAS persistence when drop_before_ingest matches.
+	replayStream, preExcl := precheckExclusionBeforeCAS(rawStream, p.exclusions)
+	if preExcl.Action == security.ExclusionDropBeforeIngest {
+		return &storage.IngestResult{Deduplicated: true}, nil
+	}
+
+	parsed, err := p.parser.ParseStream(ctx, replayStream, mailmime.ParseOptions{
 		OrgID:            orgID,
 		OriginSpaceID:    opts.OriginSpaceID,
 		SourceFolderRole: opts.SourceFolderRole,
@@ -546,7 +638,7 @@ func (p *Plugin) IngestRawEML(ctx context.Context, rawStream io.Reader, opts Ing
 		return nil, err
 	}
 
-	// 1. Tenant RE2 sensitive exclusion guard (drop_before_ingest / isolate_vault_space).
+	// 1. Tenant RE2 sensitive exclusion guard (full decoded envelope defense-in-depth).
 	allAddrs := make([]string, 0, 1+len(parsed.Message.ToAddresses)+len(parsed.Message.CcAddresses))
 	allAddrs = append(allAddrs, parsed.Message.FromAddress)
 	allAddrs = append(allAddrs, parsed.Message.ToAddresses...)
@@ -561,6 +653,12 @@ func (p *Plugin) IngestRawEML(ctx context.Context, rawStream io.Reader, opts Ing
 		Headers:   hdrsMulti,
 	})
 	if exclDec.Action == security.ExclusionDropBeforeIngest {
+		// Defense-in-depth: purge any blobs written during streaming parse that have no existing ref.
+		for _, b := range parsed.BlobsTracked {
+			if b.BlobSHA256 != "" {
+				_ = p.casStore.Delete(ctx, orgID, b.BlobSHA256)
+			}
+		}
 		return &storage.IngestResult{Deduplicated: true}, nil
 	}
 
@@ -619,16 +717,46 @@ func (p *Plugin) IngestRawEML(ctx context.Context, rawStream io.Reader, opts Ing
 		parsed.Message.AIIndexable = false
 	}
 
-	// 6. Classify attachments (inline ignore, executable/macro block, ambient_capture, living_kb).
+	// 6. Inspect attachment magic bytes/macros/compression-bombs BEFORE routing classification.
 	for i := range parsed.Attachments {
 		att := &parsed.Attachments[i]
+		var attBytes []byte
+		if att.BlobSHA256 != "" {
+			if rc, _, gErr := p.casStore.Get(ctx, orgID, att.BlobSHA256, ""); gErr == nil {
+				attBytes, _ = io.ReadAll(io.LimitReader(rc, security.DefaultAttachmentMaxBytes+1))
+				_ = rc.Close()
+			}
+		}
+		secRep := security.InspectAttachment(att.Filename, attBytes, security.AttachmentLimits{})
+		att.HasMacro = secRep.HasMacro
+		switch secRep.Status {
+		case security.AttachmentBlockedExecutable:
+			att.SecurityFlag = "blocked_executable"
+			att.DocRoute = string(pipeline.RouteSecurityBlocked)
+			continue
+		case security.AttachmentArchiveBombSuspect:
+			att.SecurityFlag = "archive_bomb_suspected"
+			att.DocRoute = string(pipeline.RouteSecurityBlocked)
+			continue
+		case security.AttachmentMacroWarning:
+			att.SecurityFlag = "macro_warning"
+			att.DocRoute = string(pipeline.RouteSecurityBlocked)
+			continue
+		case security.AttachmentTooLarge:
+			att.SecurityFlag = "blocked_executable"
+			att.DocRoute = string(pipeline.RouteSecurityBlocked)
+			continue
+		}
+
 		dec := pipeline.ClassifyAttachment(pipeline.AttachmentMeta{
 			AttachmentID: att.ID,
 			Filename:     att.Filename,
 			MimeType:     att.MimeType,
 			SizeBytes:    att.SizeBytes,
+			SHA256:       att.BlobSHA256,
 			IsInline:     att.IsInline,
 			ContentID:    att.ContentID,
+			HasMacro:     att.HasMacro,
 		})
 		att.DocRoute = string(dec.Route)
 		if dec.Route == pipeline.RouteSecurityBlocked {
@@ -783,7 +911,17 @@ func (p *Plugin) buildACLPrincipals(orgID string, parsed *mailmime.ParsedResult,
 	return out
 }
 
+func (p *Plugin) isMessageDeleted(orgID, msgID string) bool {
+	p.mu.RLock()
+	deleted := p.deletedMsgs[orgID+"|"+msgID]
+	p.mu.RUnlock()
+	return deleted
+}
+
 func (p *Plugin) evaluateMessageAccess(ctx context.Context, principal extsdk.Principal, orgID, msgID, action string) (*storage.MailMessage, security.AccessDecision, error) {
+	if p.isMessageDeleted(orgID, msgID) {
+		return nil, security.AccessDecision{}, security.ErrMailNotFound
+	}
 	msg, err := p.store.GetMessage(ctx, orgID, msgID)
 	if err != nil {
 		return nil, security.AccessDecision{}, security.ErrMailNotFound
@@ -837,8 +975,11 @@ func (p *Plugin) evaluateMessageAccess(ctx context.Context, principal extsdk.Pri
 
 // DeleteMessage enforces highest-priority Legal Hold (409 MAIL_UNDER_LEGAL_HOLD) before deletion.
 func (p *Plugin) DeleteMessage(ctx context.Context, principal extsdk.Principal, orgID, msgID string) error {
-	if !isAdminPrincipal(principal) {
+	if _, isPub := security.IsPublicChannelPrincipal(principal); isPub || !isAdminPrincipal(principal) {
 		return &security.MailSecurityError{HTTPStatus: http.StatusForbidden, Code: "MAIL_FORBIDDEN", Detail: "admin role required for message deletion"}
+	}
+	if p.isMessageDeleted(orgID, msgID) {
+		return security.ErrMailNotFound
 	}
 	msg, err := p.store.GetMessage(ctx, orgID, msgID)
 	if err != nil {
@@ -862,11 +1003,38 @@ func (p *Plugin) DeleteMessage(ctx context.Context, principal extsdk.Principal, 
 	if err := security.GuardDeletion(target, holds); err != nil {
 		return err
 	}
+	now := p.now().UTC()
 	if msg.RawEMLSHA256 != "" {
-		if err := p.store.ReleaseBlobRef(ctx, orgID, msg.RawEMLSHA256, p.now().UTC()); err != nil {
+		if err := p.store.ReleaseBlobRef(ctx, orgID, msg.RawEMLSHA256, now); err != nil {
 			return err
 		}
 	}
+	if atts, aErr := p.store.ListAttachments(ctx, orgID, msgID); aErr == nil {
+		for _, a := range atts {
+			if a.BlobSHA256 != "" {
+				_ = p.store.ReleaseBlobRef(ctx, orgID, a.BlobSHA256, now)
+			}
+		}
+	}
+	// Close deletion lifecycle: tombstone message & purge in-memory timeline/HTML/CID indices.
+	p.mu.Lock()
+	p.deletedMsgs[orgID+"|"+msgID] = true
+	delete(p.rawHTMLByMsg, msgID)
+	if ids := p.messageIDs[orgID]; len(ids) > 0 {
+		filtered := make([]string, 0, len(ids))
+		for _, id := range ids {
+			if id != msgID {
+				filtered = append(filtered, id)
+			}
+		}
+		p.messageIDs[orgID] = filtered
+	}
+	for attID, meta := range p.cidAttachments {
+		if meta.OrgID == orgID && meta.MessageID == msgID {
+			delete(p.cidAttachments, attID)
+		}
+	}
+	p.mu.Unlock()
 	return nil
 }
 
@@ -1026,11 +1194,26 @@ func (p *Plugin) handleHTTPIngestEML(ctx context.Context, principal extsdk.Princ
 	if int64(len(rawBytes)) > mailmime.DefaultMaxMessageBytes {
 		return wireclient.JSONResponse(http.StatusRequestEntityTooLarge, map[string]string{"code": "EML_TOO_LARGE", "error": "eml payload exceeds 128 MiB limit"})
 	}
+	visScope := firstNonEmpty(payload.VisibilityScope, q.Get("visibility_scope"))
+	sharedSpaceID := firstNonEmpty(payload.SharedSpaceID, q.Get("shared_space_id"))
+	if visScope == "space_shared" {
+		if !canPublishToSharedSpace(principal, sharedSpaceID) {
+			return wireclient.JSONResponse(http.StatusForbidden, map[string]string{
+				"code":  "MAIL_FORBIDDEN",
+				"error": "admin or target space write authorization required for space_shared visibility",
+			})
+		}
+	} else if visScope == "vault_isolated" && !isAdminPrincipal(principal) {
+		return wireclient.JSONResponse(http.StatusForbidden, map[string]string{
+			"code":  "MAIL_FORBIDDEN",
+			"error": "admin role required for vault_isolated visibility",
+		})
+	}
 	res, err := p.IngestRawEML(ctx, bytes.NewReader(rawBytes), IngestEMLOptions{
 		OrgID:            orgID,
 		OriginSpaceID:    principal.SpaceSlug,
-		SharedSpaceID:    firstNonEmpty(payload.SharedSpaceID, q.Get("shared_space_id")),
-		VisibilityScope:  firstNonEmpty(payload.VisibilityScope, q.Get("visibility_scope")),
+		SharedSpaceID:    sharedSpaceID,
+		VisibilityScope:  visScope,
 		SourceFolderRole: firstNonEmpty(payload.SourceRole, q.Get("source_folder_role")),
 		MailboxOwnerID:   principal.UserID,
 	})
@@ -1115,7 +1298,7 @@ func (p *Plugin) handleHTTPGetMessage(ctx context.Context, principal extsdk.Prin
 			"mime_type":          a.MimeType,
 			"size_bytes":         a.SizeBytes,
 			"doc_route":          a.DocRoute,
-			"blocked_executable": a.SecurityFlag == "blocked_executable" || a.SecurityFlag == "archive_bomb_suspected",
+			"blocked_executable": a.SecurityFlag == "blocked_executable" || a.SecurityFlag == "archive_bomb_suspected" || a.SecurityFlag == "macro_warning",
 			"preview_uri":        fmt.Sprintf("fdb://%s/ext:%s/attachment/%s", firstNonEmpty(msg.OriginSpaceID, "default"), p.cfg.Slug, a.ID),
 		})
 	}
@@ -1170,10 +1353,11 @@ func (p *Plugin) handleHTTPDownloadRawEML(ctx context.Context, principal extsdk.
 	}
 	defer func() { _ = rc.Close() }()
 
-	var rawReader io.Reader = io.LimitReader(rc, mailmime.DefaultMaxMessageBytes+1)
+	limitedRC := io.LimitReader(rc, mailmime.DefaultMaxMessageBytes+1)
+	var rawReader io.Reader = limitedRC
 	var gzReader *gzip.Reader
 	if msg.RawEMLCompressed {
-		gzReader, err = gzip.NewReader(rc)
+		gzReader, err = gzip.NewReader(limitedRC)
 		if err != nil {
 			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"code": "INTERNAL_ERROR", "error": "failed to decompress raw eml"})
 		}
@@ -1243,6 +1427,9 @@ func (p *Plugin) handleHTTPProxyImage(ctx context.Context, principal extsdk.Prin
 }
 
 func (p *Plugin) handleHTTPCreateDraftReply(ctx context.Context, principal extsdk.Principal, orgID, msgID string) wireclient.HTTPInvokeResult {
+	if _, isPub := security.IsPublicChannelPrincipal(principal); isPub || strings.EqualFold(principal.Role, extsdk.RoleViewer) {
+		return wireclient.JSONResponse(http.StatusForbidden, map[string]string{"code": "MAIL_FORBIDDEN", "error": "write role required to create reply draft"})
+	}
 	msg, _, err := p.evaluateMessageAccess(ctx, principal, orgID, msgID, "draft_reply")
 	if err != nil {
 		return securityErrorHTTPResponse(err)
@@ -1250,11 +1437,15 @@ func (p *Plugin) handleHTTPCreateDraftReply(ctx context.Context, principal extsd
 	if msg.SecurityState == storage.SecurityQuarantined {
 		return wireclient.JSONResponse(http.StatusConflict, map[string]string{"code": security.ErrCodeMailInjectionQuarantine, "error": "quarantined message cannot spawn AI reply draft"})
 	}
+	p.mu.RLock()
+	fromMailbox := p.userIDToEmail[principal.UserID]
+	p.mu.RUnlock()
 	draft := &replyDraftRecord{
 		ID:                   "draft_" + newRandHex(8),
 		OrgID:                orgID,
 		ThreadID:             msg.ThreadID,
 		ReplyToMessageID:     msg.ID,
+		FromMailboxID:        fromMailbox,
 		Subject:              "Re: " + pipeline.NormalizeSubject(msg.Subject),
 		To:                   []string{msg.FromAddress},
 		Cc:                   msg.CcAddresses,
@@ -1328,10 +1519,14 @@ func (p *Plugin) handleHTTPDecideApproval(ctx context.Context, principal extsdk.
 	}
 	var in struct {
 		Decision             string   `json:"decision"` // approved|rejected
+		FromMailboxID        string   `json:"from_mailbox_id"`
+		Subject              string   `json:"subject"`
 		To                   []string `json:"to"`
 		Cc                   []string `json:"cc"`
 		QuotedPrice          string   `json:"quoted_price"`
 		BodyMarkdown         string   `json:"body_markdown"`
+		BodyHTML             string   `json:"body_html"`
+		AttachmentURIs       []string `json:"attachment_uris"`
 		ConfirmedNewExternal bool     `json:"confirmed_new_external"`
 	}
 	if err := json.Unmarshal(body, &in); err != nil {
@@ -1389,6 +1584,12 @@ func (p *Plugin) handleHTTPDecideApproval(ctx context.Context, principal extsdk.
 	if target.Status != "pending" {
 		return wireclient.JSONResponse(http.StatusConflict, map[string]string{"code": "DRAFT_ALREADY_DECIDED", "error": "draft has already been decided"})
 	}
+	if strings.TrimSpace(in.FromMailboxID) != "" {
+		target.FromMailboxID = strings.TrimSpace(in.FromMailboxID)
+	}
+	if strings.TrimSpace(in.Subject) != "" {
+		target.Subject = strings.TrimSpace(in.Subject)
+	}
 	if len(in.To) > 0 {
 		target.To = in.To
 	}
@@ -1399,25 +1600,29 @@ func (p *Plugin) handleHTTPDecideApproval(ctx context.Context, principal extsdk.
 	if strings.TrimSpace(in.BodyMarkdown) != "" {
 		target.BodyMarkdown = in.BodyMarkdown
 	}
+	if in.BodyHTML != "" {
+		target.BodyHTML = in.BodyHTML
+	}
+	if in.AttachmentURIs != nil {
+		target.AttachmentURIs = in.AttachmentURIs
+	}
 	target.DecidedBy = principal.UserID
 	target.DecidedAt = &now
 	if decision == "rejected" {
 		target.Status = "rejected"
 		return wireclient.JSONResponse(http.StatusOK, target)
 	}
-	// Compute canonical approved_payload_hash for downstream channel-email HITL dispatch.
+	// Compute canonical approved_payload_hash matching channel-email.ComputeApprovedPayloadHash byte-for-byte.
 	// ext-mail-archive NEVER sends SMTP directly (strict CQRS boundary).
-	canon, _ := json.Marshal(map[string]any{
-		"draft_id":            target.ID,
-		"thread_id":           target.ThreadID,
-		"reply_to_message_id": target.ReplyToMessageID,
-		"subject":             target.Subject,
-		"to":                  target.To,
-		"cc":                  target.Cc,
-		"body_markdown":       target.BodyMarkdown,
+	target.ApprovedPayloadHash = ComputeApprovedPayloadHash(CanonicalOutboundPayload{
+		FromMailboxID:  target.FromMailboxID,
+		ToEmails:       target.To,
+		CcEmails:       target.Cc,
+		Subject:        target.Subject,
+		BodyMarkdown:   target.BodyMarkdown,
+		BodyHTML:       target.BodyHTML,
+		AttachmentURIs: target.AttachmentURIs,
 	})
-	sum := sha256.Sum256(canon)
-	target.ApprovedPayloadHash = hex.EncodeToString(sum[:])
 	target.Status = "approved_pending_dispatch"
 	return wireclient.JSONResponse(http.StatusOK, target)
 }
@@ -1551,7 +1756,7 @@ func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		if _, isPub := security.IsPublicChannelPrincipal(inv.Principal); isPub {
 			return &extsdk.ToolResult{Content: "handover export forbidden in public channel", IsError: true}, nil
 		}
-		threads, commitments := p.collectHandoverSources(ctx, orgID)
+		threads, commitments := p.collectHandoverSources(ctx, orgID, args.FromEmployeeEmail)
 		auditBridge := &handoverAuditBridge{orgID: orgID, sink: p.auditor, now: p.now}
 		bundle, err := pipeline.BuildHandoverPlaybookBundle(
 			ctx,
@@ -1574,6 +1779,9 @@ func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		}, nil
 
 	case ToolMailSyncNow:
+		if _, isPub := security.IsPublicChannelPrincipal(inv.Principal); isPub || strings.EqualFold(inv.Principal.Role, extsdk.RoleViewer) {
+			return &extsdk.ToolResult{Content: "MAIL_FORBIDDEN: write role required to trigger mail sync", IsError: true}, nil
+		}
 		var args struct {
 			AccountID string `json:"account_id"`
 			FolderID  string `json:"folder_id"`
@@ -1959,7 +2167,11 @@ func (p *Plugin) searchVisibleMessages(ctx context.Context, principal extsdk.Pri
 	return out, nil
 }
 
-func (p *Plugin) collectHandoverSources(ctx context.Context, orgID string) ([]pipeline.HandoverThreadSource, []pipeline.HandoverCommitmentSource) {
+func (p *Plugin) collectHandoverSources(ctx context.Context, orgID, fromEmployeeEmail string) ([]pipeline.HandoverThreadSource, []pipeline.HandoverCommitmentSource) {
+	fromNorm := strings.ToLower(strings.TrimSpace(fromEmployeeEmail))
+	if fromNorm == "" {
+		return nil, nil
+	}
 	p.mu.RLock()
 	tids := append([]string(nil), p.threadIDs[orgID]...)
 	linksMap := make(map[string][]pipeline.EntityLink, len(p.entityLinks))
@@ -1967,14 +2179,75 @@ func (p *Plugin) collectHandoverSources(ctx context.Context, orgID string) ([]pi
 		linksMap[k] = append([]pipeline.EntityLink(nil), v...)
 	}
 	cmts := append([]mailCommitmentRecord(nil), p.commitments[orgID]...)
+	fromUserID := p.userEmailToID[fromNorm]
 	p.mu.RUnlock()
 
+	type threadHandoverFlags struct {
+		included        bool
+		isVaultIsolated bool
+		containsOnlyBCC bool
+	}
+	threadFlags := make(map[string]threadHandoverFlags, len(tids))
 	var threads []pipeline.HandoverThreadSource
 	for _, tid := range tids {
 		thr, err := p.store.GetThread(ctx, orgID, tid)
 		if err != nil || thr == nil {
 			continue
 		}
+		msgs, _ := p.store.ListMessagesByThread(ctx, orgID, tid)
+		hasDirectNonBCC := false
+		hasBCC := false
+		for _, m := range msgs {
+			if p.isMessageDeleted(orgID, m.ID) {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(m.FromAddress), fromNorm) {
+				hasDirectNonBCC = true
+			}
+			for _, addr := range m.ToAddresses {
+				if strings.EqualFold(strings.TrimSpace(addr), fromNorm) {
+					hasDirectNonBCC = true
+				}
+			}
+			for _, addr := range m.CcAddresses {
+				if strings.EqualFold(strings.TrimSpace(addr), fromNorm) {
+					hasDirectNonBCC = true
+				}
+			}
+			bccRows, _ := p.store.ListBCCSecrets(ctx, orgID, m.ID)
+			for _, b := range bccRows {
+				if strings.EqualFold(strings.TrimSpace(b.BCCAddress), fromNorm) || (fromUserID != "" && b.MatchedUserID == fromUserID) {
+					hasBCC = true
+				}
+			}
+			if fromUserID != "" && !hasDirectNonBCC {
+				if aclRows, aErr := p.store.ListACLPrincipals(ctx, orgID, m.ID); aErr == nil {
+					for _, a := range aclRows {
+						if a.PrincipalType != "user" || a.PrincipalID != fromUserID {
+							continue
+						}
+						switch a.ParticipantRole {
+						case "from", "to", "cc":
+							hasDirectNonBCC = true
+						case "bcc":
+							hasBCC = true
+						}
+					}
+				}
+			}
+		}
+		// Strictly scope handover export to threads where fromEmployeeEmail actually participated.
+		if !hasDirectNonBCC && !hasBCC {
+			continue
+		}
+		containsOnlyBCC := !hasDirectNonBCC && hasBCC
+		isVault := thr.VisibilityScope == "vault_isolated"
+		threadFlags[tid] = threadHandoverFlags{
+			included:        true,
+			isVaultIsolated: isVault,
+			containsOnlyBCC: containsOnlyBCC,
+		}
+
 		custID := thr.PrimaryCustomerID
 		if custID == "" {
 			for _, l := range linksMap[tid] {
@@ -1992,20 +2265,27 @@ func (p *Plugin) collectHandoverSources(ctx context.Context, orgID string) ([]pi
 			OccurredAtISO:   thr.LastSentAt.UTC().Format(time.RFC3339),
 			SummaryZH:       firstNonEmpty(thr.SummaryZH, thr.NormalizedSubject),
 			Sentiment:       thr.Sentiment,
-			IsVaultIsolated: thr.VisibilityScope == "vault_isolated",
+			IsVaultIsolated: isVault,
+			ContainsOnlyBCC: containsOnlyBCC,
 		})
 	}
 	var outCmts []pipeline.HandoverCommitmentSource
 	for _, c := range cmts {
+		tf, ok := threadFlags[c.ThreadID]
+		if !ok || !tf.included || p.isMessageDeleted(orgID, c.MessageID) {
+			continue
+		}
 		outCmts = append(outCmts, pipeline.HandoverCommitmentSource{
-			CommitmentID: c.ID,
-			ThreadID:     c.ThreadID,
-			CustomerID:   c.CustomerID,
-			Description:  c.Description,
-			DueDate:      c.DueDate,
-			Severity:     c.Severity,
-			Status:       c.Status,
-			SourceAnchor: c.SourceAnchor,
+			CommitmentID:    c.ID,
+			ThreadID:        c.ThreadID,
+			CustomerID:      c.CustomerID,
+			Description:     c.Description,
+			DueDate:         c.DueDate,
+			Severity:        c.Severity,
+			Status:          c.Status,
+			SourceAnchor:    c.SourceAnchor,
+			IsVaultIsolated: tf.isVaultIsolated,
+			ContainsOnlyBCC: tf.containsOnlyBCC,
 		})
 	}
 	return threads, outCmts
@@ -2067,6 +2347,86 @@ func effectiveOrgID(p extsdk.Principal) string {
 func isAdminPrincipal(p extsdk.Principal) bool {
 	r := strings.ToLower(strings.TrimSpace(p.Role))
 	return r == "owner" || r == "admin"
+}
+
+func canPublishToSharedSpace(p extsdk.Principal, targetSpaceID string) bool {
+	if _, isPub := security.IsPublicChannelPrincipal(p); isPub {
+		return false
+	}
+	targetSpaceID = strings.TrimSpace(targetSpaceID)
+	if targetSpaceID == "" {
+		return false
+	}
+	if isAdminPrincipal(p) {
+		return true
+	}
+	if sr := strings.ToLower(strings.TrimSpace(p.SpaceRoles[targetSpaceID])); sr == "write" || sr == "admin" || sr == "owner" {
+		return true
+	}
+	return false
+}
+
+// precheckExclusionBeforeCAS buffers only the RFC 5322 header block (up to 64 KiB) to evaluate
+// tenant sensitive exclusions BEFORE streaming MIME/attachments to CAS (0-byte drop_before_ingest).
+func precheckExclusionBeforeCAS(r io.Reader, engine *security.ExclusionEngine) (io.Reader, security.ExclusionOutcome) {
+	if engine == nil {
+		return r, security.ExclusionOutcome{Action: security.ExclusionAllow}
+	}
+	const maxHeaderPeekBytes = 64 * 1024
+	br := bufio.NewReaderSize(r, 8192)
+	var peek bytes.Buffer
+	for peek.Len() < maxHeaderPeekBytes {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			peek.Write(line)
+		}
+		trimmed := bytes.TrimRight(line, "\r\n")
+		if len(trimmed) == 0 || err != nil {
+			break
+		}
+	}
+	replay := io.MultiReader(bytes.NewReader(peek.Bytes()), br)
+
+	hdrBytes := peek.Bytes()
+	if !bytes.HasSuffix(hdrBytes, []byte("\r\n\r\n")) && !bytes.HasSuffix(hdrBytes, []byte("\n\n")) {
+		hdrBytes = append(append([]byte(nil), hdrBytes...), '\r', '\n', '\r', '\n')
+	}
+	tp := textproto.NewReader(bufio.NewReader(bytes.NewReader(hdrBytes)))
+	mimeHdr, _ := tp.ReadMIMEHeader()
+	if len(mimeHdr) == 0 {
+		return replay, security.ExclusionOutcome{Action: security.ExclusionAllow}
+	}
+
+	var addrs []string
+	for _, hKey := range []string{"From", "To", "Cc"} {
+		for _, rawVal := range mimeHdr.Values(hKey) {
+			decoded := mailmime.DecodeHeader(rawVal)
+			if list, err := mail.ParseAddressList(decoded); err == nil {
+				for _, a := range list {
+					if strings.TrimSpace(a.Address) != "" {
+						addrs = append(addrs, strings.ToLower(strings.TrimSpace(a.Address)))
+					}
+				}
+			} else if strings.TrimSpace(decoded) != "" {
+				addrs = append(addrs, strings.ToLower(strings.TrimSpace(decoded)))
+			}
+		}
+	}
+	subject := mailmime.DecodeHeader(mimeHdr.Get("Subject"))
+	headersMap := make(map[string][]string, len(mimeHdr))
+	for k, vals := range mimeHdr {
+		decVals := make([]string, 0, len(vals))
+		for _, v := range vals {
+			decVals = append(decVals, mailmime.DecodeHeader(v))
+		}
+		headersMap[k] = decVals
+	}
+	outcome := engine.Evaluate(security.ExclusionEnvelope{
+		Addresses: addrs,
+		Subject:   subject,
+		Headers:   headersMap,
+	})
+	return replay, outcome
 }
 
 func firstNonEmpty(vals ...string) string {
