@@ -1,0 +1,192 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "ext-mail-archive",
+  "slug": "ext-mail-archive",
+  "version": "0.1.0",
+  "name": {
+    "en": "Enterprise Mail Archive & Memory",
+    "zh-CN": "企业邮件档案与记忆引擎"
+  },
+  "description": {
+    "en": "High-throughput multi-source enterprise email archiver with streaming S3 CAS deduplication, PG17 isolated storage, wash-on-ingest semantic extraction, fail-closed ACLs, and Ontology binding.",
+    "zh-CN": "高吞吐多源企业邮件归档与记忆引擎：流式 S3 CAS 去重、PG17 独立隔离存储、三段式入库即洗、单存多权零信任权限与企业本体自动归集。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "unix_socket",
+    "healthcheck": "/healthz"
+  },
+  "storage": {
+    "pgIsolation": "app_schema",
+    "schemaName": "app_ext_mail_archive",
+    "migrationsDir": "./migrations"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "worm_policy": {
+        "type": "string",
+        "enum": [
+          "adaptive_dkim",
+          "full_worm",
+          "cas_stripped"
+        ],
+        "default": "adaptive_dkim",
+        "title": "Raw .eml Retention Policy",
+        "description": "Adaptive (default) retains full zstd .eml for DKIM-signed or compliance-matched mail while deduplicating attachments in S3 CAS."
+      },
+      "stage2_ai_mode": {
+        "type": "string",
+        "enum": [
+          "tiered_on_demand",
+          "lazy_only",
+          "all_business"
+        ],
+        "default": "tiered_on_demand",
+        "title": "Stage 2 AI Extraction Mode",
+        "description": "Controls LLM semantic extraction budget; tiered_on_demand extracts VIP/inquiry/risk/commercial attachment threads and defers long tail to lazy query."
+      },
+      "hot_window_days": {
+        "type": "integer",
+        "default": 30,
+        "minimum": 1,
+        "maximum": 365,
+        "title": "Hot Sync Window (Days)",
+        "description": "Recent days prioritized for sub-minute onboarding before background historical backfill."
+      },
+      "max_worker_concurrency": {
+        "type": "integer",
+        "default": 16,
+        "minimum": 2,
+        "maximum": 64,
+        "title": "Max Concurrent Sync Workers",
+        "description": "Upper bound of concurrent streaming ingest goroutines (<= 4 MiB RAM per worker)."
+      }
+    }
+  },
+  "provides": [
+    "cap.wire.ontology_provider/v1",
+    "space.lifecycle",
+    "http.invoke",
+    "http.assets",
+    "fdb.tool.provider"
+  ],
+  "declaredScopes": [
+    "mail:read",
+    "mail:write",
+    "mail:admin",
+    "mail:audit",
+    "space:read",
+    "space:write",
+    "blob:cas_read",
+    "blob:cas_write",
+    "blob:cas_gc"
+  ],
+  "events": {
+    "emits": [
+      "ext.ext-mail-archive.message.archived",
+      "ext.ext-mail-archive.inquiry.detected",
+      "ext.ext-mail-archive.commitment.extracted",
+      "ext.ext-mail-archive.risk.escalated",
+      "ext.ext-mail-archive.attachment.routed",
+      "ext.ext-mail-archive.approval_command.detected",
+      "ext.ext-mail-archive.security.injection_flagged",
+      "resource.upserted",
+      "resource.deleted"
+    ],
+    "subscribes": [
+      "ext.channel-email.message.sent",
+      "vfs.file.deleted"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "viewer",
+    "scopes": [
+      "space:read",
+      "space:write",
+      "blob:cas_read",
+      "blob:cas_write",
+      "blob:cas_gc"
+    ],
+    "egressDomains": [
+      "graph.microsoft.com",
+      "login.microsoftonline.com",
+      "gmail.googleapis.com",
+      "oauth2.googleapis.com",
+      "imap.gmail.com",
+      "outlook.office365.com",
+      "imap.exmail.qq.com",
+      "imap.qiye.aliyun.com",
+      "imaphz.qiye.163.com",
+      "imap.263.net"
+    ]
+  },
+  "uiSlots": [
+    {
+      "id": "mail-archive-nav",
+      "slot": "nav.workspace",
+      "title": {
+        "en": "Mail Archive",
+        "zh-CN": "客户邮件档案"
+      },
+      "icon": "mail",
+      "path": "/apps/ext-mail-archive",
+      "order": 38,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "id": "mail-archive-workspace",
+      "slot": "view.route",
+      "title": {
+        "en": "Enterprise Mail Archive",
+        "zh-CN": "客户邮件档案工作台"
+      },
+      "icon": "mail",
+      "path": "/apps/ext-mail-archive",
+      "entry": "/apps/ext-mail-archive/index.html",
+      "order": 38,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "summary_card",
+        "api_base": "/api/v1/ext/routes/ext-mail-archive",
+        "static_base": "/apps/ext-mail-archive"
+      }
+    },
+    {
+      "id": "mail-archive-resource-drawer",
+      "slot": "resource.drawer",
+      "title": {
+        "en": "Email Conversation",
+        "zh-CN": "邮件往来详情"
+      },
+      "icon": "mail",
+      "uri_pattern": "fdb://*/ext:ext-mail-archive/*/*",
+      "entry": "/apps/ext-mail-archive/index.html",
+      "order": 22,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "summary_card"
+      }
+    }
+  ]
+}
