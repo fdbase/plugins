@@ -1,0 +1,191 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-slides",
+  "slug": "ext-slides",
+  "version": "0.1.0",
+  "name": {
+    "en": "AI Slides Deck",
+    "zh-CN": "AI 声明式演示文稿"
+  },
+  "description": {
+    "en": "AI-native declarative card-flow presentation engine with bidirectional Markdown sync, fullscreen Presenter mode, pure-Go editable .pptx export, and zero-WebView mobile Tone IR.",
+    "zh-CN": "AI 原生声明式卡片流演示文稿引擎：支持 9 种语义版式、Markdown 双向同步、全屏放映模式、纯 Go 可编辑 .pptx 导出与移动端零 WebView Tone IR 渲染。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "unix_socket",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "default_theme": {
+        "type": "string",
+        "enum": [
+          "paper",
+          "obsidian",
+          "brand"
+        ],
+        "default": "paper",
+        "title": "Default Deck Theme",
+        "description": "Default presentation visual skin mapped onto Tone UI v1.3 semantic tokens."
+      },
+      "default_aspect_ratio": {
+        "type": "string",
+        "enum": [
+          "16:9",
+          "4:3"
+        ],
+        "default": "16:9",
+        "title": "Default Aspect Ratio",
+        "description": "Default slide canvas aspect ratio for newly created decks and PPTX exports."
+      },
+      "max_cards": {
+        "type": "integer",
+        "default": 100,
+        "minimum": 1,
+        "maximum": 200,
+        "title": "Max Cards Per Deck",
+        "description": "Upper limit on semantic slide cards allowed in a single presentation deck."
+      }
+    }
+  },
+  "provides": [
+    "cap.slides.deck/v1",
+    "fdb.tool.provider",
+    "http.invoke",
+    "http.assets"
+  ],
+  "tools": [
+    {
+      "name": "slides.create_deck",
+      "title": "Create Slides Deck",
+      "description": "Create a validated fdb.docir/v2 semantic card-flow deck from structured cards or Markdown frontmatter input.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "slides.patch_card",
+      "title": "Patch Slide Card",
+      "description": "Add, update, delete, or reorder an individual semantic slide card inside a deck without re-emitting the entire presentation.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "slides.convert_markdown",
+      "title": "Convert Deck Markdown",
+      "description": "Losslessly convert between .fdbslides.json (fdb.docir/v2 DeckPayload) and --- paginated Markdown with YAML frontmatter.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "slides.export_pptx",
+      "title": "Export Editable PPTX",
+      "description": "Export a semantic card-flow deck into a standards-compliant editable OOXML .pptx presentation using pure Go with zero external dependencies.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "slides.render_tone_ir",
+      "title": "Render Mobile Tone IR",
+      "description": "Compile a presentation deck into FDBase L1 Tone IR (tone.blocks/v1) declarative blocks for zero-WebView native mobile reading.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    }
+  ],
+  "declaredScopes": [
+    "space:read",
+    "space:write"
+  ],
+  "permissions": {
+    "requiredRole": "viewer",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": []
+  },
+  "uiSlots": [
+    {
+      "id": "slides-preview-tab",
+      "slot": "space.previewTab",
+      "title": {
+        "en": "Slides Studio",
+        "zh-CN": "卡片流演示"
+      },
+      "icon": "presentation",
+      "uri_pattern": "fdb://*/vfs/file/*",
+      "entry": "/apps/ext-slides/index.html",
+      "order": 20,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "file_match": {
+          "extensions": [
+            ".fdbslides.json",
+            ".slides.md"
+          ],
+          "max_bytes": 4194304
+        },
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "tone_ir",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-slides/mobile-view",
+        "api_base": "/api/v1/ext/routes/ext-slides",
+        "static_base": "/apps/ext-slides",
+        "modes": [
+          "view",
+          "edit"
+        ]
+      }
+    },
+    {
+      "id": "slides-workspace-route",
+      "slot": "view.route",
+      "title": {
+        "en": "Slides Studio",
+        "zh-CN": "演示文稿工坊"
+      },
+      "icon": "presentation",
+      "path": "/apps/ext-slides",
+      "entry": "/apps/ext-slides/index.html",
+      "order": 38,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "tone_ir",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-slides/mobile-view",
+        "api_base": "/api/v1/ext/routes/ext-slides",
+        "static_base": "/apps/ext-slides"
+      }
+    }
+  ]
+}
