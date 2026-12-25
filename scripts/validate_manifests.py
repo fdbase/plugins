@@ -183,7 +183,7 @@ def validate_manifest(path: pathlib.Path) -> list[str]:
 
 def scan_hygiene() -> list[str]:
     errs: list[str] = []
-    skip_dirs = {".git", "dist", "bin"}
+    skip_dirs = {".git", "dist", "bin", "node_modules"}
     self_path = pathlib.Path(__file__).resolve()
     for p in sorted(REPO_ROOT.rglob("*")):
         if any(part in skip_dirs for part in p.parts) or not p.is_file():
