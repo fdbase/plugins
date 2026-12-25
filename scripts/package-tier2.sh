@@ -26,7 +26,8 @@ Usage: $(basename "$0") [options]
                         ext-pm, ext-conn-github, ext-conn-linear,
                         ext-conn-jira, ext-conn-feishu-project,
                         ext-external-portal, ext-matrix-extractor,
-                        ext-ambient-capture, ext-atomic-handover, ext-ceo-cockpit
+                        ext-ambient-capture, ext-atomic-handover, ext-ceo-cockpit,
+                        ext-local-asr
   --targets <csv>       OS/Arch targets (default: linux/amd64,linux/arm64,darwin/arm64)
   --version <semver>    Package version without leading v (default: 0.9.0)
   --out-dir <path>      Output directory (default: ./dist)
@@ -72,6 +73,7 @@ ALL_PLUGINS=(
   "ext-ambient-capture"
   "ext-atomic-handover"
   "ext-ceo-cockpit"
+  "ext-local-asr"
 )
 
 if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
@@ -210,6 +212,28 @@ for target in "${TARGET_LIST[@]}"; do
         bin_path="$(build_binary_once "./${slug}" "${slug}" "${os}" "${arch}")"
         cp "${bin_path}" "${stage}/sidecar/bin/${slug}"
         cp "${REPO_ROOT}/${slug}/fdbase-extension.json" "${stage}/fdbase-extension.json"
+        ;;
+      ext-local-asr)
+        mkdir -p "${stage}/sidecar/python/ext_local_asr"
+        cp "${REPO_ROOT}/${slug}/pyproject.toml" "${stage}/sidecar/python/pyproject.toml"
+        for py_file in "${REPO_ROOT}/${slug}/ext_local_asr"/*.py; do
+          if [[ -f "${py_file}" ]]; then
+            cp "${py_file}" "${stage}/sidecar/python/ext_local_asr/$(basename "${py_file}")"
+          fi
+        done
+        cat > "${stage}/sidecar/bin/${slug}" <<'EOF'
+#!/usr/bin/env sh
+set -eu
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+PY_DIR="${SCRIPT_DIR}/../python"
+export PYTHONPATH="${PY_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+exec "${PYTHON:-python3}" -m ext_local_asr "$@"
+EOF
+        chmod 0755 "${stage}/sidecar/bin/${slug}"
+        cp "${REPO_ROOT}/${slug}/fdbase-extension.json" "${stage}/fdbase-extension.json"
+        if [[ -f "${REPO_ROOT}/${slug}/Dockerfile" ]]; then
+          cp "${REPO_ROOT}/${slug}/Dockerfile" "${stage}/Dockerfile"
+        fi
         ;;
       *)
         echo "ERROR: unsupported plugin slug '${slug}'" >&2
