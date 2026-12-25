@@ -81,10 +81,11 @@ func effectiveCursorLookbackMs(cfg map[string]any) int64 {
 // antiLoopCache tracks recently written (record_id, fields_sha256) tuples with a 30s TTL
 // to prevent bidirectional sync infinite loops.
 type antiLoopCache struct {
-	mu      sync.Mutex
-	ttl     time.Duration
-	nowFn   func() time.Time
-	entries map[string]time.Time
+	mu       sync.Mutex
+	ttl      time.Duration
+	nowFn    func() time.Time
+	entries  map[string]time.Time
+	onChange func()
 }
 
 func newAntiLoopCache(ttl time.Duration, nowFn func() time.Time) *antiLoopCache {
@@ -101,12 +102,18 @@ func newAntiLoopCache(ttl time.Duration, nowFn func() time.Time) *antiLoopCache 
 	}
 }
 
+func (a *antiLoopCache) SetOnChange(fn func()) {
+	a.mu.Lock()
+	a.onChange = fn
+	a.mu.Unlock()
+}
+
 func antiLoopKey(recordID, fieldsHash string) string {
 	return strings.TrimSpace(recordID) + "\x00" + strings.TrimSpace(fieldsHash)
 }
 
-// Record registers a freshly written (record_id, fields_sha256) pair for TTL suppression.
-func (a *antiLoopCache) Record(recordID, fieldsHash string) {
+// RecordNoFlush registers a freshly written (record_id, fields_sha256) pair without triggering persistence.
+func (a *antiLoopCache) RecordNoFlush(recordID, fieldsHash string) {
 	if strings.TrimSpace(recordID) == "" || strings.TrimSpace(fieldsHash) == "" {
 		return
 	}
@@ -124,6 +131,58 @@ func (a *antiLoopCache) Record(recordID, fieldsHash string) {
 		}
 	}
 	a.entries[antiLoopKey(recordID, fieldsHash)] = now.Add(a.ttl)
+}
+
+// Record registers a freshly written (record_id, fields_sha256) pair for TTL suppression
+// and triggers atomic persistence if configured.
+func (a *antiLoopCache) Record(recordID, fieldsHash string) {
+	if strings.TrimSpace(recordID) == "" || strings.TrimSpace(fieldsHash) == "" {
+		return
+	}
+	a.RecordNoFlush(recordID, fieldsHash)
+	a.mu.Lock()
+	cb := a.onChange
+	a.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
+// Snapshot prunes expired entries as of now and returns a fresh map copy for persistence.
+func (a *antiLoopCache) Snapshot(now time.Time) map[string]time.Time {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make(map[string]time.Time, len(a.entries))
+	for k, exp := range a.entries {
+		if !now.Before(exp) {
+			delete(a.entries, k)
+			continue
+		}
+		out[k] = exp
+	}
+	return out
+}
+
+// LoadEntries hydrates unexpired entries from a persisted snapshot and returns how many were pruned.
+func (a *antiLoopCache) LoadEntries(entries map[string]time.Time, now time.Time) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.entries == nil {
+		a.entries = make(map[string]time.Time)
+	}
+	dropped := 0
+	for k, exp := range entries {
+		if strings.TrimSpace(k) == "" || !now.Before(exp) {
+			dropped++
+			continue
+		}
+		if len(a.entries) >= maxAntiLoopEntries {
+			dropped++
+			continue
+		}
+		a.entries[k] = exp
+	}
+	return dropped
 }
 
 // IsSuppressed returns true when (record_id, fields_sha256) was written by FDBase within TTL.

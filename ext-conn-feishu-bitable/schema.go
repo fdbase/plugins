@@ -118,6 +118,7 @@ type DiscoverSchemaResponse struct {
 	SourceSystem string                  `json:"source_system"`
 	SourceAppID  string                  `json:"source_app_id,omitempty"`
 	Tables       []TableSchemaDescriptor `json:"tables"`
+	ShadowStats  *ShadowStats            `json:"shadow_stats,omitempty"`
 	DiscoveredAt time.Time               `json:"discovered_at,omitempty"`
 }
 
@@ -765,7 +766,13 @@ func (c *Connector) discoverSchema(ctx context.Context, req DiscoverSchemaReques
 		targetTables = listed
 	}
 
+	normOpts := NormalizeFieldOptions{
+		UserIdentityMap: extractStringMapFromConfig(req.Config, "user_identity_map"),
+		LinkRecordMap:   extractStringMapFromConfig(req.Config, "link_record_map"),
+	}
+
 	descriptors := make([]TableSchemaDescriptor, 0, len(targetTables))
+	statsList := make([]ShadowStats, 0, len(targetTables))
 	for _, tbl := range targetTables {
 		rawFields, fErr := c.fetchBitableFields(ctx, baseURL, token, appToken, tbl.TableID, secretVals...)
 		if fErr != nil {
@@ -788,6 +795,10 @@ func (c *Connector) discoverSchema(ctx context.Context, req DiscoverSchemaReques
 		if tblName == "" {
 			tblName = tbl.TableID
 		}
+		// Collect lightweight shadow_stats; degrade gracefully to schema-derived counts if records/search is unavailable.
+		tblStats, _ := c.collectTableShadowStats(ctx, baseURL, token, appToken, tbl.TableID, fields, defaultReconcileSampleLimit, normOpts, secretVals...)
+		statsList = append(statsList, tblStats)
+
 		descriptors = append(descriptors, TableSchemaDescriptor{
 			SourceTable:     tbl.TableID,
 			SourceAppID:     appToken,
@@ -796,18 +807,21 @@ func (c *Connector) discoverSchema(ctx context.Context, req DiscoverSchemaReques
 			CursorField:     cursorField,
 			Fields:          fields,
 			Metadata: map[string]any{
-				"app_token": appToken,
-				"table_id":  tbl.TableID,
-				"revision":  tbl.Revision,
+				"app_token":    appToken,
+				"table_id":     tbl.TableID,
+				"revision":     tbl.Revision,
+				"shadow_stats": tblStats,
 			},
 		})
 	}
 
+	now := c.now().UTC()
 	return &DiscoverSchemaResponse{
 		SourceSystem: sourceSystemFeishuBitable,
 		SourceAppID:  appToken,
 		Tables:       descriptors,
-		DiscoveredAt: c.now().UTC(),
+		ShadowStats:  aggregateShadowStats(appToken, statsList, now),
+		DiscoveredAt: now,
 	}, nil
 }
 
@@ -824,13 +838,14 @@ func (c *Connector) handleDiscoverSchemaRPC(ctx context.Context, params json.Raw
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: "invalid connector.discover_schema request: " + scrubSecrets(err.Error())}
 		}
 	}
+	secretVals := collectSecretValues(mergeSecretsFromConfig(req.Config, req.Secrets))
 	out, err := c.discoverSchema(ctx, req)
 	if err != nil {
-		return nil, &wireclient.RPCError{Code: wireclient.CodeInternalError, Message: scrubSecrets(err.Error())}
+		return nil, &wireclient.RPCError{Code: wireclient.CodeInternalError, Message: scrubSecrets(err.Error(), secretVals...)}
 	}
 	raw, err := json.Marshal(out)
 	if err != nil {
-		return nil, &wireclient.RPCError{Code: wireclient.CodeInternalError, Message: err.Error()}
+		return nil, &wireclient.RPCError{Code: wireclient.CodeInternalError, Message: scrubSecrets(err.Error(), secretVals...)}
 	}
 	return raw, nil
 }

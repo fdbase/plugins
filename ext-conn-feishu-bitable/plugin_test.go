@@ -82,6 +82,7 @@ func TestFeishuBitable_ManifestCompliance_AndToolRegistration(t *testing.T) {
 		extsdk.ToolConnectorSyncDelta,
 		extsdk.ToolConnectorResolveACL,
 		MethodConnectorDiscoverSchema,
+		MethodConnectorReconcileStats,
 		wireclient.MethodConnectorSyncBatch,
 		wireclient.MethodConnectorWriteback,
 		wireclient.MethodConnectorIngestWebhook,
