@@ -1059,11 +1059,7 @@ func (p *Plugin) handleCollabStatusHTTP(q url.Values) wireclient.HTTPInvokeResul
 }
 
 func (p *Plugin) handleCollabFrameHTTP(ctx context.Context, req wireclient.HTTPInvokeParams, q url.Values) wireclient.HTTPInvokeResult {
-	role := collabRoleFromPrincipal(req.Principal)
-	// Enforce intersection with host-verified X-FDBase-Collab-Role header (never escalate viewer -> editor).
-	if hdrRole := strings.ToLower(strings.TrimSpace(headerGetFold(req.Headers, "X-FDBase-Collab-Role"))); hdrRole == string(CollabRoleViewer) {
-		role = CollabRoleViewer
-	}
+	role := intersectCollabRole(collabRoleFromPrincipal(req.Principal), headerGetFold(req.Headers, "X-FDBase-Collab-Role"))
 	userID := firstNonEmpty(headerGetFold(req.Headers, "X-FDBase-Collab-User-ID"), req.Principal.UserID, "anonymous")
 	hdrRoomID := strings.TrimSpace(headerGetFold(req.Headers, "X-FDBase-Collab-Room-ID"))
 	hdrTicketID := strings.TrimSpace(headerGetFold(req.Headers, "X-FDBase-Collab-Ticket-ID"))
@@ -1417,6 +1413,20 @@ func collabRoleFromPrincipal(pr extsdk.Principal) CollabRole {
 	return CollabRoleViewer
 }
 
+// intersectCollabRole enforces strict downgrade-only intersection between the resolved Principal role
+// and the host-verified X-FDBase-Collab-Role header: viewer can downgrade editor -> viewer,
+// and an editor header can NEVER escalate a viewer Principal.
+func intersectCollabRole(base CollabRole, hdrRole string) CollabRole {
+	if base != CollabRoleEditor {
+		return CollabRoleViewer
+	}
+	r := strings.ToLower(strings.TrimSpace(hdrRole))
+	if r != "" && r != string(CollabRoleEditor) {
+		return CollabRoleViewer
+	}
+	return CollabRoleEditor
+}
+
 func collabErrToHTTP(err error) wireclient.HTTPInvokeResult {
 	switch {
 	case errors.Is(err, ErrViewerWriteForbidden):
@@ -1472,9 +1482,19 @@ func headerGetFold(hdrs map[string]string, key string) string {
 
 // StandaloneHandler returns a standard net/http.Handler for optional local preview (-standalone-addr).
 // It serves embedded UI assets, REST endpoints, and direct WebSocket realtime collaboration (/collab/ws).
+// Without headers or downgrade query parameters it defaults to standalone/editor for local preview convenience,
+// while honoring explicit downgrade parameters (?role=viewer, ?user_id=...) and X-FDBase-Collab-* headers.
 func (p *Plugin) StandaloneHandler() http.Handler {
 	return p.HTTPHandlerWithPrincipal(func(r *http.Request) (extsdk.Principal, error) {
-		return extsdk.Principal{UserID: "standalone", Role: extsdk.RoleAdmin}, nil
+		pr := extsdk.Principal{UserID: "standalone", Role: extsdk.RoleAdmin}
+		q := r.URL.Query()
+		if uid := strings.TrimSpace(q.Get("user_id")); uid != "" {
+			pr.UserID = uid
+		}
+		if strings.EqualFold(strings.TrimSpace(q.Get("role")), string(CollabRoleViewer)) {
+			pr.Role = extsdk.RoleViewer
+		}
+		return pr, nil
 	})
 }
 
@@ -1491,14 +1511,27 @@ func (p *Plugin) HTTPHandlerWithPrincipal(resolve func(*http.Request) (extsdk.Pr
 		cleanWSPath := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/ext/routes/ext-doc"), "/")
 		if r.Method == http.MethodGet && cleanWSPath == "/collab/ws" {
 			q := r.URL.Query()
-			roomID := firstNonEmpty(q.Get("room"), q.Get("room_id"), q.Get("doc_id"), "default")
+			role := intersectCollabRole(collabRoleFromPrincipal(pr), r.Header.Get("X-FDBase-Collab-Role"))
+
+			hdrRoomID := strings.TrimSpace(r.Header.Get("X-FDBase-Collab-Room-ID"))
+			queryRoomID := firstNonEmpty(q.Get("room"), q.Get("room_id"))
+			if hdrRoomID != "" && queryRoomID != "" && queryRoomID != hdrRoomID {
+				http.Error(w, "collab room mismatch", http.StatusForbidden)
+				return
+			}
+			roomID := firstNonEmpty(hdrRoomID, queryRoomID, q.Get("doc_id"), "default")
+
+			userID := firstNonEmpty(r.Header.Get("X-FDBase-Collab-User-ID"), pr.UserID, "anonymous")
+			clientID := firstNonEmpty(q.Get("client_id"), r.Header.Get("X-FDBase-Collab-Ticket-ID"))
+			displayName := firstNonEmpty(r.Header.Get("X-FDBase-Collab-Display-Name"), q.Get("display_name"), userID)
+
 			p.collab.ServeWS(w, r, JoinParams{
 				RoomID:      roomID,
 				DocID:       strings.TrimSpace(q.Get("doc_id")),
-				ClientID:    strings.TrimSpace(q.Get("client_id")),
-				UserID:      firstNonEmpty(pr.UserID, "anonymous"),
-				DisplayName: firstNonEmpty(q.Get("display_name"), pr.UserID),
-				Role:        collabRoleFromPrincipal(pr),
+				ClientID:    clientID,
+				UserID:      userID,
+				DisplayName: displayName,
+				Role:        role,
 			})
 			return
 		}
