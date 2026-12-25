@@ -2,6 +2,7 @@
 // Mirrors Go ext-doc/blocks.go and open-office-kit fdb.docir/v2 contract.
 
 const DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const FRAC_MIN_SENTINEL = "A" + "0".repeat(26);
 const ANCHOR_SUFFIX_RE = /\s+<!--\s*#([A-Za-z0-9][A-Za-z0-9_.-]{0,127})\s*-->$/;
 const DIRECTIVE_OPEN_RE = /^(:{3,})([a-z][a-z0-9_-]*)(?:\{([^}]*)\})?\s*$/;
 const DIRECTIVE_CLOSE_RE = /^(:{3,})\s*$/;
@@ -15,30 +16,75 @@ export function genBlockId(prefix = "blk") {
   return `${prefix}_${uidSeq++}_${rnd}`;
 }
 
-export function generateKeyBetween(a, b) {
-  if (!a && !b) return "a0";
-  if (!a) return decrementSimple(b);
-  if (!b) return incrementSimple(a);
-  if (a >= b) return `${a}V`;
-  const ia = a.slice(0, intLen(a[0]));
-  const ib = b.slice(0, intLen(b[0]));
-  if (ia === ib) return ia + midpoint(a.slice(ia.length), b.slice(ib.length));
-  const next = incrementSimple(ia);
-  if (next < ib) return next;
-  return ia + midpoint(a.slice(ia.length), "");
-}
-
 function intLen(ch) {
   const c = ch.charCodeAt(0);
   if (c >= 97 && c <= 122) return c - 97 + 2;
   if (c >= 65 && c <= 90) return 90 - c + 2;
-  return 2;
+  throw new Error(`fracidx: invalid integer prefix "${ch}"`);
 }
 
-function incrementSimple(key) {
+export function validateFracKey(key) {
+  if (typeof key !== "string" || key.length < 2) {
+    throw new Error(`fracidx: key "${key}" is too short`);
+  }
   const len = intLen(key[0]);
-  const head = key[0];
-  const digs = key.slice(1, len).split("");
+  if (key.length < len) {
+    throw new Error(`fracidx: key "${key}" shorter than integer prefix length ${len}`);
+  }
+  for (let i = 1; i < key.length; i++) {
+    if (DIGITS.indexOf(key[i]) < 0) {
+      throw new Error(`fracidx: invalid Base62 digit "${key[i]}"`);
+    }
+  }
+  if (key === FRAC_MIN_SENTINEL) {
+    throw new Error("fracidx: minimum sentinel key is reserved");
+  }
+  const frac = key.slice(len);
+  if (frac.length > 0 && frac[frac.length - 1] === "0") {
+    throw new Error(`fracidx: key "${key}" has non-canonical trailing '0'`);
+  }
+}
+
+export function generateKeyBetween(a, b) {
+  let ia = "";
+  let fa = "";
+  let ib = "";
+  let fb = "";
+  if (a) {
+    validateFracKey(a);
+    const la = intLen(a[0]);
+    ia = a.slice(0, la);
+    fa = a.slice(la);
+  }
+  if (b) {
+    validateFracKey(b);
+    const lb = intLen(b[0]);
+    ib = b.slice(0, lb);
+    fb = b.slice(lb);
+  }
+  if (a && b && a >= b) {
+    throw new Error(`fracidx: lower bound "${a}" must be strictly less than upper bound "${b}"`);
+  }
+  if (!a && !b) return "a0";
+  if (!a) {
+    if (ib === FRAC_MIN_SENTINEL) return ib + midpoint("", fb);
+    if (fb) return ib;
+    const prev = decrementSimple(ib);
+    return prev || FRAC_MIN_SENTINEL + midpoint("", fb);
+  }
+  if (!b) {
+    const next = incrementSimple(ia);
+    return next || ia + midpoint(fa, "");
+  }
+  if (ia === ib) return ia + midpoint(fa, fb);
+  const next = incrementSimple(ia);
+  if (next && next < ib) return next;
+  return ia + midpoint(fa, "");
+}
+
+function incrementSimple(intPart) {
+  const head = intPart[0];
+  const digs = intPart.slice(1).split("");
   let carry = true;
   for (let i = digs.length - 1; i >= 0 && carry; i--) {
     const idx = DIGITS.indexOf(digs[i]) + 1;
@@ -50,15 +96,14 @@ function incrementSimple(key) {
   }
   if (!carry) return head + digs.join("");
   if (head === "Z") return "a0";
+  if (head === "z") return "";
   const nextHead = String.fromCharCode(head.charCodeAt(0) + 1);
-  return nextHead > "Z" ? nextHead + "0".repeat(digs.length + 1) : nextHead + "0".repeat(Math.max(1, digs.length - 1));
+  return nextHead > "Z" ? nextHead + "0".repeat(digs.length + 1) : nextHead + "0".repeat(digs.length - 1);
 }
 
-function decrementSimple(key) {
-  const len = intLen(key[0]);
-  if (key.length > len) return key.slice(0, len);
-  const head = key[0];
-  const digs = key.slice(1, len).split("");
+function decrementSimple(intPart) {
+  const head = intPart[0];
+  const digs = intPart.slice(1).split("");
   let borrow = true;
   for (let i = digs.length - 1; i >= 0 && borrow; i--) {
     const idx = DIGITS.indexOf(digs[i]) - 1;
@@ -68,10 +113,14 @@ function decrementSimple(key) {
       borrow = false;
     }
   }
-  if (!borrow) return head + digs.join("");
+  if (!borrow) {
+    const res = head + digs.join("");
+    return res === FRAC_MIN_SENTINEL ? "" : res;
+  }
   if (head === "a") return "Zz";
+  if (head === "A") return "";
   const prevHead = String.fromCharCode(head.charCodeAt(0) - 1);
-  return prevHead < "a" ? prevHead + "z".repeat(digs.length + 1) : prevHead + "z".repeat(Math.max(1, digs.length - 1));
+  return prevHead < "a" ? prevHead + "z".repeat(digs.length + 1) : prevHead + "z".repeat(digs.length - 1);
 }
 
 function midpoint(a, b) {
@@ -157,7 +206,7 @@ export function parseFdbDocMarkdown(input) {
   const lines = normalized.split("\n");
   if (lines.length && lines[lines.length - 1] === "") lines.pop();
 
-  const meta = { doc_id: "", title: "", language: "zh-CN", hasFrontmatter: false };
+  const meta = { doc_id: "", title: "", language: "", hasFrontmatter: false };
   let idx = 0;
   if (lines.length >= 2 && lines[0].trim() === "---") {
     let endIdx = -1;
@@ -187,9 +236,9 @@ export function parseFdbDocMarkdown(input) {
   assignSortKeys(blocks);
   return {
     schema: "fdb.docir/v2",
-    doc_id: meta.doc_id || "doc_local",
-    title: meta.title || findFirstHeading(blocks) || "Untitled Document",
-    language: meta.language || "zh-CN",
+    doc_id: meta.doc_id,
+    title: meta.title,
+    language: meta.language,
     hasFrontmatter: meta.hasFrontmatter,
     version: 1,
     blocks,
@@ -452,7 +501,7 @@ function parseLines(lines, nextId) {
 
 export function serializeFdbDocMarkdown(doc) {
   const parts = [];
-  if (doc.hasFrontmatter || doc.doc_id || doc.title) {
+  if (doc.hasFrontmatter) {
     const fm = ["---", "fdb_schema: fdb.docir/v2"];
     if (doc.doc_id) fm.push(`doc_id: ${doc.doc_id}`);
     if (doc.title) fm.push(`title: ${doc.title}`);
@@ -462,7 +511,7 @@ export function serializeFdbDocMarkdown(doc) {
   }
   const body = serializeBlocks(doc.blocks || []);
   if (body) parts.push(body);
-  return parts.join("\n\n") + "\n";
+  return parts.length ? parts.join("\n\n") + "\n" : "";
 }
 
 function anchorSuffix(b) {
