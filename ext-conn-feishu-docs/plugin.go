@@ -532,7 +532,7 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			contentMD, fErr := c.fetchDocMarkdown(fetchCtx, baseURL, token, docID, secretVals...)
+			renderRes, fErr := c.fetchDocContent(fetchCtx, baseURL, token, docID, in.SpaceSlug, secretVals...)
 			if fErr != nil {
 				errOnce.Do(func() { firstErr = fErr; cancelFetch() })
 				return
@@ -544,6 +544,7 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 			}
 
 			var attachments []extsdk.ConnectorAttachmentRef
+			seenAttURL := make(map[string]struct{})
 			for _, mf := range node.MediaFiles {
 				streamURL := strings.TrimSpace(mf.StreamURL)
 				if streamURL == "" && mf.FileToken != "" {
@@ -553,6 +554,10 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 				if !ok {
 					continue
 				}
+				if _, dup := seenAttURL[cleanURL]; dup {
+					continue
+				}
+				seenAttURL[cleanURL] = struct{}{}
 				sizeBytes := mf.SizeBytes
 				if sizeBytes < 0 {
 					sizeBytes = 0
@@ -563,6 +568,13 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 					MimeType:  mf.MimeType,
 					SizeBytes: sizeBytes,
 				})
+			}
+			for _, att := range renderRes.Attachments {
+				if _, dup := seenAttURL[att.StreamURL]; dup {
+					continue
+				}
+				seenAttURL[att.StreamURL] = struct{}{}
+				attachments = append(attachments, att)
 			}
 
 			relPath := strings.TrimSpace(node.RelPath)
@@ -580,22 +592,37 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 				updatedAt = parsed
 			}
 
+			meta := map[string]any{
+				"node_token": node.NodeToken,
+				"obj_type":   node.ObjType,
+				"source":     "feishu_wiki",
+			}
+			if renderRes.Fallback != "" {
+				meta["fallback"] = renderRes.Fallback
+				meta["render_mode"] = renderRes.Fallback
+			} else {
+				meta["render_mode"] = "blocks"
+				meta["block_count"] = renderRes.BlockCount
+				if renderRes.Truncated {
+					meta["truncated"] = true
+				}
+				if len(renderRes.Assets) > 0 {
+					meta["assets"] = renderRes.Assets
+				}
+			}
+
 			results[i] = extsdk.ExternalDocDelta{
 				ExternalID:      docID,
 				ExternalRev:     node.Rev,
 				Title:           node.Title,
 				RelPath:         relPath,
 				ExternalURL:     extURL,
-				ContentMarkdown: contentMD,
+				ContentMarkdown: renderRes.Markdown,
 				MimeType:        "text/markdown",
 				Attachments:     attachments,
 				ACLPrincipals:   aclPrincipals,
-				Metadata: map[string]any{
-					"node_token": node.NodeToken,
-					"obj_type":   node.ObjType,
-					"source":     "feishu_wiki",
-				},
-				UpdatedAt: updatedAt,
+				Metadata:        meta,
+				UpdatedAt:       updatedAt,
 			}
 		}(idx, an.node, an.docID)
 	}
@@ -608,6 +635,98 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 	}
 	out.Items = results
 	return out, nil
+}
+
+var errFeishuBlocksUnsupported = errors.New("feishu docx blocks unsupported")
+
+type feishuHTTPStatusError struct {
+	StatusCode int
+}
+
+func (e *feishuHTTPStatusError) Error() string {
+	return fmt.Sprintf("feishu openapi HTTP %d", e.StatusCode)
+}
+
+func isFeishuBlocksFallbackHTTP(status int) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound,
+		http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Connector) fetchDocContent(ctx context.Context, baseURL, token, docID, spaceSlug string, secrets ...string) (feishuRenderResult, error) {
+	blocks, truncated, err := c.fetchDocBlocks(ctx, baseURL, token, docID, secrets...)
+	if err == nil && len(blocks) > 0 {
+		res := renderFeishuBlocks(blocks, spaceSlug, baseURL, c.cfg.AllowCustomBase, c.manifest.Permissions.EgressDomains)
+		res.Truncated = truncated
+		return res, nil
+	}
+	if err != nil && !errors.Is(err, errFeishuBlocksUnsupported) {
+		return feishuRenderResult{}, err
+	}
+	rawMD, rawErr := c.fetchDocMarkdown(ctx, baseURL, token, docID, secrets...)
+	if rawErr != nil {
+		return feishuRenderResult{}, rawErr
+	}
+	return feishuRenderResult{
+		Markdown: rawMD,
+		Fallback: "raw_content",
+	}, nil
+}
+
+func (c *Connector) fetchDocBlocks(ctx context.Context, baseURL, token, docID string, secrets ...string) ([]feishuDocBlock, bool, error) {
+	var all []feishuDocBlock
+	pageToken := ""
+	truncated := false
+
+	for page := 0; page < maxFeishuBlockPages; page++ {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		q := url.Values{}
+		q.Set("page_size", strconv.Itoa(feishuBlocksPageSize))
+		if pageToken != "" {
+			q.Set("page_token", pageToken)
+		}
+		u := fmt.Sprintf("%s/open-apis/docx/v1/documents/%s/blocks?%s", baseURL, url.PathEscape(docID), q.Encode())
+		var resp struct {
+			Code int    `json:"code"`
+			Msg  string `json:"msg"`
+			Data struct {
+				Items     []feishuDocBlock `json:"items"`
+				PageToken string           `json:"page_token"`
+				HasMore   bool             `json:"has_more"`
+			} `json:"data"`
+		}
+		if err := c.getJSON(ctx, u, token, &resp, secrets...); err != nil {
+			var statusErr *feishuHTTPStatusError
+			if errors.As(err, &statusErr) && isFeishuBlocksFallbackHTTP(statusErr.StatusCode) {
+				return nil, false, errFeishuBlocksUnsupported
+			}
+			return nil, false, err
+		}
+		if resp.Code != 0 {
+			// Tenant permission missing for docx blocks or legacy doc format: allow graceful fallback to /raw_content.
+			return nil, false, fmt.Errorf("%w (code=%d: %s)", errFeishuBlocksUnsupported, resp.Code, scrubSecrets(resp.Msg, secrets...))
+		}
+		for _, item := range resp.Data.Items {
+			if len(all) >= maxFeishuBlocksPerDoc {
+				truncated = true
+				return all, truncated, nil
+			}
+			all = append(all, item)
+		}
+		nextTok := strings.TrimSpace(resp.Data.PageToken)
+		if !resp.Data.HasMore || nextTok == "" || nextTok == pageToken {
+			return all, truncated, nil
+		}
+		pageToken = nextTok
+	}
+	truncated = true
+	return all, truncated, nil
 }
 
 func (c *Connector) fetchDocMarkdown(ctx context.Context, baseURL, token, docID string, secrets ...string) (string, error) {
@@ -761,7 +880,7 @@ func (c *Connector) getJSON(ctx context.Context, targetURL, bearerToken string, 
 		return errors.New(scrubSecrets(err.Error(), allSecrets...))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("feishu openapi HTTP %d", resp.StatusCode)
+		return &feishuHTTPStatusError{StatusCode: resp.StatusCode}
 	}
 	if err := json.Unmarshal(raw, dst); err != nil {
 		return fmt.Errorf("decode feishu openapi response: %s", scrubSecrets(err.Error(), allSecrets...))

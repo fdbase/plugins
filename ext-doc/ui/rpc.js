@@ -1,12 +1,83 @@
 // FDBase L2 Sandboxed iframe MessageChannel RPC client for ext-doc.
 // Strictly offline & sandbox-safe: zero direct network calls, zero cookie access;
-// 100% routed via host MessageChannel api_proxy and open_resource_drawer,
-// with graceful fallback to standalone offline preview outside FDBase.
+// 100% routed via host MessageChannel (api_proxy, open_resource_drawer, collab_channel),
+// with graceful fallback to Mode A snapshot sync or standalone offline preview.
 
 const RPC_CHANNEL = "fdbase.shell.rpc";
 const RPC_INIT_TYPE = "fdbase:rpc-init";
 const RPC_THEME_EVENT = "theme_state_changed";
 const API_PREFIX = "/api/v1/ext/routes/ext-doc";
+
+export const Y_MSG_SYNC = 0;
+export const Y_MSG_AWARENESS = 1;
+export const Y_MSG_AUTH = 2;
+export const Y_SYNC_STEP1 = 0;
+export const Y_SYNC_STEP2 = 1;
+export const Y_SYNC_UPDATE = 2;
+
+export function encodeVarUint(val) {
+  const out = [];
+  let v = val >>> 0;
+  while (v >= 0x80) {
+    out.push((v & 0x7f) | 0x80);
+    v >>>= 7;
+  }
+  out.push(v);
+  return out;
+}
+
+export function decodeVarUint(bytes, offset = 0) {
+  let val = 0;
+  let shift = 0;
+  for (let i = offset; i < bytes.length && i < offset + 5; i++) {
+    const b = bytes[i];
+    val |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return { value: val >>> 0, next: i + 1 };
+    shift += 7;
+  }
+  return null;
+}
+
+export function encodeYFrame(msgType, syncSub, payloadBytes) {
+  const head = encodeVarUint(msgType);
+  if (syncSub !== null && syncSub !== undefined) {
+    head.push(...encodeVarUint(syncSub));
+  }
+  const body = payloadBytes instanceof Uint8Array ? payloadBytes : new Uint8Array(0);
+  const out = new Uint8Array(head.length + body.length);
+  out.set(head, 0);
+  out.set(body, head.length);
+  return out;
+}
+
+export function decodeYFrame(bytes) {
+  if (!(bytes instanceof Uint8Array) || !bytes.length) return null;
+  const first = decodeVarUint(bytes, 0);
+  if (!first) return null;
+  const msgType = first.value;
+  let offset = first.next;
+  let syncSub = null;
+  if (msgType === Y_MSG_SYNC) {
+    const second = decodeVarUint(bytes, offset);
+    if (!second) return null;
+    syncSub = second.value;
+    offset = second.next;
+  }
+  return { msgType, syncSub, payload: bytes.subarray(offset) };
+}
+
+export function bytesToBase64(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+export function base64ToBytes(b64) {
+  const bin = atob(String(b64 || "").trim());
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
 
 export class DocHostClient {
   constructor() {
@@ -16,6 +87,7 @@ export class DocHostClient {
     this.readyResolvers = [];
     this.themeListeners = [];
     this.connectListeners = [];
+    this.collabListeners = [];
     this._bindHandshake();
   }
 
@@ -39,6 +111,10 @@ export class DocHostClient {
         for (const fn of this.themeListeners) fn(msg.params);
         return;
       }
+      if (typeof msg.event === "string" && msg.event.startsWith("collab_channel")) {
+        for (const fn of this.collabListeners) fn(msg.event, msg.params || {});
+        return;
+      }
       if (msg.id !== undefined && this.pending.has(msg.id)) {
         const { resolve, reject } = this.pending.get(msg.id);
         this.pending.delete(msg.id);
@@ -46,7 +122,9 @@ export class DocHostClient {
           resolve(msg.result);
         } else {
           const detail = msg.errorDetail || {};
-          reject(new Error(detail.message || msg.error || "Host RPC error"));
+          const err = new Error(detail.message || msg.error || "Host RPC error");
+          err.code = detail.code || "";
+          reject(err);
         }
       }
     };
@@ -62,6 +140,10 @@ export class DocHostClient {
 
   onConnect(fn) {
     this.connectListeners.push(fn);
+  }
+
+  onCollabEvent(fn) {
+    this.collabListeners.push(fn);
   }
 
   waitForPort(timeoutMs = 350) {
@@ -107,6 +189,34 @@ export class DocHostClient {
     const params = { uri, title };
     if (anchor) params.anchor = anchor;
     return this.call("open_resource_drawer", params);
+  }
+
+  async requestCollabTicket(role = "auto", ttlSeconds) {
+    const params = { role };
+    if (ttlSeconds !== undefined) params.ttl_seconds = ttlSeconds;
+    return this.call("request_collab_ticket", params);
+  }
+
+  async openCollabChannel(params) {
+    return this.call("collab_channel_open", params);
+  }
+
+  async sendCollabFrame(channelId, bytes) {
+    return this.call("collab_channel_send", {
+      channelId,
+      channel_id: channelId,
+      data: bytes,
+      base64: bytesToBase64(bytes),
+    });
+  }
+
+  async closeCollabChannel(channelId, code = 1000, reason = "closed by client") {
+    return this.call("collab_channel_close", {
+      channelId,
+      channel_id: channelId,
+      code,
+      reason,
+    });
   }
 
   async api(method, subPath, { query, body, headers } = {}) {
