@@ -1,7 +1,6 @@
 package main
 
 import (
-	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -10,41 +9,172 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/xuri/excelize/v2"
 )
 
 const (
-	xlsxMaxSheets   = 64
-	xlsxMaxRows     = 100000
-	xlsxMaxCols     = 256
-	xlsxDefaultFont = "Calibri"
+	xlsxMaxSheets              = 64
+	xlsxMaxRows                = 100000
+	xlsxMaxCols                = 256
+	xlsxDefaultFont            = "Calibri"
+	xlsxDefaultExtractMaxRows  = 10000
+	docIRSchemaV2              = "fdb.docir/v2"
+	workbookExtractEngineLabel = "ext-office-tools/excelize-v2"
 )
 
-// XLSXSheetSpec defines a single worksheet to render in office.render_xlsx_report.
+// XLSXCellSpec defines an explicit typed cell update for excelize-backed rendering/template filling.
+type XLSXCellSpec struct {
+	Ref       string `json:"ref"`
+	Value     any    `json:"value,omitempty"`
+	Type      string `json:"type,omitempty"` // "auto" | "string" | "number" | "boolean" | "formula"
+	Formula   string `json:"formula,omitempty"`
+	NumFmt    string `json:"num_fmt,omitempty"`
+	Bold      bool   `json:"bold,omitempty"`
+	FillColor string `json:"fill_color,omitempty"`
+	FontColor string `json:"font_color,omitempty"`
+	Align     string `json:"align,omitempty"` // "left" | "center" | "right"
+}
+
+// XLSXSheetSpec defines a single worksheet to render or fill in office.render_xlsx_report.
 type XLSXSheetSpec struct {
-	Name         string  `json:"name"`
-	Headers      []string `json:"headers,omitempty"`
-	Rows         [][]any `json:"rows,omitempty"`
-	FreezeHeader *bool   `json:"freeze_header,omitempty"`
-	AutoFilter   bool    `json:"auto_filter,omitempty"`
+	Name          string             `json:"name"`
+	Headers       []string           `json:"headers,omitempty"`
+	Rows          [][]any            `json:"rows,omitempty"`
+	FreezeHeader  *bool              `json:"freeze_header,omitempty"`
+	AutoFilter    bool               `json:"auto_filter,omitempty"`
+	StartRow      int                `json:"start_row,omitempty"`
+	StartCol      int                `json:"start_col,omitempty"`
+	ColumnWidths  map[string]float64 `json:"column_widths,omitempty"`
+	ColumnFormats map[string]string  `json:"column_formats,omitempty"`
+	Merges        []string           `json:"merges,omitempty"`
+	Cells         []XLSXCellSpec     `json:"cells,omitempty"`
+	Placeholders  map[string]any     `json:"placeholders,omitempty"`
 }
 
-// XLSXReportRequest defines inputs for generating a multi-sheet OOXML .xlsx workbook.
+// XLSXReportRequest defines inputs for generating or template-filling a multi-sheet .xlsx workbook.
 type XLSXReportRequest struct {
-	Title   string          `json:"title,omitempty"`
-	Creator string          `json:"creator,omitempty"`
-	Sheets  []XLSXSheetSpec `json:"sheets"`
+	Title         string          `json:"title,omitempty"`
+	Creator       string          `json:"creator,omitempty"`
+	Sheets        []XLSXSheetSpec `json:"sheets"`
+	TemplateBytes []byte          `json:"-"`
+	ZipLimits     ZipLimits       `json:"-"`
 }
 
-// XLSXRenderStats summarizes the generated workbook.
+// XLSXRenderStats summarizes the generated or filled workbook.
 type XLSXRenderStats struct {
-	SheetCount int      `json:"sheet_count"`
-	SheetNames []string `json:"sheet_names"`
-	TotalRows  int      `json:"total_rows"`
+	SheetCount           int      `json:"sheet_count"`
+	SheetNames           []string `json:"sheet_names"`
+	TotalRows            int      `json:"total_rows"`
+	TemplateUsed         bool     `json:"template_used,omitempty"`
+	MergesApplied        int      `json:"merges_applied,omitempty"`
+	FormulasWritten      int      `json:"formulas_written,omitempty"`
+	PlaceholdersReplaced int      `json:"placeholders_replaced,omitempty"`
 }
 
-// RenderXLSXReport generates a standards-compliant OOXML .xlsx workbook using only the Go stdlib.
-// Supports multiple sheets, bold styled headers, frozen top rows, auto-sized columns,
-// automatic numeric/boolean/text/formula ('=') detection, and strict XML escaping.
+// --- fdb.docir/v2 Workbook IR structures ---
+
+// WorkbookOriginIR captures source provenance for extracted workbooks.
+type WorkbookOriginIR struct {
+	RelPath      string `json:"rel_path,omitempty"`
+	Filename     string `json:"filename,omitempty"`
+	MimeType     string `json:"mime_type"`
+	SHA256       string `json:"sha256"`
+	SourceSystem string `json:"source_system"`
+	Tier         string `json:"tier"`
+	Engine       string `json:"engine"`
+}
+
+// WorkbookDocMetaIR mirrors fdb.docir/v2 doc_meta for workbook envelopes.
+type WorkbookDocMetaIR struct {
+	Title   string           `json:"title,omitempty"`
+	Creator string           `json:"creator,omitempty"`
+	Origin  WorkbookOriginIR `json:"origin"`
+}
+
+// WorkbookFreezeIR represents frozen header rows/columns on a worksheet.
+type WorkbookFreezeIR struct {
+	Row int `json:"row"`
+	Col int `json:"col"`
+}
+
+// WorkbookMergeIR represents a 0-based merged cell range (and canonical A1 ref).
+type WorkbookMergeIR struct {
+	R1  int    `json:"r1"`
+	C1  int    `json:"c1"`
+	R2  int    `json:"r2"`
+	C2  int    `json:"c2"`
+	Ref string `json:"ref,omitempty"`
+}
+
+// WorkbookColumnIR captures column width and inferred dominant type hint.
+type WorkbookColumnIR struct {
+	Index    int     `json:"index"`
+	Width    float64 `json:"width"`
+	TypeHint string  `json:"type_hint,omitempty"`
+}
+
+// WorkbookCellIR represents a typed cell aligned with fdb.docir/v2.
+type WorkbookCellIR struct {
+	Col         int    `json:"col"`
+	Ref         string `json:"ref,omitempty"`
+	Type        string `json:"type"` // "string" | "number" | "boolean" | "formula" | "empty"
+	Value       any    `json:"value,omitempty"`
+	Formula     string `json:"formula,omitempty"`
+	CachedValue any    `json:"cached_value,omitempty"`
+	NumFmt      string `json:"num_fmt,omitempty"`
+}
+
+// WorkbookRowIR represents a single 0-based row with sparse/ordered cells.
+type WorkbookRowIR struct {
+	Index int              `json:"index"`
+	Cells []WorkbookCellIR `json:"cells"`
+}
+
+// WorkbookSheetIR represents a single sheet in fdb.docir/v2 workbook modality.
+type WorkbookSheetIR struct {
+	Name    string             `json:"name"`
+	Freeze  *WorkbookFreezeIR  `json:"freeze,omitempty"`
+	Merges  []WorkbookMergeIR  `json:"merges"`
+	Columns []WorkbookColumnIR `json:"columns"`
+	Rows    []WorkbookRowIR    `json:"rows"`
+}
+
+// WorkbookPayloadIR is the workbook modality payload in fdb.docir/v2.
+type WorkbookPayloadIR struct {
+	Sheets []WorkbookSheetIR `json:"sheets"`
+}
+
+// WorkbookExtractStats summarizes workbook IR extraction counts.
+type WorkbookExtractStats struct {
+	SheetCount   int  `json:"sheet_count"`
+	TotalRows    int  `json:"total_rows"`
+	TotalCells   int  `json:"total_cells"`
+	FormulaCount int  `json:"formula_count"`
+	MergeCount   int  `json:"merge_count"`
+	Truncated    bool `json:"truncated,omitempty"`
+}
+
+// WorkbookIREnvelope is the fdb.docir/v2 envelope returned by office.extract_workbook_ir.
+type WorkbookIREnvelope struct {
+	Schema   string               `json:"schema"`
+	Modality string               `json:"modality"`
+	DocMeta  WorkbookDocMetaIR    `json:"doc_meta"`
+	Workbook WorkbookPayloadIR    `json:"workbook"`
+	Stats    WorkbookExtractStats `json:"stats"`
+}
+
+// ExtractWorkbookOptions controls optional extraction parameters.
+type ExtractWorkbookOptions struct {
+	Filename         string
+	MaxRowsPerSheet  int
+	EvaluateFormulas bool
+}
+
+// RenderXLSXReport generates or template-fills a standards-compliant OOXML .xlsx workbook
+// backed by github.com/xuri/excelize/v2 (BSD-3-Clause).
+// Supports template filling (preserving master styles/widths/headers), typed values, custom number
+// formats, native formulas, merged cells, auto-filters, frozen headers, and multi-sheet layouts.
 func RenderXLSXReport(req XLSXReportRequest) ([]byte, *XLSXRenderStats, error) {
 	if len(req.Sheets) == 0 {
 		return nil, nil, errors.New("at least one sheet is required")
@@ -52,10 +182,6 @@ func RenderXLSXReport(req XLSXReportRequest) ([]byte, *XLSXRenderStats, error) {
 	if len(req.Sheets) > xlsxMaxSheets {
 		return nil, nil, fmt.Errorf("too many sheets: %d exceeds limit %d", len(req.Sheets), xlsxMaxSheets)
 	}
-
-	usedNames := make(map[string]struct{}, len(req.Sheets))
-	sheetNames := make([]string, len(req.Sheets))
-	totalRows := 0
 
 	for i, sh := range req.Sheets {
 		if len(sh.Headers) > xlsxMaxCols {
@@ -69,72 +195,1030 @@ func RenderXLSXReport(req XLSXReportRequest) ([]byte, *XLSXRenderStats, error) {
 				return nil, nil, fmt.Errorf("sheet[%d] row %d has %d columns, exceeding max %d", i, rIdx+1, len(row), xlsxMaxCols)
 			}
 		}
-		sheetNames[i] = uniqueExcelSheetName(sh.Name, i+1, usedNames)
-		totalRows += len(sh.Rows)
 	}
 
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
+	var (
+		f            *excelize.File
+		templateUsed bool
+		err          error
+	)
 
-	writeXML := func(name, content string) error {
-		hdr := &zip.FileHeader{Name: name, Method: zip.Deflate}
-		w, err := zw.CreateHeader(hdr)
+	if len(req.TemplateBytes) > 0 {
+		if err := validateXLSXArchiveSafe(req.TemplateBytes, req.ZipLimits); err != nil {
+			return nil, nil, err
+		}
+		f, err = excelize.OpenReader(bytes.NewReader(req.TemplateBytes))
 		if err != nil {
-			return fmt.Errorf("create xlsx entry %s: %w", name, err)
+			return nil, nil, fmt.Errorf("open xlsx template: %w", err)
 		}
-		if _, err := w.Write([]byte(content)); err != nil {
-			return fmt.Errorf("write xlsx entry %s: %w", name, err)
-		}
-		return nil
+		templateUsed = true
+	} else {
+		f = excelize.NewFile()
+	}
+	defer func() { _ = f.Close() }()
+
+	if err := applyWorkbookProps(f, req.Title, req.Creator, templateUsed); err != nil {
+		return nil, nil, err
 	}
 
-	if err := writeXML("[Content_Types].xml", buildXLSXContentTypes(len(req.Sheets))); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
+	headerStyleID, err := f.NewStyle(&excelize.Style{
+		Font: &excelize.Font{
+			Bold:   true,
+			Size:   11,
+			Family: xlsxDefaultFont,
+			Color:  "111827",
+		},
+		Fill: excelize.Fill{
+			Type:    "pattern",
+			Color:   []string{"EDF2F7"},
+			Pattern: 1,
+		},
+		Border: []excelize.Border{
+			{Type: "left", Color: "D1D5DB", Style: 1},
+			{Type: "right", Color: "D1D5DB", Style: 1},
+			{Type: "top", Color: "D1D5DB", Style: 1},
+			{Type: "bottom", Color: "9CA3AF", Style: 1},
+		},
+		Alignment: &excelize.Alignment{
+			Vertical: "center",
+		},
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("create xlsx header style: %w", err)
 	}
-	if err := writeXML("_rels/.rels", buildXLSXRootRels()); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
+
+	styleCache := make(map[string]int)
+	usedNames := make(map[string]struct{}, len(req.Sheets))
+	if templateUsed {
+		for _, existing := range f.GetSheetList() {
+			usedNames[strings.ToLower(existing)] = struct{}{}
+		}
 	}
-	if err := writeXML("docProps/core.xml", buildOOXMLCoreProps(req.Title, req.Creator)); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("docProps/app.xml", buildXLSXAppProps(sheetNames)); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("xl/workbook.xml", buildXLSXWorkbookXML(sheetNames)); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("xl/_rels/workbook.xml.rels", buildXLSXWorkbookRels(len(req.Sheets))); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("xl/styles.xml", buildXLSXStylesXML()); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
+
+	stats := &XLSXRenderStats{
+		TemplateUsed: templateUsed,
 	}
 
 	for i, sh := range req.Sheets {
-		sheetXML := buildXLSXWorksheetXML(sh, i == 0)
-		entryName := fmt.Sprintf("xl/worksheets/sheet%d.xml", i+1)
-		if err := writeXML(entryName, sheetXML); err != nil {
-			_ = zw.Close()
+		sheetName, isNewSheet, err := resolveOrCreateSheet(f, sh.Name, i, templateUsed, usedNames)
+		if err != nil {
 			return nil, nil, err
+		}
+
+		// 1. Replace {{placeholders}} inside existing template cells while preserving cell styles.
+		if templateUsed && !isNewSheet && len(sh.Placeholders) > 0 {
+			replaced, err := replaceSheetPlaceholders(f, sheetName, sh.Placeholders, &stats.FormulasWritten)
+			if err != nil {
+				return nil, nil, err
+			}
+			stats.PlaceholdersReplaced += replaced
+		}
+
+		startRow := sh.StartRow
+		if startRow <= 0 {
+			startRow = 1
+		}
+		startCol := sh.StartCol
+		if startCol <= 0 {
+			startCol = 1
+		}
+
+		hasHeaders := len(sh.Headers) > 0
+		maxCols := len(sh.Headers)
+		for _, row := range sh.Rows {
+			if len(row) > maxCols {
+				maxCols = len(row)
+			}
+		}
+
+		// Prepare column-format style map.
+		colFormatStyles := make(map[int]int, len(sh.ColumnFormats))
+		for colKey, numFmt := range sh.ColumnFormats {
+			numFmt = strings.TrimSpace(numFmt)
+			if numFmt == "" {
+				continue
+			}
+			colNum, err := parseColKeyToNumber(colKey)
+			if err != nil {
+				return nil, nil, fmt.Errorf("sheet %q invalid column_formats key %q: %w", sheetName, colKey, err)
+			}
+			sid, err := getOrCreateCellStyle(f, styleCache, XLSXCellSpec{NumFmt: numFmt})
+			if err != nil {
+				return nil, nil, err
+			}
+			colFormatStyles[colNum] = sid
+		}
+
+		colWidths := make(map[int]float64)
+		trackWidth := func(colNum int, display string) {
+			w := estimateDisplayWidth(display) + 4
+			if w < 10 {
+				w = 10
+			}
+			if w > 52 {
+				w = 52
+			}
+			if w > colWidths[colNum] {
+				colWidths[colNum] = w
+			}
+		}
+
+		rowNum := startRow
+		if hasHeaders {
+			if isNewSheet {
+				_ = f.SetRowHeight(sheetName, rowNum, 24)
+			}
+			for cIdx, h := range sh.Headers {
+				colNum := startCol + cIdx
+				axis, err := excelize.CoordinatesToCellName(colNum, rowNum)
+				if err != nil {
+					return nil, nil, err
+				}
+				if err := f.SetCellStr(sheetName, axis, sanitizeXMLString(h)); err != nil {
+					return nil, nil, fmt.Errorf("set header %s!%s: %w", sheetName, axis, err)
+				}
+				if isNewSheet {
+					if err := f.SetCellStyle(sheetName, axis, axis, headerStyleID); err != nil {
+						return nil, nil, err
+					}
+				}
+				trackWidth(colNum, h)
+			}
+			rowNum++
+		}
+
+		for _, row := range sh.Rows {
+			for cIdx, cellVal := range row {
+				colNum := startCol + cIdx
+				axis, err := excelize.CoordinatesToCellName(colNum, rowNum)
+				if err != nil {
+					return nil, nil, err
+				}
+				wroteFormula, err := writeExcelizeAnyCell(f, sheetName, axis, cellVal, styleCache)
+				if err != nil {
+					return nil, nil, fmt.Errorf("write cell %s!%s: %w", sheetName, axis, err)
+				}
+				if wroteFormula {
+					stats.FormulasWritten++
+				}
+				if sid, ok := colFormatStyles[colNum]; ok {
+					// Apply column number format only if cell didn't already carry an explicit cell-level format map.
+					if !hasInlineCellFormat(cellVal) {
+						if err := f.SetCellStyle(sheetName, axis, axis, sid); err != nil {
+							return nil, nil, err
+						}
+					}
+				}
+				trackWidth(colNum, cellDisplaySample(cellVal))
+			}
+			rowNum++
+		}
+		stats.TotalRows += len(sh.Rows)
+
+		// 2. Apply explicit cell specifications (arbitrary A1 refs, typed values, formulas, num_fmt, styles).
+		for _, cellSpec := range sh.Cells {
+			ref := strings.ToUpper(strings.TrimSpace(cellSpec.Ref))
+			if ref == "" {
+				return nil, nil, fmt.Errorf("sheet %q contains cell spec with empty ref", sheetName)
+			}
+			colNum, _, err := excelize.CellNameToCoordinates(ref)
+			if err != nil {
+				return nil, nil, fmt.Errorf("sheet %q invalid cell ref %q: %w", sheetName, ref, err)
+			}
+			wroteFormula, err := writeExcelizeCellSpec(f, sheetName, ref, cellSpec, styleCache)
+			if err != nil {
+				return nil, nil, fmt.Errorf("sheet %q cell %s: %w", sheetName, ref, err)
+			}
+			if wroteFormula {
+				stats.FormulasWritten++
+			}
+			if cellSpec.Value != nil {
+				trackWidth(colNum, cellDisplaySample(cellSpec.Value))
+			}
+		}
+
+		// 3. Apply merged cell ranges.
+		for _, mergeRef := range sh.Merges {
+			startRef, endRef, err := splitA1MergeRange(mergeRef)
+			if err != nil {
+				return nil, nil, fmt.Errorf("sheet %q invalid merge %q: %w", sheetName, mergeRef, err)
+			}
+			if err := f.MergeCell(sheetName, startRef, endRef); err != nil {
+				return nil, nil, fmt.Errorf("sheet %q merge %s: %w", sheetName, mergeRef, err)
+			}
+			stats.MergesApplied++
+		}
+
+		// 4. Column widths: auto-size on new sheets; honor explicit overrides everywhere without clobbering template widths.
+		if isNewSheet {
+			for colNum, width := range colWidths {
+				colName, err := excelize.ColumnNumberToName(colNum)
+				if err != nil {
+					continue
+				}
+				_ = f.SetColWidth(sheetName, colName, colName, width)
+			}
+		}
+		for colKey, width := range sh.ColumnWidths {
+			if width <= 0 || width > 255 {
+				continue
+			}
+			colNum, err := parseColKeyToNumber(colKey)
+			if err != nil {
+				return nil, nil, fmt.Errorf("sheet %q invalid column_widths key %q: %w", sheetName, colKey, err)
+			}
+			colName, err := excelize.ColumnNumberToName(colNum)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := f.SetColWidth(sheetName, colName, colName, width); err != nil {
+				return nil, nil, err
+			}
+		}
+
+		// 5. Frozen header pane.
+		freezeTop := hasHeaders && isNewSheet
+		if sh.FreezeHeader != nil {
+			freezeTop = *sh.FreezeHeader
+		}
+		if freezeTop {
+			freezeRow := startRow
+			topLeft, _ := excelize.CoordinatesToCellName(startCol, freezeRow+1)
+			if err := f.SetPanes(sheetName, &excelize.Panes{
+				Freeze:      true,
+				Split:       false,
+				XSplit:      0,
+				YSplit:      freezeRow,
+				TopLeftCell: topLeft,
+				ActivePane:  "bottomLeft",
+			}); err != nil {
+				return nil, nil, fmt.Errorf("set freeze pane on %q: %w", sheetName, err)
+			}
+		}
+
+		// 6. Auto-filter.
+		if sh.AutoFilter && hasHeaders && maxCols > 0 {
+			endRow := rowNum - 1
+			if endRow < startRow {
+				endRow = startRow
+			}
+			startAxis, _ := excelize.CoordinatesToCellName(startCol, startRow)
+			endAxis, _ := excelize.CoordinatesToCellName(startCol+maxCols-1, endRow)
+			if err := f.AutoFilter(sheetName, fmt.Sprintf("%s:%s", startAxis, endAxis), nil); err != nil {
+				return nil, nil, fmt.Errorf("set auto_filter on %q: %w", sheetName, err)
+			}
 		}
 	}
 
-	if err := zw.Close(); err != nil {
-		return nil, nil, fmt.Errorf("finalize xlsx archive: %w", err)
+	if !templateUsed {
+		f.SetActiveSheet(0)
 	}
 
-	return buf.Bytes(), &XLSXRenderStats{
-		SheetCount: len(sheetNames),
-		SheetNames: sheetNames,
-		TotalRows:  totalRows,
+	buf, err := f.WriteToBuffer()
+	if err != nil {
+		return nil, nil, fmt.Errorf("finalize xlsx workbook: %w", err)
+	}
+
+	finalSheets := f.GetSheetList()
+	stats.SheetCount = len(finalSheets)
+	stats.SheetNames = finalSheets
+	return buf.Bytes(), stats, nil
+}
+
+// ExtractWorkbookIR parses an .xlsx workbook safely via SafeZipArchive + excelize/v2 and returns
+// a structured fdb.docir/v2 Workbook envelope (sheets, freeze panes, merges, column hints, typed
+// cells, formulas, cached values, and number formats).
+func ExtractWorkbookIR(raw []byte, opts ExtractWorkbookOptions, limits ZipLimits) (*WorkbookIREnvelope, error) {
+	if err := validateXLSXArchiveSafe(raw, limits); err != nil {
+		return nil, err
+	}
+
+	f, err := excelize.OpenReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, fmt.Errorf("open xlsx workbook: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	maxRows := opts.MaxRowsPerSheet
+	if maxRows <= 0 {
+		maxRows = xlsxDefaultExtractMaxRows
+	}
+	if maxRows > xlsxMaxRows {
+		maxRows = xlsxMaxRows
+	}
+
+	props, _ := f.GetDocProps()
+	docMeta := WorkbookDocMetaIR{
+		Origin: WorkbookOriginIR{
+			RelPath:      strings.TrimSpace(opts.Filename),
+			Filename:     strings.TrimSpace(opts.Filename),
+			MimeType:     mimeXlsx,
+			SHA256:       sha256Hex(raw),
+			SourceSystem: "ooxml",
+			Tier:         "tier0_builtin",
+			Engine:       workbookExtractEngineLabel,
+		},
+	}
+	if props != nil {
+		docMeta.Title = props.Title
+		docMeta.Creator = props.Creator
+	}
+
+	sheetNames := f.GetSheetList()
+	sheetsIR := make([]WorkbookSheetIR, 0, len(sheetNames))
+	var stats WorkbookExtractStats
+	stats.SheetCount = len(sheetNames)
+
+	for _, sheetName := range sheetNames {
+		shIR := WorkbookSheetIR{
+			Name:    sheetName,
+			Merges:  []WorkbookMergeIR{},
+			Columns: []WorkbookColumnIR{},
+			Rows:    []WorkbookRowIR{},
+		}
+
+		// Freeze panes.
+		if panes, err := f.GetPanes(sheetName); err == nil && panes.Freeze && (panes.YSplit > 0 || panes.XSplit > 0) {
+			shIR.Freeze = &WorkbookFreezeIR{
+				Row: panes.YSplit,
+				Col: panes.XSplit,
+			}
+		}
+
+		// Merged ranges.
+		if merges, err := f.GetMergeCells(sheetName); err == nil {
+			for _, m := range merges {
+				startRef := m.GetStartAxis()
+				endRef := m.GetEndAxis()
+				c1, r1, ok1 := parseA1CellRef(startRef)
+				c2, r2, ok2 := parseA1CellRef(endRef)
+				if !ok1 || !ok2 {
+					continue
+				}
+				shIR.Merges = append(shIR.Merges, WorkbookMergeIR{
+					R1:  r1,
+					C1:  c1,
+					R2:  r2,
+					C2:  c2,
+					Ref: fmt.Sprintf("%s:%s", startRef, endRef),
+				})
+				stats.MergeCount++
+			}
+		}
+
+		rawRows, err := f.GetRows(sheetName, excelize.Options{RawCellValue: true})
+		if err != nil {
+			return nil, fmt.Errorf("read rows from sheet %q: %w", sheetName, err)
+		}
+
+		colTypeCounts := make(map[int]map[string]int)
+		maxColSeen := 0
+
+		for rIdx, rowVals := range rawRows {
+			if rIdx >= maxRows {
+				stats.Truncated = true
+				break
+			}
+			rowIR := WorkbookRowIR{
+				Index: rIdx,
+				Cells: make([]WorkbookCellIR, 0, len(rowVals)),
+			}
+
+			for cIdx, rawVal := range rowVals {
+				if cIdx+1 > maxColSeen {
+					maxColSeen = cIdx + 1
+				}
+				axis, err := excelize.CoordinatesToCellName(cIdx+1, rIdx+1)
+				if err != nil {
+					continue
+				}
+				formula, _ := f.GetCellFormula(sheetName, axis)
+				if rawVal == "" && formula == "" {
+					continue
+				}
+
+				cellIR := WorkbookCellIR{
+					Col: cIdx,
+					Ref: axis,
+				}
+
+				// Resolve number format string if styled.
+				if styleID, err := f.GetCellStyle(sheetName, axis); err == nil && styleID > 0 {
+					cellIR.NumFmt = resolveExcelizeNumFmt(f, styleID)
+				}
+
+				cellType, _ := f.GetCellType(sheetName, axis)
+				if formula != "" {
+					cellIR.Type = "formula"
+					cellIR.Formula = formula
+					stats.FormulaCount++
+
+					cachedStr := rawVal
+					if cachedStr == "" && opts.EvaluateFormulas {
+						if calcVal, calcErr := f.CalcCellValue(sheetName, axis, excelize.Options{RawCellValue: true}); calcErr == nil {
+							cachedStr = calcVal
+						}
+					}
+					if cachedStr != "" {
+						cellIR.CachedValue = parseExtractedScalar(cachedStr, cellType)
+					}
+				} else {
+					t, typedVal := classifyExtractedCell(rawVal, cellType)
+					cellIR.Type = t
+					cellIR.Value = typedVal
+					if colTypeCounts[cIdx] == nil {
+						colTypeCounts[cIdx] = make(map[string]int)
+					}
+					colTypeCounts[cIdx][t]++
+				}
+
+				rowIR.Cells = append(rowIR.Cells, cellIR)
+				stats.TotalCells++
+			}
+
+			if len(rowIR.Cells) > 0 {
+				shIR.Rows = append(shIR.Rows, rowIR)
+				stats.TotalRows++
+			}
+		}
+
+		for cIdx := 0; cIdx < maxColSeen; cIdx++ {
+			colName, err := excelize.ColumnNumberToName(cIdx + 1)
+			if err != nil {
+				continue
+			}
+			width, _ := f.GetColWidth(sheetName, colName)
+			shIR.Columns = append(shIR.Columns, WorkbookColumnIR{
+				Index:    cIdx,
+				Width:    math.Round(width*100) / 100,
+				TypeHint: inferColumnTypeHint(colTypeCounts[cIdx]),
+			})
+		}
+
+		sheetsIR = append(sheetsIR, shIR)
+	}
+
+	return &WorkbookIREnvelope{
+		Schema:   docIRSchemaV2,
+		Modality: "workbook",
+		DocMeta:  docMeta,
+		Workbook: WorkbookPayloadIR{
+			Sheets: sheetsIR,
+		},
+		Stats: stats,
 	}, nil
+}
+
+func validateXLSXArchiveSafe(raw []byte, limits ZipLimits) error {
+	arch, err := OpenSafeZip(raw, limits)
+	if err != nil {
+		return err
+	}
+	if _, ok := arch.Files["xl/workbook.xml"]; !ok {
+		return errors.New("invalid .xlsx archive: missing xl/workbook.xml")
+	}
+	for _, name := range arch.Order {
+		lower := strings.ToLower(name)
+		if strings.HasSuffix(lower, ".xml") || strings.HasSuffix(lower, ".rels") {
+			if err := ValidateXMLWellFormed(arch.Files[name]); err != nil {
+				return fmt.Errorf("invalid xml in %s: %w", name, err)
+			}
+		}
+	}
+	return nil
+}
+
+func applyWorkbookProps(f *excelize.File, title, creator string, templateUsed bool) error {
+	title = strings.TrimSpace(title)
+	creator = strings.TrimSpace(creator)
+	if !templateUsed {
+		if creator == "" {
+			creator = "FDBase Office Tools"
+		}
+		if err := f.SetDocProps(&excelize.DocProperties{
+			Title:   sanitizeXMLString(title),
+			Creator: sanitizeXMLString(creator),
+		}); err != nil {
+			return fmt.Errorf("set xlsx doc props: %w", err)
+		}
+		if err := f.SetAppProps(&excelize.AppProperties{
+			Application: "FDBase Office Tools",
+		}); err != nil {
+			return fmt.Errorf("set xlsx app props: %w", err)
+		}
+		return nil
+	}
+	if title != "" || creator != "" {
+		existing, _ := f.GetDocProps()
+		if existing == nil {
+			existing = &excelize.DocProperties{}
+		}
+		if title != "" {
+			existing.Title = sanitizeXMLString(title)
+		}
+		if creator != "" {
+			existing.Creator = sanitizeXMLString(creator)
+		}
+		if err := f.SetDocProps(existing); err != nil {
+			return fmt.Errorf("update xlsx doc props: %w", err)
+		}
+	}
+	return nil
+}
+
+func resolveOrCreateSheet(f *excelize.File, rawName string, idx int, templateUsed bool, usedNames map[string]struct{}) (string, bool, error) {
+	if templateUsed {
+		trimmed := strings.TrimSpace(rawName)
+		if trimmed != "" {
+			if sIdx, err := f.GetSheetIndex(trimmed); err == nil && sIdx >= 0 {
+				return trimmed, false, nil
+			}
+		} else if idx == 0 {
+			sheets := f.GetSheetList()
+			if len(sheets) > 0 {
+				return sheets[0], false, nil
+			}
+		}
+		newName := uniqueExcelSheetName(rawName, idx+1, usedNames)
+		if _, err := f.NewSheet(newName); err != nil {
+			return "", false, fmt.Errorf("create sheet %q: %w", newName, err)
+		}
+		return newName, true, nil
+	}
+
+	sheetName := uniqueExcelSheetName(rawName, idx+1, usedNames)
+	if idx == 0 {
+		defaultName := f.GetSheetName(0)
+		if defaultName != sheetName {
+			if err := f.SetSheetName(defaultName, sheetName); err != nil {
+				return "", false, fmt.Errorf("rename default sheet to %q: %w", sheetName, err)
+			}
+		}
+		return sheetName, true, nil
+	}
+	if _, err := f.NewSheet(sheetName); err != nil {
+		return "", false, fmt.Errorf("create sheet %q: %w", sheetName, err)
+	}
+	return sheetName, true, nil
+}
+
+func replaceSheetPlaceholders(f *excelize.File, sheetName string, placeholders map[string]any, formulasWritten *int) (int, error) {
+	rows, err := f.GetRows(sheetName, excelize.Options{RawCellValue: true})
+	if err != nil {
+		return 0, fmt.Errorf("scan template sheet %q: %w", sheetName, err)
+	}
+	replaced := 0
+	for rIdx, row := range rows {
+		for cIdx, val := range row {
+			if !strings.Contains(val, "{{") {
+				continue
+			}
+			axis, err := excelize.CoordinatesToCellName(cIdx+1, rIdx+1)
+			if err != nil {
+				continue
+			}
+			trimmed := strings.TrimSpace(val)
+			matches := reTemplateToken.FindAllStringSubmatch(trimmed, -1)
+			if len(matches) == 0 {
+				continue
+			}
+
+			// Exact single-token cell: write strongly typed value while preserving existing style!
+			if len(matches) == 1 && matches[0][0] == trimmed && matches[0][1] == "" {
+				key := matches[0][2]
+				if repl, ok := placeholders[key]; ok {
+					wroteFormula, err := writeExcelizeAnyCell(f, sheetName, axis, repl, nil)
+					if err != nil {
+						return replaced, err
+					}
+					if wroteFormula {
+						*formulasWritten++
+					}
+					replaced++
+				}
+				continue
+			}
+
+			// Mixed text interpolation inside cell.
+			updated := val
+			cellChanged := false
+			for _, m := range matches {
+				if m[1] != "" {
+					continue
+				}
+				if repl, ok := placeholders[m[2]]; ok {
+					updated = strings.ReplaceAll(updated, m[0], anyToString(repl))
+					cellChanged = true
+					replaced++
+				}
+			}
+			if cellChanged {
+				if err := f.SetCellStr(sheetName, axis, sanitizeXMLString(updated)); err != nil {
+					return replaced, err
+				}
+			}
+		}
+	}
+	return replaced, nil
+}
+
+func hasInlineCellFormat(val any) bool {
+	m, ok := val.(map[string]any)
+	if !ok {
+		return false
+	}
+	nf, _ := m["num_fmt"].(string)
+	return strings.TrimSpace(nf) != ""
+}
+
+func writeExcelizeAnyCell(f *excelize.File, sheetName, axis string, val any, styleCache map[string]int) (bool, error) {
+	if val == nil {
+		return false, nil
+	}
+	switch v := val.(type) {
+	case bool:
+		return false, f.SetCellBool(sheetName, axis, v)
+	case int:
+		return false, f.SetCellInt(sheetName, axis, int64(v))
+	case int64:
+		return false, f.SetCellInt(sheetName, axis, v)
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return false, f.SetCellStr(sheetName, axis, strconv.FormatFloat(v, 'f', -1, 64))
+		}
+		return false, f.SetCellValue(sheetName, axis, v)
+	case json.Number:
+		s := strings.TrimSpace(v.String())
+		if iVal, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return false, f.SetCellInt(sheetName, axis, iVal)
+		}
+		if fVal, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(fVal) && !math.IsInf(fVal, 0) {
+			return false, f.SetCellValue(sheetName, axis, fVal)
+		}
+		return false, f.SetCellStr(sheetName, axis, sanitizeXMLString(s))
+	case string:
+		if len(v) > 1 && v[0] == '=' {
+			formula := strings.TrimSpace(v[1:])
+			if formula != "" {
+				return true, f.SetCellFormula(sheetName, axis, sanitizeXMLString(formula))
+			}
+		}
+		return false, f.SetCellStr(sheetName, axis, sanitizeXMLString(v))
+	case map[string]any:
+		spec := parseCellMapSpec(axis, v)
+		return writeExcelizeCellSpec(f, sheetName, axis, spec, styleCache)
+	default:
+		return false, f.SetCellStr(sheetName, axis, sanitizeXMLString(fmt.Sprint(v)))
+	}
+}
+
+func parseCellMapSpec(ref string, m map[string]any) XLSXCellSpec {
+	spec := XLSXCellSpec{
+		Ref:   ref,
+		Value: m["value"],
+	}
+	if s, ok := m["type"].(string); ok {
+		spec.Type = s
+	}
+	if s, ok := m["formula"].(string); ok {
+		spec.Formula = s
+	}
+	if s, ok := m["num_fmt"].(string); ok {
+		spec.NumFmt = s
+	}
+	if b, ok := m["bold"].(bool); ok {
+		spec.Bold = b
+	}
+	if s, ok := m["fill_color"].(string); ok {
+		spec.FillColor = s
+	}
+	if s, ok := m["font_color"].(string); ok {
+		spec.FontColor = s
+	}
+	if s, ok := m["align"].(string); ok {
+		spec.Align = s
+	}
+	return spec
+}
+
+func writeExcelizeCellSpec(f *excelize.File, sheetName, axis string, spec XLSXCellSpec, styleCache map[string]int) (bool, error) {
+	wroteFormula := false
+	cellType := strings.ToLower(strings.TrimSpace(spec.Type))
+
+	if formula := strings.TrimSpace(spec.Formula); formula != "" || cellType == "formula" {
+		if formula == "" {
+			formula = strings.TrimSpace(anyToString(spec.Value))
+		}
+		formula = strings.TrimPrefix(formula, "=")
+		formula = strings.TrimSpace(formula)
+		if formula != "" {
+			if err := f.SetCellFormula(sheetName, axis, sanitizeXMLString(formula)); err != nil {
+				return false, err
+			}
+			wroteFormula = true
+		}
+	} else {
+		switch cellType {
+		case "string":
+			if err := f.SetCellStr(sheetName, axis, sanitizeXMLString(anyToString(spec.Value))); err != nil {
+				return false, err
+			}
+		case "number":
+			num, err := coerceFloat64(spec.Value)
+			if err != nil {
+				return false, fmt.Errorf("invalid number value: %w", err)
+			}
+			if err := f.SetCellValue(sheetName, axis, num); err != nil {
+				return false, err
+			}
+		case "boolean":
+			bVal := coerceBool(spec.Value)
+			if err := f.SetCellBool(sheetName, axis, bVal); err != nil {
+				return false, err
+			}
+		default:
+			var err error
+			wroteFormula, err = writeExcelizeAnyCell(f, sheetName, axis, spec.Value, styleCache)
+			if err != nil {
+				return false, err
+			}
+		}
+	}
+
+	if hasCustomCellStyle(spec) {
+		sid, err := getOrCreateCellStyle(f, styleCache, spec)
+		if err != nil {
+			return wroteFormula, err
+		}
+		if err := f.SetCellStyle(sheetName, axis, axis, sid); err != nil {
+			return wroteFormula, err
+		}
+	}
+	return wroteFormula, nil
+}
+
+func hasCustomCellStyle(spec XLSXCellSpec) bool {
+	return strings.TrimSpace(spec.NumFmt) != "" ||
+		spec.Bold ||
+		strings.TrimSpace(spec.FillColor) != "" ||
+		strings.TrimSpace(spec.FontColor) != "" ||
+		strings.TrimSpace(spec.Align) != ""
+}
+
+func getOrCreateCellStyle(f *excelize.File, cache map[string]int, spec XLSXCellSpec) (int, error) {
+	numFmt := strings.TrimSpace(spec.NumFmt)
+	fillHex := ""
+	if strings.TrimSpace(spec.FillColor) != "" {
+		fillHex = sanitizeHexColor(spec.FillColor, "")
+	}
+	fontHex := ""
+	if strings.TrimSpace(spec.FontColor) != "" {
+		fontHex = sanitizeHexColor(spec.FontColor, "")
+	}
+	align := strings.ToLower(strings.TrimSpace(spec.Align))
+	if align != "left" && align != "center" && align != "right" {
+		align = ""
+	}
+
+	cacheKey := fmt.Sprintf("nf=%s|b=%t|bg=%s|fg=%s|al=%s", numFmt, spec.Bold, fillHex, fontHex, align)
+	if cache != nil {
+		if id, ok := cache[cacheKey]; ok {
+			return id, nil
+		}
+	}
+
+	st := &excelize.Style{}
+	if numFmt != "" {
+		nf := numFmt
+		st.CustomNumFmt = &nf
+	}
+	if spec.Bold || fontHex != "" {
+		st.Font = &excelize.Font{
+			Bold:   spec.Bold,
+			Family: xlsxDefaultFont,
+			Size:   11,
+		}
+		if fontHex != "" {
+			st.Font.Color = fontHex
+		}
+	}
+	if fillHex != "" {
+		st.Fill = excelize.Fill{
+			Type:    "pattern",
+			Color:   []string{fillHex},
+			Pattern: 1,
+		}
+	}
+	if align != "" {
+		st.Alignment = &excelize.Alignment{
+			Horizontal: align,
+			Vertical:   "center",
+		}
+	}
+	id, err := f.NewStyle(st)
+	if err != nil {
+		return 0, fmt.Errorf("create xlsx cell style: %w", err)
+	}
+	if cache != nil {
+		cache[cacheKey] = id
+	}
+	return id, nil
+}
+
+func parseColKeyToNumber(key string) (int, error) {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return 0, errors.New("empty column key")
+	}
+	if n, err := strconv.Atoi(k); err == nil {
+		if n < 1 || n > xlsxMaxCols {
+			return 0, fmt.Errorf("column index %d out of range 1..%d", n, xlsxMaxCols)
+		}
+		return n, nil
+	}
+	n, err := excelize.ColumnNameToNumber(strings.ToUpper(k))
+	if err != nil || n < 1 || n > xlsxMaxCols {
+		return 0, fmt.Errorf("invalid column name %q", key)
+	}
+	return n, nil
+}
+
+func splitA1MergeRange(raw string) (string, string, error) {
+	parts := strings.Split(strings.TrimSpace(raw), ":")
+	if len(parts) != 2 {
+		return "", "", errors.New("merge range must be in A1:B2 format")
+	}
+	startRef := strings.ToUpper(strings.TrimSpace(parts[0]))
+	endRef := strings.ToUpper(strings.TrimSpace(parts[1]))
+	if _, _, err := excelize.CellNameToCoordinates(startRef); err != nil {
+		return "", "", err
+	}
+	if _, _, err := excelize.CellNameToCoordinates(endRef); err != nil {
+		return "", "", err
+	}
+	return startRef, endRef, nil
+}
+
+func coerceFloat64(val any) (float64, error) {
+	switch v := val.(type) {
+	case int:
+		return float64(v), nil
+	case int64:
+		return float64(v), nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, errors.New("non-finite float")
+		}
+		return v, nil
+	case json.Number:
+		return strconv.ParseFloat(strings.TrimSpace(v.String()), 64)
+	case string:
+		return strconv.ParseFloat(strings.TrimSpace(v), 64)
+	default:
+		return 0, fmt.Errorf("cannot convert %T to number", val)
+	}
+}
+
+func coerceBool(val any) bool {
+	switch v := val.(type) {
+	case bool:
+		return v
+	case int:
+		return v != 0
+	case int64:
+		return v != 0
+	case float64:
+		return v != 0
+	case json.Number:
+		s := strings.TrimSpace(v.String())
+		return s != "" && s != "0" && s != "0.0"
+	case string:
+		s := strings.ToLower(strings.TrimSpace(v))
+		return s != "" && s != "false" && s != "0" && s != "no" && s != "off"
+	default:
+		return false
+	}
+}
+
+func resolveExcelizeNumFmt(f *excelize.File, styleID int) string {
+	st, err := f.GetStyle(styleID)
+	if err != nil || st == nil {
+		return ""
+	}
+	if st.CustomNumFmt != nil && strings.TrimSpace(*st.CustomNumFmt) != "" {
+		return *st.CustomNumFmt
+	}
+	switch st.NumFmt {
+	case 0:
+		return ""
+	case 1:
+		return "0"
+	case 2:
+		return "0.00"
+	case 3:
+		return "#,##0"
+	case 4:
+		return "#,##0.00"
+	case 9:
+		return "0%"
+	case 10:
+		return "0.00%"
+	case 14:
+		return "mm-dd-yy"
+	case 22:
+		return "m/d/yy h:mm"
+	case 44:
+		return "$#,##0.00"
+	default:
+		return fmt.Sprintf("builtin:%d", st.NumFmt)
+	}
+}
+
+func parseExtractedScalar(raw string, ct excelize.CellType) any {
+	if ct == excelize.CellTypeBool {
+		return raw == "1" || strings.EqualFold(raw, "true")
+	}
+	if ct == excelize.CellTypeNumber || ct == excelize.CellTypeUnset || ct == excelize.CellTypeFormula {
+		if iVal, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			return iVal
+		}
+		if fVal, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(fVal) && !math.IsInf(fVal, 0) {
+			return fVal
+		}
+	}
+	return raw
+}
+
+func classifyExtractedCell(raw string, ct excelize.CellType) (string, any) {
+	switch ct {
+	case excelize.CellTypeBool:
+		return "boolean", raw == "1" || strings.EqualFold(raw, "true")
+	case excelize.CellTypeNumber:
+		if iVal, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			return "number", iVal
+		}
+		if fVal, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(fVal) && !math.IsInf(fVal, 0) {
+			return "number", fVal
+		}
+		return "string", raw
+	case excelize.CellTypeUnset:
+		if iVal, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			return "number", iVal
+		}
+		if fVal, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(fVal) && !math.IsInf(fVal, 0) {
+			return "number", fVal
+		}
+		return "string", raw
+	default:
+		return "string", raw
+	}
+}
+
+func inferColumnTypeHint(counts map[string]int) string {
+	if len(counts) == 0 {
+		return "empty"
+	}
+	bestType := "string"
+	bestCount := -1
+	distinct := 0
+	for k, c := range counts {
+		if c > 0 {
+			distinct++
+			if c > bestCount {
+				bestCount = c
+				bestType = k
+			}
+		}
+	}
+	if distinct > 1 && bestCount < sumMapValues(counts)*3/4 {
+		return "mixed"
+	}
+	return bestType
+}
+
+func sumMapValues(m map[string]int) int {
+	total := 0
+	for _, v := range m {
+		total += v
+	}
+	return total
+}
+
+func sanitizeXMLString(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for len(s) > 0 {
+		r, size := utf8.DecodeRuneInString(s)
+		if r == utf8.RuneError && size == 1 {
+			s = s[1:]
+			continue
+		}
+		s = s[size:]
+		if isValidXML10Rune(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func uniqueExcelSheetName(raw string, index int, used map[string]struct{}) string {
@@ -182,46 +1266,6 @@ func truncateRunes(s string, maxRunes int) string {
 	return s
 }
 
-func colIndexToName(col int) string {
-	// 0 -> A, 25 -> Z, 26 -> AA
-	var chars [8]byte
-	pos := len(chars)
-	n := col + 1
-	for n > 0 {
-		n--
-		pos--
-		chars[pos] = byte('A' + (n % 26))
-		n /= 26
-	}
-	return string(chars[pos:])
-}
-
-func buildXLSXContentTypes(sheetCount int) string {
-	var b strings.Builder
-	b.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` + "\n")
-	b.WriteString(`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">`)
-	b.WriteString(`<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>`)
-	b.WriteString(`<Default Extension="xml" ContentType="application/xml"/>`)
-	b.WriteString(`<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>`)
-	b.WriteString(`<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>`)
-	for i := 1; i <= sheetCount; i++ {
-		fmt.Fprintf(&b, `<Override PartName="/xl/worksheets/sheet%d.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`, i)
-	}
-	b.WriteString(`<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>`)
-	b.WriteString(`<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>`)
-	b.WriteString(`</Types>`)
-	return b.String()
-}
-
-func buildXLSXRootRels() string {
-	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` + "\n" +
-		`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
-		`<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>` +
-		`<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>` +
-		`<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>` +
-		`</Relationships>`
-}
-
 func buildOOXMLCoreProps(title, creator string) string {
 	if strings.TrimSpace(creator) == "" {
 		creator = "FDBase Office Tools"
@@ -239,249 +1283,6 @@ func buildOOXMLCoreProps(title, creator string) string {
 	b.WriteString(`</dc:creator>`)
 	b.WriteString(`</cp:coreProperties>`)
 	return b.String()
-}
-
-func buildXLSXAppProps(sheetNames []string) string {
-	var b strings.Builder
-	b.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` + "\n")
-	b.WriteString(`<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">`)
-	b.WriteString(`<Application>FDBase Office Tools</Application>`)
-	b.WriteString(`<HeadingPairs><vt:vector size="2" baseType="variant"><vt:variant><vt:lpstr>Worksheets</vt:lpstr></vt:variant><vt:variant><vt:i4>`)
-	b.WriteString(strconv.Itoa(len(sheetNames)))
-	b.WriteString(`</vt:i4></vt:variant></vt:vector></HeadingPairs>`)
-	fmt.Fprintf(&b, `<TitlesOfParts><vt:vector size="%d" baseType="lpstr">`, len(sheetNames))
-	for _, name := range sheetNames {
-		b.WriteString(`<vt:lpstr>`)
-		b.WriteString(EscapeXMLText(name))
-		b.WriteString(`</vt:lpstr>`)
-	}
-	b.WriteString(`</vt:vector></TitlesOfParts>`)
-	b.WriteString(`</Properties>`)
-	return b.String()
-}
-
-func buildXLSXWorkbookXML(sheetNames []string) string {
-	var b strings.Builder
-	b.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` + "\n")
-	b.WriteString(`<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">`)
-	b.WriteString(`<bookViews><workbookView xWindow="0" yWindow="0" windowWidth="24000" windowHeight="14000"/></bookViews>`)
-	b.WriteString(`<sheets>`)
-	for i, name := range sheetNames {
-		fmt.Fprintf(&b, `<sheet name="%s" sheetId="%d" r:id="rId%d"/>`, EscapeXMLAttr(name), i+1, i+1)
-	}
-	b.WriteString(`</sheets>`)
-	b.WriteString(`</workbook>`)
-	return b.String()
-}
-
-func buildXLSXWorkbookRels(sheetCount int) string {
-	var b strings.Builder
-	b.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` + "\n")
-	b.WriteString(`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`)
-	for i := 1; i <= sheetCount; i++ {
-		fmt.Fprintf(&b, `<Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet%d.xml"/>`, i, i)
-	}
-	fmt.Fprintf(&b, `<Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`, sheetCount+1)
-	b.WriteString(`</Relationships>`)
-	return b.String()
-}
-
-// buildXLSXStylesXML builds a valid OOXML stylesheet:
-// Style 0: default body text/general
-// Style 1: bold header with subtle slate fill and thin border
-// Style 2: body cell with thin light border
-func buildXLSXStylesXML() string {
-	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` + "\n" +
-		`<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
-		`<fonts count="2">` +
-		`<font><sz val="11"/><color rgb="FF1F2937"/><name val="` + xlsxDefaultFont + `"/></font>` +
-		`<font><b/><sz val="11"/><color rgb="FF111827"/><name val="` + xlsxDefaultFont + `"/></font>` +
-		`</fonts>` +
-		`<fills count="3">` +
-		`<fill><patternFill patternType="none"/></fill>` +
-		`<fill><patternFill patternType="gray125"/></fill>` +
-		`<fill><patternFill patternType="solid"><fgColor rgb="FFEDF2F7"/><bgColor indexed="64"/></patternFill></fill>` +
-		`</fills>` +
-		`<borders count="2">` +
-		`<border><left/><right/><top/><bottom/><diagonal/></border>` +
-		`<border>` +
-		`<left style="thin"><color rgb="FFD1D5DB"/></left>` +
-		`<right style="thin"><color rgb="FFD1D5DB"/></right>` +
-		`<top style="thin"><color rgb="FFD1D5DB"/></top>` +
-		`<bottom style="thin"><color rgb="FF9CA3AF"/></bottom>` +
-		`<diagonal/>` +
-		`</border>` +
-		`</borders>` +
-		`<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>` +
-		`<cellXfs count="3">` +
-		`<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>` +
-		`<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>` +
-		`<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment vertical="center"/></xf>` +
-		`</cellXfs>` +
-		`<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>` +
-		`</styleSheet>`
-}
-
-func buildXLSXWorksheetXML(sh XLSXSheetSpec, isFirstSheet bool) string {
-	hasHeaders := len(sh.Headers) > 0
-	freezeTop := hasHeaders
-	if sh.FreezeHeader != nil {
-		freezeTop = *sh.FreezeHeader
-	}
-
-	maxCols := len(sh.Headers)
-	for _, row := range sh.Rows {
-		if len(row) > maxCols {
-			maxCols = len(row)
-		}
-	}
-	totalRowCount := len(sh.Rows)
-	if hasHeaders {
-		totalRowCount++
-	}
-
-	colWidths := make([]float64, maxCols)
-	for i := range colWidths {
-		colWidths[i] = 10
-	}
-	updateColWidth := func(col int, display string) {
-		if col >= len(colWidths) {
-			return
-		}
-		w := estimateDisplayWidth(display) + 4
-		if w > 52 {
-			w = 52
-		}
-		if w > colWidths[col] {
-			colWidths[col] = w
-		}
-	}
-	for c, h := range sh.Headers {
-		updateColWidth(c, h)
-	}
-	for _, row := range sh.Rows {
-		for c, val := range row {
-			updateColWidth(c, cellDisplaySample(val))
-		}
-	}
-
-	var b strings.Builder
-	b.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` + "\n")
-	b.WriteString(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">`)
-
-	if maxCols > 0 && totalRowCount > 0 {
-		fmt.Fprintf(&b, `<dimension ref="A1:%s%d"/>`, colIndexToName(maxCols-1), totalRowCount)
-	}
-
-	b.WriteString(`<sheetViews><sheetView`)
-	if isFirstSheet {
-		b.WriteString(` tabSelected="1"`)
-	}
-	b.WriteString(` workbookViewId="0">`)
-	if freezeTop {
-		b.WriteString(`<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>`)
-	}
-	b.WriteString(`</sheetView></sheetViews>`)
-	b.WriteString(`<sheetFormatPr defaultRowHeight="20"/>`)
-
-	if maxCols > 0 {
-		b.WriteString(`<cols>`)
-		for c, w := range colWidths {
-			fmt.Fprintf(&b, `<col min="%d" max="%d" width="%.2f" customWidth="1"/>`, c+1, c+1, w)
-		}
-		b.WriteString(`</cols>`)
-	}
-
-	b.WriteString(`<sheetData>`)
-	rowNum := 1
-	if hasHeaders {
-		fmt.Fprintf(&b, `<row r="%d" ht="24" customHeight="1">`, rowNum)
-		for c, h := range sh.Headers {
-			ref := fmt.Sprintf("%s%d", colIndexToName(c), rowNum)
-			writeXLSXInlineStringCell(&b, ref, 1, h)
-		}
-		b.WriteString(`</row>`)
-		rowNum++
-	}
-
-	for _, row := range sh.Rows {
-		fmt.Fprintf(&b, `<row r="%d">`, rowNum)
-		for c, cellVal := range row {
-			ref := fmt.Sprintf("%s%d", colIndexToName(c), rowNum)
-			writeXLSXCell(&b, ref, cellVal)
-		}
-		b.WriteString(`</row>`)
-		rowNum++
-	}
-	b.WriteString(`</sheetData>`)
-
-	if sh.AutoFilter && hasHeaders && maxCols > 0 {
-		endRow := totalRowCount
-		if endRow < 1 {
-			endRow = 1
-		}
-		fmt.Fprintf(&b, `<autoFilter ref="A1:%s%d"/>`, colIndexToName(maxCols-1), endRow)
-	}
-
-	b.WriteString(`</worksheet>`)
-	return b.String()
-}
-
-func writeXLSXCell(b *strings.Builder, ref string, val any) {
-	if val == nil {
-		return
-	}
-	switch v := val.(type) {
-	case bool:
-		num := "0"
-		if v {
-			num = "1"
-		}
-		fmt.Fprintf(b, `<c r="%s" t="b"><v>%s</v></c>`, ref, num)
-	case int:
-		fmt.Fprintf(b, `<c r="%s"><v>%d</v></c>`, ref, v)
-	case int64:
-		fmt.Fprintf(b, `<c r="%s"><v>%d</v></c>`, ref, v)
-	case float64:
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			writeXLSXInlineStringCell(b, ref, 0, strconv.FormatFloat(v, 'f', -1, 64))
-			return
-		}
-		fmt.Fprintf(b, `<c r="%s"><v>%s</v></c>`, ref, strconv.FormatFloat(v, 'f', -1, 64))
-	case json.Number:
-		s := strings.TrimSpace(v.String())
-		if _, err := strconv.ParseFloat(s, 64); err == nil {
-			fmt.Fprintf(b, `<c r="%s"><v>%s</v></c>`, ref, s)
-			return
-		}
-		writeXLSXInlineStringCell(b, ref, 0, s)
-	case string:
-		if len(v) > 1 && v[0] == '=' {
-			// Excel OOXML formula cell: strip leading '=' and emit <f>...</f>.
-			formula := strings.TrimSpace(v[1:])
-			if formula != "" {
-				fmt.Fprintf(b, `<c r="%s"><f>%s</f></c>`, ref, EscapeXMLText(formula))
-				return
-			}
-		}
-		writeXLSXInlineStringCell(b, ref, 0, v)
-	default:
-		writeXLSXInlineStringCell(b, ref, 0, fmt.Sprint(v))
-	}
-}
-
-func writeXLSXInlineStringCell(b *strings.Builder, ref string, styleIdx int, text string) {
-	if styleIdx > 0 {
-		fmt.Fprintf(b, `<c r="%s" s="%d" t="inlineStr"><is><t`, ref, styleIdx)
-	} else {
-		fmt.Fprintf(b, `<c r="%s" t="inlineStr"><is><t`, ref)
-	}
-	if len(text) > 0 && (text[0] == ' ' || text[0] == '\t' || text[0] == '\n' || text[len(text)-1] == ' ' || text[len(text)-1] == '\t' || text[len(text)-1] == '\n') {
-		b.WriteString(` xml:space="preserve"`)
-	}
-	b.WriteByte('>')
-	b.WriteString(EscapeXMLText(text))
-	b.WriteString(`</t></is></c>`)
 }
 
 func estimateDisplayWidth(s string) float64 {
@@ -515,6 +1316,11 @@ func cellDisplaySample(val any) string {
 		return strconv.FormatFloat(v, 'f', -1, 64)
 	case json.Number:
 		return v.String()
+	case map[string]any:
+		if s, ok := v["formula"].(string); ok && strings.TrimSpace(s) != "" {
+			return "123456.78"
+		}
+		return cellDisplaySample(v["value"])
 	default:
 		return fmt.Sprint(v)
 	}

@@ -14,17 +14,20 @@ import (
 )
 
 // Version is injected at release build time via -ldflags "-X main.Version=...".
-var Version = "0.9.0"
+var Version = "0.10.0"
 
 func main() {
 	wireFlags := wireenv.RegisterFlags(flag.CommandLine, wireenv.TransportReverseWS)
 	var (
-		token             = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
-		heartbeat         = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
-		maxArchiveBytes   = flag.Int64("max-archive-bytes", defaultMaxArchiveBytes, "max compressed OOXML archive bytes")
-		maxUncompressed   = flag.Int64("max-uncompressed-bytes", defaultMaxUncompressedBytes, "max total uncompressed OOXML bytes")
-		maxZipEntries     = flag.Int("max-zip-entries", defaultMaxZipEntries, "max ZIP entries per OOXML archive")
-		maxCompressRatio  = flag.Float64("max-compression-ratio", defaultMaxCompressionRatio, "max uncompressed/compressed ratio per ZIP entry")
+		token            = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
+		heartbeat        = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
+		maxArchiveBytes  = flag.Int64("max-archive-bytes", defaultMaxArchiveBytes, "max compressed OOXML archive bytes")
+		maxUncompressed  = flag.Int64("max-uncompressed-bytes", defaultMaxUncompressedBytes, "max total uncompressed OOXML bytes")
+		maxZipEntries    = flag.Int("max-zip-entries", defaultMaxZipEntries, "max ZIP entries per OOXML archive")
+		maxCompressRatio = flag.Float64("max-compression-ratio", defaultMaxCompressionRatio, "max uncompressed/compressed ratio per ZIP entry")
+		typstBin         = flag.String("typst-bin", os.Getenv("FDBASE_TYPST_BIN"), "optional path to Typst CLI binary (auto-detected via PATH if empty)")
+		typstFontDir     = flag.String("typst-font-dir", os.Getenv("FDBASE_TYPST_FONT_DIR"), "optional font directory passed to Typst via --font-path")
+		typstTimeout     = flag.Duration("typst-timeout", defaultTypstTimeout, "timeout for Typst PDF compilation")
 	)
 	flag.Parse()
 	wireCfg := wireFlags.Resolve()
@@ -44,6 +47,9 @@ func main() {
 		Token:             *token,
 		HeartbeatInterval: *heartbeat,
 		ZipLimits:         limits,
+		TypstBin:          *typstBin,
+		TypstFontDir:      *typstFontDir,
+		TypstTimeout:      *typstTimeout,
 	})
 	if err != nil {
 		slog.Error("init ext-office-tools plugin failed", "error", scrubSecrets(err.Error(), *token))

@@ -19,6 +19,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/xuri/excelize/v2"
 )
 
 func buildTestZip(t *testing.T, entries map[string]string) []byte {
@@ -164,20 +165,26 @@ func TestManifestComplianceAndToolList(t *testing.T) {
 	if err := json.Unmarshal(rawList, &listedTools); err != nil {
 		t.Fatalf("unmarshal tool.list: %v", err)
 	}
-	if len(listedTools) != 4 {
-		t.Fatalf("expected 4 tools, got %d", len(listedTools))
+	if len(listedTools) != 8 {
+		t.Fatalf("expected 8 tools, got %d", len(listedTools))
 	}
-	byName := make(map[string]extsdk.ToolSpec, 4)
+	byName := make(map[string]extsdk.ToolSpec, 8)
 	for _, spec := range listedTools {
 		if err := spec.Validate(); err != nil {
 			t.Fatalf("invalid tool spec %s: %v", spec.Name, err)
 		}
 		byName[spec.Name] = spec
 	}
-	if !byName[ToolInspectTemplate].ReadOnly || byName[ToolInspectTemplate].RiskLevel != extsdk.RiskL0 {
-		t.Fatalf("inspect_template must be ReadOnly L0, got %+v", byName[ToolInspectTemplate])
+	for _, readTool := range []string{ToolInspectTemplate, ToolInspectFidelity, ToolExtractWorkbookIR} {
+		spec, ok := byName[readTool]
+		if !ok {
+			t.Fatalf("missing read-only tool %q", readTool)
+		}
+		if !spec.ReadOnly || spec.RiskLevel != extsdk.RiskL0 {
+			t.Fatalf("%s must be ReadOnly L0, got %+v", readTool, spec)
+		}
 	}
-	for _, writeTool := range []string{ToolFillDocxTemplate, ToolRenderXLSXReport, ToolBuildPPTX} {
+	for _, writeTool := range []string{ToolFillDocxTemplate, ToolRenderXLSXReport, ToolBuildPPTX, ToolFillPPTXTemplate, ToolRenderPDFTypst} {
 		spec, ok := byName[writeTool]
 		if !ok {
 			t.Fatalf("missing tool %q", writeTool)
@@ -495,22 +502,43 @@ func TestRenderXLSXReport_MultiSheet_Formulas_Freeze_AndWellFormed(t *testing.T)
 		}
 	}
 
-	sheet1 := string(arch.Files["xl/worksheets/sheet1.xml"])
-	checks := []string{
-		`<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>`,
-		`<c r="A1" s="1" t="inlineStr"><is><t>SKU</t></is></c>`,
-		`<c r="A2" t="inlineStr"><is><t>BL-400 &amp; Pro</t></is></c>`,
-		`<c r="B2"><v>500</v></c>`,
-		`<c r="C2"><v>18.5</v></c>`,
-		`<c r="D2"><f>B2*C2</f></c>`,
-		`<c r="E2" t="b"><v>1</v></c>`,
-		`<c r="D4"><f>SUM(D2:D3)</f></c>`,
-		`<autoFilter ref="A1:E4"/>`,
+	f, err := excelize.OpenReader(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("excelize.OpenReader(rendered xlsx): %v", err)
 	}
-	for _, want := range checks {
-		if !strings.Contains(sheet1, want) {
-			t.Fatalf("sheet1.xml missing expected XML %q\ngot:\n%s", want, sheet1)
-		}
+	defer func() { _ = f.Close() }()
+
+	if v, _ := f.GetCellValue("Quotation", "A1"); v != "SKU" {
+		t.Fatalf("expected header A1=SKU, got %q", v)
+	}
+	if sid, _ := f.GetCellStyle("Quotation", "A1"); sid == 0 {
+		t.Fatalf("expected bold header style on A1")
+	}
+	if v, _ := f.GetCellValue("Quotation", "A2"); v != "BL-400 & Pro" {
+		t.Fatalf("expected A2='BL-400 & Pro', got %q", v)
+	}
+	if v, _ := f.GetCellValue("Quotation", "B2"); v != "500" {
+		t.Fatalf("expected B2=500, got %q", v)
+	}
+	if v, _ := f.GetCellValue("Quotation", "C2"); v != "18.5" {
+		t.Fatalf("expected C2=18.5, got %q", v)
+	}
+	if formula, _ := f.GetCellFormula("Quotation", "D2"); formula != "B2*C2" {
+		t.Fatalf("expected D2 formula B2*C2, got %q", formula)
+	}
+	if v, _ := f.GetCellValue("Quotation", "E2"); !strings.EqualFold(v, "TRUE") {
+		t.Fatalf("expected E2=TRUE, got %q", v)
+	}
+	if formula, _ := f.GetCellFormula("Quotation", "D4"); formula != "SUM(D2:D3)" {
+		t.Fatalf("expected D4 formula SUM(D2:D3), got %q", formula)
+	}
+	panes, err := f.GetPanes("Quotation")
+	if err != nil || !panes.Freeze || panes.YSplit != 1 || panes.TopLeftCell != "A2" {
+		t.Fatalf("expected frozen top header pane on Quotation, got %+v (err=%v)", panes, err)
+	}
+	sheet1 := string(arch.Files["xl/worksheets/sheet1.xml"])
+	if !strings.Contains(sheet1, `autoFilter ref="A1:E4"`) && !strings.Contains(sheet1, `autoFilter ref="$A$1:$E$4"`) {
+		t.Fatalf("sheet1.xml missing expected autoFilter A1:E4\ngot:\n%s", sheet1)
 	}
 }
 
@@ -836,7 +864,12 @@ func verifyAllPackageRelationships(t *testing.T, arch *SafeZipArchive) {
 			if strings.EqualFold(item.TargetMode, "External") {
 				continue
 			}
-			resolved := path.Clean(path.Join(ownerDir, item.Target))
+			var resolved string
+			if strings.HasPrefix(item.Target, "/") {
+				resolved = strings.TrimPrefix(path.Clean(item.Target), "/")
+			} else {
+				resolved = path.Clean(path.Join(ownerDir, item.Target))
+			}
 			if _, exists := arch.Files[resolved]; !exists {
 				t.Fatalf("broken OOXML relationship in %s (%s -> %q resolved to %q): target not found in archive",
 					name, item.ID, item.Target, resolved)
