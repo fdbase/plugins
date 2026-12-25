@@ -2,7 +2,7 @@
   "schemaVersion": "fdbase.ext/v2",
   "id": "fdbase.ext-tencent-meeting",
   "slug": "ext-tencent-meeting",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "name": {
     "en": "Tencent Meeting Importer",
     "zh-CN": "腾讯会议导入插件"

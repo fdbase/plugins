@@ -352,16 +352,16 @@ func TestMeetingsSinkHardValidationsAndIngest(t *testing.T) {
 	basePayload := sampleMeetingPayload("eng", normalizer.QualityOfficialAPI, "rec_hard")
 	_ = normalizer.NormalizePayload(&basePayload, "eng")
 
-	t.Run("reject_tencent_meeting_source", func(t *testing.T) {
+	t.Run("reject_invalid_source", func(t *testing.T) {
 		p := basePayload
 		_, err := ms.Ingest(context.Background(), &p, MeetingsIngestOptions{
 			Enabled:   true,
 			SpaceSlug: "eng",
 			FDBasePAT: testPAT,
-			Source:    "tencent_meeting",
+			Source:    "bogus_source",
 		})
-		if err == nil || !strings.Contains(err.Error(), "tencent_meeting") {
-			t.Fatalf("expected source rejection for tencent_meeting, got %v", err)
+		if err == nil || !strings.Contains(err.Error(), "bogus_source") {
+			t.Fatalf("expected source rejection for bogus_source, got %v", err)
 		}
 	})
 
@@ -469,8 +469,8 @@ func TestMeetingsSinkHardValidationsAndIngest(t *testing.T) {
 	// Verify exact JSON body sent to POST /api/v1/spaces/{slug}/meetings.
 	mu.Lock()
 	defer mu.Unlock()
-	if createRawJSON["source"] != MeetingSourceIMImport {
-		t.Fatalf("expected source=%q, got %v", MeetingSourceIMImport, createRawJSON["source"])
+	if createRawJSON["source"] != MeetingSourceTencentMeeting {
+		t.Fatalf("expected source=%q, got %v", MeetingSourceTencentMeeting, createRawJSON["source"])
 	}
 	if createRawJSON["format"] != "json" {
 		t.Fatalf("expected format=json, got %v", createRawJSON["format"])
@@ -517,6 +517,134 @@ func TestMeetingsSinkHardValidationsAndIngest(t *testing.T) {
 	if err != nil || src != MeetingSourceUpload {
 		t.Fatalf("expected file_import -> upload, got src=%q err=%v", src, err)
 	}
+}
+
+func TestMeetingsSinkNativeTencentMeetingAndLegacyFallback(t *testing.T) {
+	const testPAT = "fdb_pat_fallback_secret_99"
+
+	basePayload := sampleMeetingPayload("eng", normalizer.QualityOfficialAPI, "rec_fb")
+	_ = normalizer.NormalizePayload(&basePayload, "eng")
+
+	t.Run("native_tencent_meeting_success", func(t *testing.T) {
+		var seenSources []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			seenSources = append(seenSources, fmt.Sprint(body["source"]))
+			if body["consent_ack"] != true || body["enable_cross_meeting_voiceprint"] != false {
+				http.Error(w, "pipl lock violated", http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(MeetingResponse{
+				ID:     "mtg_native_1",
+				Source: fmt.Sprint(body["source"]),
+				Status: "ready",
+			})
+		}))
+		defer srv.Close()
+
+		ms, err := NewMeetingsSink(MeetingsSinkConfig{APIBaseURL: srv.URL})
+		if err != nil {
+			t.Fatalf("NewMeetingsSink: %v", err)
+		}
+		res, err := ms.Ingest(context.Background(), &basePayload, MeetingsIngestOptions{
+			Enabled:   true,
+			SpaceSlug: "eng",
+			FDBasePAT: testPAT,
+		})
+		if err != nil {
+			t.Fatalf("native Ingest failed: %v", err)
+		}
+		if len(seenSources) != 1 || seenSources[0] != MeetingSourceTencentMeeting {
+			t.Fatalf("expected single POST with source=%q, got %v", MeetingSourceTencentMeeting, seenSources)
+		}
+		if res.Meeting == nil || res.Meeting.ID != "mtg_native_1" || res.Meeting.Source != MeetingSourceTencentMeeting {
+			t.Fatalf("unexpected native meeting response: %+v", res.Meeting)
+		}
+	})
+
+	t.Run("legacy_host_400_falls_back_to_im_import", func(t *testing.T) {
+		var (
+			mu       sync.Mutex
+			requests []map[string]any
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			requests = append(requests, body)
+			mu.Unlock()
+
+			src := fmt.Sprint(body["source"])
+			if src == MeetingSourceTencentMeeting {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"meetings: invalid input: unsupported source \"tencent_meeting\""}`))
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(MeetingResponse{
+				ID:     "mtg_legacy_1",
+				Source: src,
+				Status: "ready",
+			})
+		}))
+		defer srv.Close()
+
+		ms, err := NewMeetingsSink(MeetingsSinkConfig{APIBaseURL: srv.URL})
+		if err != nil {
+			t.Fatalf("NewMeetingsSink: %v", err)
+		}
+		res, err := ms.Ingest(context.Background(), &basePayload, MeetingsIngestOptions{
+			Enabled:   true,
+			SpaceSlug: "eng",
+			FDBasePAT: testPAT,
+		})
+		if err != nil {
+			t.Fatalf("legacy fallback Ingest failed: %v", err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(requests) != 2 {
+			t.Fatalf("expected 2 POST attempts (tencent_meeting -> im_import), got %d", len(requests))
+		}
+		if requests[0]["source"] != MeetingSourceTencentMeeting || requests[1]["source"] != MeetingSourceIMImport {
+			t.Fatalf("expected source sequence [%s, %s], got [%v, %v]",
+				MeetingSourceTencentMeeting, MeetingSourceIMImport, requests[0]["source"], requests[1]["source"])
+		}
+		if requests[1]["consent_ack"] != true || requests[1]["enable_cross_meeting_voiceprint"] != false {
+			t.Fatalf("PIPL hard locks violated on fallback retry: %+v", requests[1])
+		}
+		if res.Meeting == nil || res.Meeting.ID != "mtg_legacy_1" || res.Meeting.Source != MeetingSourceIMImport {
+			t.Fatalf("unexpected fallback meeting response: %+v", res.Meeting)
+		}
+	})
+
+	t.Run("unrelated_400_does_not_retry", func(t *testing.T) {
+		var attempts int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&attempts, 1)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"meetings: invalid input: title is required"}`))
+		}))
+		defer srv.Close()
+
+		ms, err := NewMeetingsSink(MeetingsSinkConfig{APIBaseURL: srv.URL})
+		if err != nil {
+			t.Fatalf("NewMeetingsSink: %v", err)
+		}
+		_, err = ms.Ingest(context.Background(), &basePayload, MeetingsIngestOptions{
+			Enabled:   true,
+			SpaceSlug: "eng",
+			FDBasePAT: testPAT,
+		})
+		if err == nil {
+			t.Fatalf("expected error on unrelated 400")
+		}
+		if got := atomic.LoadInt32(&attempts); got != 1 {
+			t.Fatalf("expected 1 attempt without fallback on unrelated 400, got %d", got)
+		}
+	})
 }
 
 func TestKBConnectorSyncDeltaPaginationAndRevBumping(t *testing.T) {

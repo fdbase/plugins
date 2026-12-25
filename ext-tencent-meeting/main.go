@@ -16,7 +16,7 @@ import (
 )
 
 // Version is injected at release build time via -ldflags "-X main.Version=...".
-var Version = "0.1.0"
+var Version = "0.2.0"
 
 func main() {
 	wireFlags := wireenv.RegisterFlags(flag.CommandLine, wireenv.TransportReverseWS)

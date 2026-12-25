@@ -29,6 +29,9 @@ func TestManifestV2ValidAndMigrationsLoaded(t *testing.T) {
 	if m.Slug != defaultPluginSlug {
 		t.Fatalf("expected slug %q, got %q", defaultPluginSlug, m.Slug)
 	}
+	if m.Version != "0.2.0" || Version != "0.2.0" {
+		t.Fatalf("expected version 0.2.0, got manifest=%q main=%q", m.Version, Version)
+	}
 	migs, err := LoadMigrations()
 	if err != nil || len(migs) == 0 {
 		t.Fatalf("expected embedded migrations, got len=%d err=%v", len(migs), err)
@@ -447,5 +450,264 @@ func TestStandaloneWebhookMux(t *testing.T) {
 	_ = pResp.Body.Close()
 	if pResp.StatusCode != http.StatusOK || string(pBody) != adapters.WebhookAckBody {
 		t.Fatalf("expected exact ack %q, got status=%d body=%q", adapters.WebhookAckBody, pResp.StatusCode, string(pBody))
+	}
+}
+
+func TestConnectorIngestWebhookUnifiedGateway(t *testing.T) {
+	ctx := context.Background()
+	token := "wh_gateway_secret_tok_987"
+	aesKey := "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG" // 43 chars
+
+	plug, err := NewPlugin(PluginConfig{})
+	if err != nil {
+		t.Fatalf("NewPlugin failed: %v", err)
+	}
+	defer plug.Close()
+
+	// 1. tool.list MUST STILL expose ZERO connector.* tools (zero collision with other connectors).
+	rawList, rpcErr := plug.Dispatch(ctx, wireclient.MethodToolList, nil)
+	if rpcErr != nil {
+		t.Fatalf("tool.list failed: %+v", rpcErr)
+	}
+	var tools []extsdk.ToolSpec
+	if err := json.Unmarshal(rawList, &tools); err != nil {
+		t.Fatalf("unmarshal tool.list failed: %v", err)
+	}
+	for _, spec := range tools {
+		if strings.HasPrefix(spec.Name, "connector.") {
+			t.Fatalf("tool.list MUST NOT expose %q", spec.Name)
+		}
+	}
+
+	// 2. Verify live Wire v2 frame rewriting routes incoming connector.ingest_webhook tool.invoke frames.
+	liveWHFrame := []byte(`{"jsonrpc":"2.0","id":9,"method":"tool.invoke","params":{"tool_name":"connector.ingest_webhook","arguments":{"method":"GET"}}}`)
+	rewritten := rewriteIncomingConnectorToolFrame(liveWHFrame)
+	if !strings.Contains(string(rewritten), internalMethodConnectorInvoke) {
+		t.Fatalf("expected connector.ingest_webhook tool.invoke frame rewritten to %q, got %s", internalMethodConnectorInvoke, string(rewritten))
+	}
+
+	ts := "1713160200"
+	nonce := "654321"
+	checkPlain := "fdbase-unified-gateway-challenge-ok"
+	checkB64 := base64.StdEncoding.EncodeToString([]byte(checkPlain))
+	getSig := adapters.ComputeWebhookSignature(token, ts, nonce, checkB64)
+
+	// 3a. GET challenge via direct Wire v2 RPC method `connector.ingest_webhook` (fdbase PR #238 Hub.IngestConnectorWebhook).
+	rpcGetParams, _ := json.Marshal(map[string]any{
+		"principal": map[string]any{"org_id": "org_1"},
+		"request": map[string]any{
+			"connector_id": "conn_wemeet_1",
+			"space_slug":   "eng",
+			"source_table": "meetings",
+			"method":       "GET",
+			"query":        map[string]string{"check_str": checkB64},
+			"headers": map[string]string{
+				"Timestamp": ts,
+				"Nonce":     nonce,
+				"Signature": getSig,
+			},
+			"secrets": map[string]string{
+				"webhook_token":    token,
+				"encoding_aes_key": aesKey,
+			},
+		},
+	})
+	rawRPCGet, rpcErr := plug.Dispatch(ctx, ToolConnectorIngestWebhook, rpcGetParams)
+	if rpcErr != nil {
+		t.Fatalf("direct RPC connector.ingest_webhook GET failed: %+v", rpcErr)
+	}
+	var rpcGetResp ingestWebhookResponse
+	if err := json.Unmarshal(rawRPCGet, &rpcGetResp); err != nil {
+		t.Fatalf("unmarshal GET response failed: %v", err)
+	}
+	if !rpcGetResp.Verified || rpcGetResp.Rejected ||
+		rpcGetResp.ChallengePlaintext != checkPlain ||
+		rpcGetResp.ResponseContentType != "text/plain" ||
+		rpcGetResp.ResponseBody != checkPlain {
+		t.Fatalf("unexpected direct RPC GET challenge response: %+v", rpcGetResp)
+	}
+
+	// 3b. GET challenge via point-to-point `tool.invoke` (`connector.ingest_webhook`) using plugin-configured secrets.
+	plugWithSecrets, err := NewPlugin(PluginConfig{
+		InitialSecrets: &RuntimeSecrets{
+			WebhookToken:   token,
+			EncodingAESKey: aesKey,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPlugin with secrets failed: %v", err)
+	}
+	defer plugWithSecrets.Close()
+
+	toolGetArgs, _ := json.Marshal(map[string]any{
+		"method": "GET",
+		"query":  map[string]string{"check_str": checkB64},
+		"headers": map[string]string{
+			"timestamp": ts,
+			"nonce":     nonce,
+			"signature": getSig,
+		},
+	})
+	toolGetParams, _ := json.Marshal(extsdk.ToolInvocation{
+		ToolName:  ToolConnectorIngestWebhook,
+		Arguments: toolGetArgs,
+	})
+	rawToolGet, rpcErr := plugWithSecrets.Dispatch(ctx, wireclient.MethodToolInvoke, toolGetParams)
+	if rpcErr != nil {
+		t.Fatalf("tool.invoke connector.ingest_webhook GET failed: %+v", rpcErr)
+	}
+	var toolGetRes extsdk.ToolResult
+	if err := json.Unmarshal(rawToolGet, &toolGetRes); err != nil || toolGetRes.IsError {
+		t.Fatalf("unexpected tool.invoke GET result: %+v err=%v", toolGetRes, err)
+	}
+	var toolGetResp ingestWebhookResponse
+	if err := json.Unmarshal(toolGetRes.Data, &toolGetResp); err != nil {
+		t.Fatalf("unmarshal tool.invoke GET data failed: %v", err)
+	}
+	if !toolGetResp.Verified || toolGetResp.ChallengePlaintext != checkPlain || toolGetResp.ResponseBody != checkPlain || toolGetResp.ResponseContentType != "text/plain" {
+		t.Fatalf("unexpected tool.invoke GET challenge data: %+v", toolGetResp)
+	}
+
+	// 3c. GET challenge with invalid signature MUST fail-closed and never leak secret token.
+	badGetParams, _ := json.Marshal(map[string]any{
+		"request": map[string]any{
+			"method": "GET",
+			"query":  map[string]string{"check_str": checkB64},
+			"headers": map[string]string{
+				"timestamp": ts,
+				"nonce":     nonce,
+				"signature": "0000000000000000000000000000000000000000",
+			},
+			"secrets": map[string]string{"webhook_token": token},
+		},
+	})
+	rawBadGet, rpcErr := plug.Dispatch(ctx, ToolConnectorIngestWebhook, badGetParams)
+	if rpcErr != nil {
+		t.Fatalf("bad sig GET returned RPC error instead of fail-closed response: %+v", rpcErr)
+	}
+	var badGetResp ingestWebhookResponse
+	_ = json.Unmarshal(rawBadGet, &badGetResp)
+	if badGetResp.Verified || !badGetResp.Rejected || badGetResp.ChallengePlaintext != "" {
+		t.Fatalf("expected fail-closed rejection on bad GET signature, got %+v", badGetResp)
+	}
+	if strings.Contains(badGetResp.Reason, token) {
+		t.Fatalf("fail-closed reason leaked webhook token: %q", badGetResp.Reason)
+	}
+
+	// 4a. POST encrypted AES-256-CBC event via direct Wire v2 RPC (`raw_body` base64 bytes, matching fdbase PR #238).
+	eventJSON := `{"event":"meeting.end","trace_id":"tr_gw_rpc_001","payload":[{"operate_time":1713160300}]}`
+	encData, err := adapters.EncryptWebhookPayload(aesKey, []byte(eventJSON), "")
+	if err != nil {
+		t.Fatalf("EncryptWebhookPayload failed: %v", err)
+	}
+	postSig := adapters.ComputeWebhookSignature(token, ts, nonce, encData)
+	postBody, _ := json.Marshal(map[string]string{"data": encData})
+
+	rpcPostParams, _ := json.Marshal(map[string]any{
+		"principal": map[string]any{"org_id": "org_1"},
+		"request": map[string]any{
+			"connector_id": "conn_wemeet_1",
+			"space_slug":   "eng",
+			"source_table": "meetings",
+			"method":       "POST",
+			"headers": map[string]string{
+				"Timestamp": ts,
+				"Nonce":     nonce,
+				"Signature": postSig,
+			},
+			"raw_body": postBody,
+			"secrets": map[string]string{
+				"webhook_token":    token,
+				"encoding_aes_key": aesKey,
+			},
+		},
+	})
+	rawRPCPost, rpcErr := plug.Dispatch(ctx, ToolConnectorIngestWebhook, rpcPostParams)
+	if rpcErr != nil {
+		t.Fatalf("direct RPC connector.ingest_webhook POST failed: %+v", rpcErr)
+	}
+	var rpcPostResp ingestWebhookResponse
+	if err := json.Unmarshal(rawRPCPost, &rpcPostResp); err != nil {
+		t.Fatalf("unmarshal POST response failed: %v", err)
+	}
+	if !rpcPostResp.Verified || rpcPostResp.Rejected ||
+		rpcPostResp.DeliveryID != "tr_gw_rpc_001" ||
+		rpcPostResp.EventType != adapters.EventMeetingEnd ||
+		rpcPostResp.ResponseContentType != "text/plain" ||
+		rpcPostResp.ResponseBody != adapters.WebhookAckBody {
+		t.Fatalf("unexpected direct RPC POST response: %+v", rpcPostResp)
+	}
+
+	// Verify trace_id was recorded in store (dedupe ledger).
+	insertedAgain, err := plug.store.RecordWebhookEvent(ctx, "tr_gw_rpc_001", adapters.EventMeetingEnd)
+	if err != nil || insertedAgain {
+		t.Fatalf("expected tr_gw_rpc_001 to already be recorded in store, got inserted=%v err=%v", insertedAgain, err)
+	}
+
+	// 4b. POST encrypted event via point-to-point `tool.invoke` (`body` JSON object) + invalid sig fail-closed check.
+	event2JSON := `{"event":"recording.completed","trace_id":"tr_gw_tool_002","payload":[{"operate_time":1713160400}]}`
+	encData2, err := adapters.EncryptWebhookPayload(aesKey, []byte(event2JSON), "")
+	if err != nil {
+		t.Fatalf("EncryptWebhookPayload 2 failed: %v", err)
+	}
+	postSig2 := adapters.ComputeWebhookSignature(token, ts, nonce, encData2)
+	toolPostArgs, _ := json.Marshal(map[string]any{
+		"method": "POST",
+		"headers": map[string]string{
+			"timestamp": ts,
+			"nonce":     nonce,
+			"signature": postSig2,
+		},
+		"body": map[string]string{"data": encData2},
+	})
+	toolPostParams, _ := json.Marshal(extsdk.ToolInvocation{
+		ToolName:  ToolConnectorIngestWebhook,
+		Arguments: toolPostArgs,
+	})
+	rawToolPost, rpcErr := plugWithSecrets.Dispatch(ctx, wireclient.MethodToolInvoke, toolPostParams)
+	if rpcErr != nil {
+		t.Fatalf("tool.invoke connector.ingest_webhook POST failed: %+v", rpcErr)
+	}
+	var toolPostRes extsdk.ToolResult
+	if err := json.Unmarshal(rawToolPost, &toolPostRes); err != nil || toolPostRes.IsError {
+		t.Fatalf("unexpected tool.invoke POST result: %+v err=%v", toolPostRes, err)
+	}
+	var toolPostResp ingestWebhookResponse
+	if err := json.Unmarshal(toolPostRes.Data, &toolPostResp); err != nil {
+		t.Fatalf("unmarshal tool.invoke POST data failed: %v", err)
+	}
+	if !toolPostResp.Verified || toolPostResp.DeliveryID != "tr_gw_tool_002" ||
+		toolPostResp.ResponseContentType != "text/plain" ||
+		toolPostResp.ResponseBody != adapters.WebhookAckBody {
+		t.Fatalf("unexpected tool.invoke POST data: %+v", toolPostResp)
+	}
+
+	// 4c. POST with invalid signature via tool.invoke -> IsError=true + verified=false/rejected=true.
+	badToolPostArgs, _ := json.Marshal(map[string]any{
+		"method": "POST",
+		"headers": map[string]string{
+			"timestamp": ts,
+			"nonce":     nonce,
+			"signature": "bad-sig",
+		},
+		"body": map[string]string{"data": encData2},
+	})
+	badToolPostParams, _ := json.Marshal(extsdk.ToolInvocation{
+		ToolName:  ToolConnectorIngestWebhook,
+		Arguments: badToolPostArgs,
+	})
+	rawBadToolPost, rpcErr := plugWithSecrets.Dispatch(ctx, wireclient.MethodToolInvoke, badToolPostParams)
+	if rpcErr != nil {
+		t.Fatalf("tool.invoke bad POST returned unexpected RPC error: %+v", rpcErr)
+	}
+	var badToolPostRes extsdk.ToolResult
+	_ = json.Unmarshal(rawBadToolPost, &badToolPostRes)
+	if !badToolPostRes.IsError {
+		t.Fatalf("expected IsError=true for invalid POST signature via tool.invoke, got %+v", badToolPostRes)
+	}
+	var badToolPostResp ingestWebhookResponse
+	_ = json.Unmarshal(badToolPostRes.Data, &badToolPostResp)
+	if badToolPostResp.Verified || !badToolPostResp.Rejected {
+		t.Fatalf("expected verified=false rejected=true, got %+v", badToolPostResp)
 	}
 }
