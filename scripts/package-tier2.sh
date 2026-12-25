@@ -21,7 +21,9 @@ Usage: $(basename "$0") [options]
                         channel-whatsapp-cloud, channel-teams,
                         ext-conn-feishu-docs, ext-conn-notion, ext-conn-confluence,
                         ext-conn-m365, ext-office-preview, ext-office-tools,
-                        ext-office-wopi, ext-office-wps, ext-office-yozo
+                        ext-office-wopi, ext-office-wps, ext-office-yozo,
+                        ext-external-portal, ext-matrix-extractor,
+                        ext-ambient-capture, ext-atomic-handover, ext-ceo-cockpit
   --targets <csv>       OS/Arch targets (default: linux/amd64,linux/arm64,darwin/arm64)
   --version <semver>    Package version without leading v (default: 0.9.0)
   --out-dir <path>      Output directory (default: ./dist)
@@ -56,6 +58,11 @@ ALL_PLUGINS=(
   "ext-office-wopi"
   "ext-office-wps"
   "ext-office-yozo"
+  "ext-external-portal"
+  "ext-matrix-extractor"
+  "ext-ambient-capture"
+  "ext-atomic-handover"
+  "ext-ceo-cockpit"
 )
 
 if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
@@ -190,7 +197,7 @@ for target in "${TARGET_LIST[@]}"; do
         cp "${bin_path}" "${stage}/sidecar/bin/fdbase-channel-plugin"
         cp "${REPO_ROOT}/${slug}/fdbase-extension.json" "${stage}/fdbase-extension.json"
         ;;
-      ext-conn-feishu-docs|ext-conn-notion|ext-conn-confluence|ext-conn-m365|ext-office-preview|ext-office-tools|ext-office-wopi|ext-office-wps|ext-office-yozo)
+      ext-conn-feishu-docs|ext-conn-notion|ext-conn-confluence|ext-conn-m365|ext-office-preview|ext-office-tools|ext-office-wopi|ext-office-wps|ext-office-yozo|ext-external-portal|ext-matrix-extractor|ext-ambient-capture|ext-atomic-handover|ext-ceo-cockpit)
         bin_path="$(build_binary_once "./${slug}" "${slug}" "${os}" "${arch}")"
         cp "${bin_path}" "${stage}/sidecar/bin/${slug}"
         cp "${REPO_ROOT}/${slug}/fdbase-extension.json" "${stage}/fdbase-extension.json"

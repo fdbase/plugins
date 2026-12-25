@@ -441,10 +441,14 @@ func anyToString(v any) string {
 
 func safeTruncate(s string, maxLen int) string {
 	s = strings.TrimSpace(s)
-	if maxLen <= 0 || len(s) <= maxLen {
+	if maxLen <= 0 {
 		return s
 	}
-	return s[:maxLen]
+	runes := []rune(s)
+	if len(runes) <= maxLen {
+		return s
+	}
+	return string(runes[:maxLen])
 }
 
 // ensureErrNotExist helper for readability.

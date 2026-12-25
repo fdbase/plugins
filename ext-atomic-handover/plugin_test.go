@@ -154,6 +154,14 @@ func TestManifestCompliance_ZeroJargon_AndToolSpecs(t *testing.T) {
 	}
 	defer plug.Close()
 
+	m2Direct, err := extsdk.ParseManifestV2(embeddedManifest)
+	if err != nil {
+		t.Fatalf("extsdk.ParseManifestV2: %v", err)
+	}
+	if m2Direct.SchemaVersion != extsdk.SchemaVersionV2 {
+		t.Fatalf("expected schemaVersion %q, got %q", extsdk.SchemaVersionV2, m2Direct.SchemaVersion)
+	}
+
 	m1 := plug.ManifestV1()
 	if err := m1.Validate(); err != nil {
 		t.Fatalf("ManifestV1.Validate: %v", err)
@@ -854,5 +862,21 @@ func TestHTTPInvokeRoutes_AndConcurrentRaceSafety(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatalf("concurrent race worker error: %v", err)
+	}
+}
+
+func TestStateFilePathTraversalRejected(t *testing.T) {
+	badPaths := []string{
+		"../escape.json",
+		"subdir/../../escape.json",
+		"bad\x00path.json",
+		"bad\npath.json",
+		".",
+		"/",
+	}
+	for _, p := range badPaths {
+		if _, err := NewHandoverStore(p); err == nil {
+			t.Fatalf("expected NewHandoverStore(%q) to fail, got nil", p)
+		}
 	}
 }

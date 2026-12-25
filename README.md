@@ -1,8 +1,8 @@
 # FDBase Official Plugins (`github.com/fdbase/plugins`)
 
-Official plugins for [FDBase](https://github.com/fdbase/fdbase) — 16 standalone plugins covering IM chat channels, enterprise knowledge base connectors, and Office document preview, editing, and AI generation suites. Each plugin lives in its own folder with a manifest, an `icon.svg`, and user-facing docs (`README.md` / `README.zh-CN.md`), following the [FDBase Extension Standard](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md).
+Official plugins for [FDBase](https://github.com/fdbase/fdbase) — 21 standalone plugins covering IM chat channels, enterprise knowledge base connectors, Office document suites, and offline business operations flagship plugins. Each plugin lives in its own folder with a manifest, an `icon.svg`, and user-facing docs (`README.md` / `README.zh-CN.md`), following the [FDBase Extension Standard](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md).
 
-## Included Plugins (16)
+## Included Plugins (21)
 
 ### IM Channels (7)
 Connect your team's daily chat tool so members can ask AI questions and approve actions right inside chat:
@@ -28,6 +28,14 @@ Preview, collaboratively edit, and AI-generate Office documents (Word, Excel, Po
 - [`ext-office-wopi`](ext-office-wopi/) — Office WOPI Collaborative Editor (Collabora Online / ONLYOFFICE >= 10.0)
 - [`ext-office-wps`](ext-office-wps/) — WPS WebOffice (thin callback adapter for customer-hosted WPS server)
 - [`ext-office-yozo`](ext-office-yozo/) — Yozo DCS Office Preview (thin preview adapter for customer-hosted Yozo DCS server)
+
+### Business & Operations Flagship Plugins (5)
+Pure-offline business automation plugins for daily sales, procurement, finance, HR offboarding, and executive decision-making:
+- [`ext-external-portal`](ext-external-portal/) — External Partner Portal (login-free, time-limited reconciliation links with automatic cost/margin stripping, internal whisper isolation, line-item disputes, and tamper-evident e-signoff)
+- [`ext-matrix-extractor`](ext-matrix-extractor/) — Batch Document Matrix (concurrent extraction of contracts, quotes, customs forms, and invoices with page/snippet traceability, cross-document comparison, and red-line risk scanning)
+- [`ext-ambient-capture`](ext-ambient-capture/) — Instant Capture & Auto-Fill (turn order emails, voice transcripts, OCR slips, and chat forwards into pre-checked drafts, bilingual quotations, reconciliation records, and weekly reports)
+- [`ext-atomic-handover`](ext-atomic-handover/) — One-Click Employee Handover (inventory and atomically transfer customer accounts, orders, receivables, reconciliation pages, approvals, and AI assistants with dry-run checks, one-click rollback, and auto-compiled customer playbooks)
+- [`ext-ceo-cockpit`](ext-ceo-cockpit/) — Executive Profit Cockpit (exact integer-cent true profit breakdown, overdue receivables aging, stagnant inventory & delayed delivery scanning, risk alerts, and 60-second executive morning brief)
 
 ## Standard Plugin Folder Structure
 
@@ -56,8 +64,13 @@ Every plugin folder follows the same layout so FDBase and the website store can 
   - `ghcr.io/fdbase/ext-office-wopi:<version>`
   - `ghcr.io/fdbase/ext-office-wps:<version>`
   - `ghcr.io/fdbase/ext-office-yozo:<version>`
+  - `ghcr.io/fdbase/ext-external-portal:<version>`
+  - `ghcr.io/fdbase/ext-matrix-extractor:<version>`
+  - `ghcr.io/fdbase/ext-ambient-capture:<version>`
+  - `ghcr.io/fdbase/ext-atomic-handover:<version>`
+  - `ghcr.io/fdbase/ext-ceo-cockpit:<version>`
 - **Release tags**:
-  - Full release (all 16 plugins): `v<semver>` (e.g. `v0.9.0`)
+  - Full release (all 21 plugins): `v<semver>` (e.g. `v0.9.0`)
   - Single-plugin release: `<slug>/v<semver>` (e.g. `channel-dingtalk/v0.9.0`, `ext-office-preview/v0.9.0`)
 
 ## Local Development & Verification

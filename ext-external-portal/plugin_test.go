@@ -863,3 +863,60 @@ func TestScrubSecrets(t *testing.T) {
 		}
 	}
 }
+
+func TestSignoffLongUnicodeTruncatedProofStillVerifies(t *testing.T) {
+	plug, err := NewPlugin(Config{SigningSecret: testSigningSecret})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer plug.Close()
+
+	res := invokeTool(t, plug, ToolPortalCreateLink, map[string]any{
+		"doc_no":       "DZ-UNICODE-01",
+		"partner_name": "华东客户",
+	})
+	if res.IsError {
+		t.Fatalf("create_link failed: %s", res.Content)
+	}
+	var created struct {
+		PortalID string `json:"portal_id"`
+		Token    string `json:"token"`
+	}
+	_ = json.Unmarshal(res.Data, &created)
+
+	longName := strings.Repeat("张总监", 60)      // 180 runes > 128
+	longStmt := strings.Repeat("已核对全部明细无误。", 120) // 1200 runes > 1000
+	signBody, _ := json.Marshal(ExternalSignoffInput{
+		SignerName: longName,
+		Statement:  longStmt,
+	})
+	signRes := invokeWireHTTP(t, plug, wireclient.HTTPInvokeParams{
+		Method:  http.MethodPost,
+		Path:    "/api/signoff",
+		Headers: map[string]string{"X-Portal-Token": created.Token},
+		Body:    signBody,
+	})
+	if signRes.StatusCode != http.StatusOK {
+		t.Fatalf("signoff status=%d body=%s", signRes.StatusCode, string(signRes.Body))
+	}
+
+	proofRes := invokeTool(t, plug, ToolPortalExportProof, map[string]any{
+		"portal_id": created.PortalID,
+	})
+	if proofRes.IsError {
+		t.Fatalf("export_proof failed: %s", proofRes.Content)
+	}
+	var bundle SignoffProofBundle
+	if err := json.Unmarshal(proofRes.Data, &bundle); err != nil {
+		t.Fatalf("unmarshal proof bundle: %v", err)
+	}
+	if !bundle.Verified {
+		t.Fatalf("expected truncated unicode signoff proof to verify, got note=%q", bundle.VerificationNote)
+	}
+	if len([]rune(bundle.Signoff.SignerName)) != 128 {
+		t.Fatalf("expected 128 runes for SignerName, got %d", len([]rune(bundle.Signoff.SignerName)))
+	}
+	if len([]rune(bundle.Signoff.Statement)) != 1000 {
+		t.Fatalf("expected 1000 runes for Statement, got %d", len([]rune(bundle.Signoff.Statement)))
+	}
+}

@@ -174,3 +174,107 @@ COPY --from=builder-ext-conn-m365 /etc/ssl/certs/ca-certificates.crt /etc/ssl/ce
 COPY --from=builder-ext-conn-m365 /out/fdbase-plugin /usr/local/bin/fdbase-plugin
 USER 10002:10002
 ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+# ==============================================================================
+# Dedicated multi-arch targets for Business & Operations Flagship plugins
+# ==============================================================================
+
+FROM builder-base AS builder-ext-external-portal
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.9.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-external-portal && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-external-portal
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-external-portal sidecar plugin (UID 10002)"
+COPY --from=builder-ext-external-portal /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-external-portal /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-matrix-extractor
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.9.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-matrix-extractor && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-matrix-extractor
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-matrix-extractor sidecar plugin (UID 10002)"
+COPY --from=builder-ext-matrix-extractor /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-matrix-extractor /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-ambient-capture
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.9.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-ambient-capture && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-ambient-capture
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-ambient-capture sidecar plugin (UID 10002)"
+COPY --from=builder-ext-ambient-capture /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-ambient-capture /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-atomic-handover
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.9.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-atomic-handover && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-atomic-handover
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-atomic-handover sidecar plugin (UID 10002)"
+COPY --from=builder-ext-atomic-handover /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-atomic-handover /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-ceo-cockpit
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.9.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-ceo-cockpit && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-ceo-cockpit
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-ceo-cockpit sidecar plugin (UID 10002)"
+COPY --from=builder-ext-ceo-cockpit /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-ceo-cockpit /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]

@@ -270,11 +270,19 @@ func (s *PortalStore) RevokePortal(portalID, revokedBy, reason string) (*PortalR
 	}
 	now := s.now().UTC()
 	if rec.Status != StatusRevoked {
+		prevStatus := rec.Status
+		prevRevokedAt := rec.RevokedAt
+		prevRevokedBy := rec.RevokedBy
+		prevReason := rec.RevokeReason
 		rec.Status = StatusRevoked
 		rec.RevokedAt = &now
 		rec.RevokedBy = strings.TrimSpace(revokedBy)
 		rec.RevokeReason = strings.TrimSpace(reason)
 		if err := s.persistLocked(); err != nil {
+			rec.Status = prevStatus
+			rec.RevokedAt = prevRevokedAt
+			rec.RevokedBy = prevRevokedBy
+			rec.RevokeReason = prevReason
 			return nil, err
 		}
 	}
@@ -706,15 +714,17 @@ func (s *PortalStore) SignoffPortal(tokenStr string, in ExternalSignoffInput, so
 	}
 
 	now := s.now().UTC()
-	proofHash := ComputeProofSHA256(rec.PortalID, rec.DocNo, docHash, signerName, ip, statement, now)
+	truncSignerName := safeTruncate(signerName, 128)
+	truncStatement := safeTruncate(statement, 1000)
+	proofHash := ComputeProofSHA256(rec.PortalID, rec.DocNo, docHash, truncSignerName, ip, truncStatement, now)
 	proofSig := s.signer.SignProof(proofHash)
 
 	signoff := &SignoffRecord{
 		SignoffID:      sid,
-		SignerName:     safeTruncate(signerName, 128),
+		SignerName:     truncSignerName,
 		SignerTitle:    safeTruncate(in.SignerTitle, 128),
 		SignerContact:  safeTruncate(in.SignerContact, 128),
-		Statement:      safeTruncate(statement, 1000),
+		Statement:      truncStatement,
 		SignedAt:       now,
 		SourceIP:       ip,
 		UserAgent:      safeTruncate(userAgent, 256),

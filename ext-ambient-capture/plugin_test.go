@@ -848,3 +848,19 @@ func invokeWireHTTP(t *testing.T, plug *Plugin, ctx context.Context, req wirecli
 	}
 	return out
 }
+
+func TestStorePathTraversalRejected(t *testing.T) {
+	badPaths := []string{
+		"../escape.json",
+		"nested/../../escape.json",
+		"bad\x00store.json",
+		"bad\r\nstore.json",
+		".",
+		"/",
+	}
+	for _, p := range badPaths {
+		if _, err := NewDraftStore(StoreConfig{StorePath: p}); err == nil {
+			t.Fatalf("expected NewDraftStore(%q) to fail, got nil", p)
+		}
+	}
+}

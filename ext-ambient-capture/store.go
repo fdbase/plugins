@@ -44,8 +44,34 @@ type DraftStore struct {
 	idemIdx map[string]string // idempotency_key -> draft_id
 }
 
+// validateStorePath rejects null/control bytes, parent-directory traversal segments, and bare root/current paths.
+func validateStorePath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(trimmed, '\x00') || strings.ContainsAny(trimmed, "\r\n") {
+		return "", errors.New("store_path contains forbidden control characters")
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(trimmed), "/") {
+		if seg == ".." {
+			return "", errors.New("store_path path traversal segment \"..\" is forbidden")
+		}
+	}
+	cleaned := filepath.Clean(trimmed)
+	if cleaned == "." || cleaned == "/" {
+		return "", fmt.Errorf("store_path cannot be %q", cleaned)
+	}
+	return cleaned, nil
+}
+
 // NewDraftStore constructs a DraftStore and loads existing JSON state if StorePath exists.
 func NewDraftStore(cfg StoreConfig) (*DraftStore, error) {
+	cleanPath, err := validateStorePath(cfg.StorePath)
+	if err != nil {
+		return nil, err
+	}
+	cfg.StorePath = cleanPath
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -110,7 +136,7 @@ func (s *DraftStore) persistLocked() error {
 		return nil
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create store directory: %w", err)
 	}
 	snap := persistedSnapshot{
@@ -138,6 +164,10 @@ func (s *DraftStore) persistLocked() error {
 			_ = os.Remove(tmpName)
 		}
 	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp store file: %w", err)
+	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("write temp store file: %w", err)

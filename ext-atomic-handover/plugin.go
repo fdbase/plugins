@@ -44,36 +44,12 @@ type Plugin struct {
 	now        func() time.Time
 }
 
-type manifestExtras struct {
-	Provides       []string `json:"provides,omitempty"`
-	DeclaredScopes []string `json:"declaredScopes,omitempty"`
-}
-
 func loadEmbeddedManifest() (*extsdk.Manifest, *extsdk.ManifestV2, error) {
-	m1, err := extsdk.ParseManifest(embeddedManifest)
+	m2, err := extsdk.ParseManifestV2(embeddedManifest)
 	if err != nil {
-		// Fallback to v2 parser if embedded manifest uses schemaVersion v2 directly.
-		m2, v2Err := extsdk.ParseManifestV2(embeddedManifest)
-		if v2Err != nil {
-			return nil, nil, fmt.Errorf("parse embedded handover manifest: v1=%v; v2=%v", err, v2Err)
-		}
-		return m2.ToManifestV1(), m2, nil
+		return nil, nil, fmt.Errorf("parse embedded handover manifest v2: %w", err)
 	}
-
-	m2 := extsdk.FromManifestV1(m1)
-	var extras manifestExtras
-	if err := json.Unmarshal(embeddedManifest, &extras); err == nil {
-		if len(extras.Provides) > 0 {
-			m2.Provides = append([]string(nil), extras.Provides...)
-		}
-		if len(extras.DeclaredScopes) > 0 {
-			m2.DeclaredScopes = append([]string(nil), extras.DeclaredScopes...)
-		}
-	}
-	if err := m2.Validate(); err != nil {
-		return nil, nil, fmt.Errorf("validate upgraded handover manifest v2: %w", err)
-	}
-	return m1, m2, nil
+	return m2.ToManifestV1(), m2, nil
 }
 
 // NewPlugin validates the embedded manifest, initializes the store & engine,

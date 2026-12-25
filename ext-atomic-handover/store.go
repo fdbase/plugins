@@ -26,14 +26,32 @@ type HandoverStore struct {
 	assets    map[string]*LiveAssetState
 }
 
+// validateStateFilePath rejects null/control bytes, parent-directory traversal segments, and bare root/current paths.
+func validateStateFilePath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(trimmed, '\x00') || strings.ContainsAny(trimmed, "\r\n") {
+		return "", errors.New("state_file contains forbidden control characters")
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(trimmed), "/") {
+		if seg == ".." {
+			return "", errors.New("state_file path traversal segment \"..\" is forbidden")
+		}
+	}
+	cleaned := filepath.Clean(trimmed)
+	if cleaned == "." || cleaned == "/" {
+		return "", fmt.Errorf("state_file cannot be %q", cleaned)
+	}
+	return cleaned, nil
+}
+
 // NewHandoverStore creates an in-memory store, optionally backed by an atomic local JSON file.
 func NewHandoverStore(stateFile string) (*HandoverStore, error) {
-	cleaned := strings.TrimSpace(stateFile)
-	if cleaned != "" {
-		if strings.ContainsRune(cleaned, 0) {
-			return nil, errors.New("state_file contains null byte")
-		}
-		cleaned = filepath.Clean(cleaned)
+	cleaned, err := validateStateFilePath(stateFile)
+	if err != nil {
+		return nil, err
 	}
 
 	s := &HandoverStore{
