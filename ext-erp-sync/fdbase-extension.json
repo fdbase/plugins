@@ -1,0 +1,233 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-erp-sync",
+  "slug": "ext-erp-sync",
+  "version": "1.0.0",
+  "name": {
+    "en": "Kingdee, Yonyou & Database Sync",
+    "zh-CN": "金蝶用友与主流数据库同步"
+  },
+  "description": {
+    "en": "Safely sync customers, products, inventory, orders, receivables, and invoices from Kingdee K3Cloud, Yonyou YonSuite/U8, PostgreSQL read-only views, and CSV/structured bridges into FDBase with incremental cursors, dry-run reconciliation, conflict guardrails, and strict SSRF and secret protection.",
+    "zh-CN": "安全对接金蝶云星空、用友 YonSuite/U8、PostgreSQL 只读视图与增量快照桥接，支持增量游标断点续传、试跑对账预览、整数分金额归一、冲突留痕裁决以及严格的凭据脱敏与 SSRF 防护。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "unix_socket",
+    "healthcheck": "/healthz"
+  },
+  "storage": {
+    "pgIsolation": "app_schema",
+    "schemaName": "app_erp_sync",
+    "migrationsDir": "./migrations"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "default_kingdee_endpoint": {
+        "type": "string",
+        "format": "uri",
+        "default": "https://api.kingdee.com",
+        "title": "Default Kingdee K3Cloud Endpoint",
+        "description": "Default HTTPS gateway URL for Kingdee K3Cloud WebAPI connections."
+      },
+      "default_kingdee_app_secret": {
+        "type": "string",
+        "title": "Default Kingdee App Secret",
+        "description": "Optional default Kingdee K3Cloud WebAPI application secret used when a connection omits a per-connection secret.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "default_yonyou_endpoint": {
+        "type": "string",
+        "format": "uri",
+        "default": "https://open.yonyoucloud.com",
+        "title": "Default Yonyou OpenAPI Endpoint",
+        "description": "Default HTTPS OpenAPI endpoint for Yonyou YonSuite/U8 connections."
+      },
+      "default_yonyou_app_secret": {
+        "type": "string",
+        "title": "Default Yonyou App Secret",
+        "description": "Optional default Yonyou OpenAPI application secret used to sign token requests.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "default_postgres_readonly_dsn": {
+        "type": "string",
+        "title": "Default Read-Only PostgreSQL DSN",
+        "description": "Optional default read-only PostgreSQL connection string (password protected, never logged or returned).",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "default_api_token": {
+        "type": "string",
+        "title": "Default Connector API Token",
+        "description": "Optional fallback bearer token for ERP/bridge connectors.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "default_password": {
+        "type": "string",
+        "title": "Default Connector Password",
+        "description": "Optional fallback login password for ERP connectors.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "default_batch_limit": {
+        "type": "integer",
+        "default": 200,
+        "minimum": 1,
+        "maximum": 2000,
+        "title": "Default Sync Batch Limit",
+        "description": "Maximum number of source rows processed in a single incremental sync batch."
+      },
+      "default_timeout_seconds": {
+        "type": "integer",
+        "default": 30,
+        "minimum": 5,
+        "maximum": 120,
+        "title": "Default Connector Timeout (Seconds)",
+        "description": "Network and query timeout in seconds for outbound ERP API and read-only SQL requests."
+      }
+    }
+  },
+  "provides": [
+    "cap.erp.sync/v1",
+    "http.invoke",
+    "http.assets",
+    "fdb.tool.provider",
+    "tool.erp.upsert_connection",
+    "tool.erp.list_connections",
+    "tool.erp.test_connection",
+    "tool.erp.sync_run",
+    "tool.erp.list_records",
+    "tool.erp.resolve_conflict"
+  ],
+  "tools": [
+    {
+      "name": "erp.upsert_connection",
+      "title": "Create or Update ERP/Database Connection",
+      "description": "Create or update a validated Kingdee K3Cloud, Yonyou YonSuite/U8, PostgreSQL read-only view, or CSV/structured bridge connection with strict SSRF checks, read-only SQL guards, and masked secret handling.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "erp.list_connections",
+      "title": "List ERP/Database Connections",
+      "description": "List configured ERP and database connections with incremental cursor watermarks, health status, and masked secret indicators (never exposing plaintext credentials).",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "erp.test_connection",
+      "title": "Test ERP/Database Connection",
+      "description": "Validate connector URL/DSN safety, read-only SQL constraints, and live reachability/authentication without mutating business records.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "erp.sync_run",
+      "title": "Run Incremental ERP/Database Sync",
+      "description": "Execute an incremental cursor sync (or mandatory zero-mutation dry-run reconciliation preview) across customers, products, inventory, orders, receivables, or invoices with SHA-256 deduplication and conflict detection.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "erp.list_records",
+      "title": "List Synced ERP Records & Conflicts",
+      "description": "Query synced master data and financial records (integer-cent amounts, content SHA-256, cursor timestamps) filtered by connection, entity type, conflict state, or keyword.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "erp.resolve_conflict",
+      "title": "Resolve Sync Conflict",
+      "description": "Explicitly resolve a detected version or checksum conflict on a synced record using keep_source, keep_local, or skip with full audit trail.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    }
+  ],
+  "declaredScopes": [
+    "space:read",
+    "space:write"
+  ],
+  "permissions": {
+    "requiredRole": "admin",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": [
+      "api.kingdee.com",
+      "c2.yonyoucloud.com",
+      "open.yonyoucloud.com"
+    ]
+  },
+  "uiSlots": [
+    {
+      "id": "erp-sync-nav",
+      "slot": "nav.workspace",
+      "title": {
+        "en": "ERP & DB Sync",
+        "zh-CN": "金蝶用友与库同步"
+      },
+      "icon": "database-zap",
+      "path": "/apps/ext-erp-sync",
+      "order": 58,
+      "required_role": "admin",
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "id": "erp-sync-workspace",
+      "slot": "view.route",
+      "title": {
+        "en": "Kingdee, Yonyou & Database Sync",
+        "zh-CN": "金蝶用友与主流数据库同步工作台"
+      },
+      "icon": "database-zap",
+      "path": "/apps/ext-erp-sync",
+      "entry": "/apps/ext-erp-sync/index.html",
+      "order": 58,
+      "required_role": "admin",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "summary_card",
+        "api_base": "/api/v1/ext/routes/ext-erp-sync",
+        "static_base": "/apps/ext-erp-sync"
+      }
+    }
+  ]
+}
