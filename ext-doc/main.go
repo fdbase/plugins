@@ -22,8 +22,9 @@ func main() {
 		socket         = flag.String("socket", os.Getenv("FDBASE_WIRE_SOCKET"), "host Unix Domain Socket path")
 		endpoint       = flag.String("endpoint", envOrDefault("FDBASE_WIRE_ENDPOINT", "ws://127.0.0.1:8080/api/v1/ext/wire/ws"), "host Reverse WS or Streamable HTTP endpoint")
 		token          = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
-		heartbeat      = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
-		standaloneAddr = flag.String("standalone-addr", "", "optional local HTTP address (e.g. 127.0.0.1:8093) to preview ext-doc outside FDBase")
+		heartbeat         = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
+		collabIdleTimeout = flag.Duration("collab-idle-timeout", DefaultCollabIdleTimeout, "idle timeout after last member leaves before HOT room evicts to COLD")
+		standaloneAddr    = flag.String("standalone-addr", "", "optional local HTTP address (e.g. 127.0.0.1:8093) to preview ext-doc outside FDBase")
 	)
 	flag.Parse()
 
@@ -38,6 +39,7 @@ func main() {
 		Endpoint:          *endpoint,
 		Token:             *token,
 		HeartbeatInterval: *heartbeat,
+		CollabIdleTimeout: *collabIdleTimeout,
 	})
 	if err != nil {
 		slog.Error("init ext-doc plugin failed", "error", scrubSecret(err.Error(), *token))
