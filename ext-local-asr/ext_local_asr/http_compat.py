@@ -82,13 +82,18 @@ class LocalHTTPCompatServer:
                 return hmac.compare_digest(got, expected)
 
             def do_GET(self) -> None:
-                if self.path.split("?", 1)[0] == "/healthz":
+                if self.path.split("?", 1)[0] in ("/healthz", "/health"):
                     details = runtime.health_details() if hasattr(runtime, "health_details") else {}
+                    models = [cfg.asr_model] if cfg.asr_model else []
                     self._write_json(
                         200,
                         {
+                            "ok": True,
+                            "status": "ok",
                             "healthy": True,
                             "state": "ready",
+                            "engine": cfg.slug,
+                            "models": models,
                             "plugin_slug": cfg.slug,
                             "version": cfg.version,
                             "deployment_mode": details.get("deployment_mode", cfg.deployment_mode),
@@ -113,7 +118,12 @@ class LocalHTTPCompatServer:
                     self._write_json(401, {"error": {"message": "unauthorized"}})
                     return
 
-                content_length = int(self.headers.get("Content-Length") or "0")
+                raw_cl = (self.headers.get("Content-Length") or "").strip()
+                try:
+                    content_length = int(raw_cl) if raw_cl else 0
+                except ValueError:
+                    self._write_json(400, {"error": {"message": "invalid Content-Length header"}})
+                    return
                 if content_length <= 0 or content_length > cfg.max_audio_bytes:
                     self._write_json(400, {"error": {"message": "invalid or oversized multipart audio payload"}})
                     return
@@ -126,6 +136,9 @@ class LocalHTTPCompatServer:
 
                 filename, mime_type, file_bytes = file_part
                 ext = _pick_safe_extension(filename, mime_type)
+                if cfg.temp_base_dir:
+                    os.makedirs(cfg.temp_base_dir, mode=0o700, exist_ok=True)
+                    os.chmod(cfg.temp_base_dir, 0o700)
                 tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="fdbase-asr-http-", dir=cfg.temp_base_dir))
                 os.chmod(tmp_dir, 0o700)
                 tmp_file = tmp_dir / f"upload{ext}"

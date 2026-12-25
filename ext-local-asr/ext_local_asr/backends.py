@@ -5,11 +5,19 @@ Apache-2.0 License.
 
 from __future__ import annotations
 
+import array
+import contextlib
 import importlib
+import math
+import os
 import pathlib
 import platform
+import shutil
+import sys
+import tempfile
 import threading
-from typing import Any, Callable, Protocol
+import wave
+from typing import Any, Callable, Iterator, Protocol, Sequence
 
 from .config import PluginConfig
 
@@ -28,8 +36,26 @@ class ASRBackendProtocol(Protocol):
     def preload_async(self) -> Any: ...
     def wait_ready(self) -> Any: ...
     def unload(self) -> None: ...
-    def transcribe_audio(self, audio_path: pathlib.Path, **kwargs: Any) -> dict[str, Any]: ...
-    def transcribe_batch(self, audio_paths: list[pathlib.Path], **kwargs: Any) -> list[dict[str, Any]]: ...
+    def transcribe_audio(
+        self,
+        audio: str | pathlib.Path | Any,
+        *,
+        language: str | None = None,
+        hotwords: list[str] | None = None,
+        system_prompt: str | None = None,
+        chunk_duration: float = 300.0,
+        max_tokens: int = 4096,
+    ) -> dict[str, Any]: ...
+    def transcribe_batch(
+        self,
+        clips: Sequence[str | pathlib.Path | Any],
+        *,
+        language: str | None = None,
+        hotwords: list[str] | None = None,
+        system_prompt: str | None = None,
+        batch_size: int = 8,
+        max_tokens: int = 2048,
+    ) -> list[dict[str, Any]]: ...
 
 
 class DiarizerBackendProtocol(Protocol):
@@ -56,11 +82,58 @@ def resolve_deployment_mode(
     return "linux_gpu_oci"
 
 
+def _is_path_like(item: Any) -> bool:
+    return isinstance(item, (str, os.PathLike))
+
+
+def _waveform_to_pcm16_bytes(waveform: Any) -> bytes:
+    """Convert a 1D float/int audio waveform (`np.ndarray` or sequence) to PCM16 LE bytes."""
+    if hasattr(waveform, "ndim") and hasattr(waveform, "dtype"):
+        # Fast path for numpy.ndarray without making numpy a hard runtime dependency.
+        import numpy as np  # type: ignore[import-not-found]
+
+        arr = np.asarray(waveform)
+        if arr.ndim > 1:
+            arr = arr.mean(axis=-1)
+        if np.issubdtype(arr.dtype, np.integer):
+            pcm = np.clip(arr, -32768, 32767).astype("<i2", copy=False)
+        else:
+            clipped = np.clip(np.nan_to_num(arr.astype(np.float32, copy=False)), -1.0, 1.0)
+            pcm = np.round(clipped * 32767.0).astype("<i2")
+        return pcm.tobytes()
+
+    if isinstance(waveform, (bytes, bytearray)):
+        return bytes(waveform)
+
+    samples = array.array("h")
+    for raw in waveform:
+        val = float(raw)
+        if not math.isfinite(val):
+            val = 0.0
+        clamped = max(-1.0, min(1.0, val))
+        samples.append(int(round(clamped * 32767.0)))
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return samples.tobytes()
+
+
+def _write_wav16k_file(waveform: Any, out_path: pathlib.Path, sample_rate: int = 16000) -> None:
+    pcm_bytes = _waveform_to_pcm16_bytes(waveform)
+    fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as raw_fh:
+        with wave.open(raw_fh, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(pcm_bytes)
+
+
 class LinuxGPUASRBackend:
     """Pluggable Linux GPU Tier D OCI ASR backend skeleton.
 
     Supports FireRedASR2S, vLLM Qwen3-ASR, and PyTorch Qwen3-ASR under the exact
-    `ASRBackend` protocol consumed by `local_asr.service.transcribe_stateless`.
+    `ASRBackend` protocol consumed by `local_asr.service.transcribe_stateless`
+    (accepting both `str | Path` and 16kHz `np.ndarray` waveform clips).
     """
 
     def __init__(
@@ -70,6 +143,7 @@ class LinuxGPUASRBackend:
         model_id: str = "FireRedASR2S",
         device: str = "cuda",
         batch_size: int = 8,
+        temp_base_dir: str | None = None,
     ) -> None:
         eng = (engine or "firered_asr2s").strip().lower()
         if eng not in SUPPORTED_LINUX_GPU_ENGINES:
@@ -80,6 +154,7 @@ class LinuxGPUASRBackend:
         self.model_id = model_id
         self.device = device
         self.batch_size = max(1, int(batch_size))
+        self.temp_base_dir = temp_base_dir
         self._model: Any = None
         self._lock = threading.Lock()
 
@@ -136,22 +211,138 @@ class LinuxGPUASRBackend:
             ) from exc
         return transformers.AutoModelForSpeechSeq2Seq.from_pretrained(self.model_id)
 
-    def transcribe_audio(self, audio_path: pathlib.Path, **kwargs: Any) -> dict[str, Any]:
-        model = self.load()
-        if hasattr(model, "transcribe"):
-            res = model.transcribe([str(audio_path)], **kwargs)
-            if isinstance(res, list) and res:
-                first = res[0]
-                text = first.get("text", "") if isinstance(first, dict) else str(first)
-                return {"text": text, "language": kwargs.get("language"), "segments": []}
-            if isinstance(res, dict):
-                return res
+    @contextlib.contextmanager
+    def _materialize_wav_paths(
+        self,
+        items: Sequence[str | pathlib.Path | Any],
+        *,
+        sample_rate: int = 16000,
+    ) -> Iterator[list[str]]:
+        if all(_is_path_like(item) for item in items):
+            yield [os.fspath(item) for item in items]
+            return
+
+        if self.temp_base_dir:
+            os.makedirs(self.temp_base_dir, mode=0o700, exist_ok=True)
+            os.chmod(self.temp_base_dir, 0o700)
+        tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="fdbase-asr-clip-", dir=self.temp_base_dir))
+        os.chmod(tmp_dir, 0o700)
+        try:
+            resolved: list[str] = []
+            for idx, item in enumerate(items):
+                if _is_path_like(item):
+                    resolved.append(os.fspath(item))
+                else:
+                    wav_path = tmp_dir / f"clip_{idx:04d}.wav"
+                    _write_wav16k_file(item, wav_path, sample_rate=sample_rate)
+                    resolved.append(str(wav_path))
+            yield resolved
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    @staticmethod
+    def _normalize_item_result(raw: Any, language: str | None) -> dict[str, Any]:
+        if isinstance(raw, dict):
+            return {
+                "text": str(raw.get("text", "")),
+                "language": raw.get("language") or language,
+                "segments": list(raw.get("segments") or []),
+            }
+        return {"text": str(raw), "language": language, "segments": []}
+
+    def _invoke_model_batch(
+        self,
+        model: Any,
+        chunk: Sequence[str | pathlib.Path | Any],
+        *,
+        language: str | None = None,
+        call_kwargs: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        if hasattr(model, "transcribe_arrays") and not all(_is_path_like(item) for item in chunk):
+            res = model.transcribe_arrays(list(chunk), **call_kwargs)
+        elif getattr(model, "accepts_waveform", False) and hasattr(model, "transcribe"):
+            res = model.transcribe(list(chunk), **call_kwargs)
+        elif hasattr(model, "transcribe"):
+            with self._materialize_wav_paths(chunk) as wav_paths:
+                res = model.transcribe(wav_paths, **call_kwargs)
+        else:
+            raise BackendUnavailableError(
+                f"Loaded Linux GPU engine {self.engine!r} does not expose a compatible transcribe() method"
+            )
+
+        if isinstance(res, list):
+            if len(res) != len(chunk):
+                raise BackendUnavailableError(
+                    f"Loaded Linux GPU engine {self.engine!r} returned {len(res)} result(s) for {len(chunk)} clip(s)"
+                )
+            return [self._normalize_item_result(item, language) for item in res]
+        if isinstance(res, dict) and len(chunk) == 1:
+            return [self._normalize_item_result(res, language)]
         raise BackendUnavailableError(
-            f"Loaded Linux GPU engine {self.engine!r} does not expose a compatible transcribe() method"
+            f"Loaded Linux GPU engine {self.engine!r} returned unexpected transcribe() result type {type(res).__name__}"
         )
 
-    def transcribe_batch(self, audio_paths: list[pathlib.Path], **kwargs: Any) -> list[dict[str, Any]]:
-        return [self.transcribe_audio(p, **kwargs) for p in audio_paths]
+    def transcribe_audio(
+        self,
+        audio: str | pathlib.Path | Any,
+        *,
+        language: str | None = None,
+        hotwords: list[str] | None = None,
+        system_prompt: str | None = None,
+        chunk_duration: float = 300.0,
+        max_tokens: int = 4096,
+        **extra_kwargs: Any,
+    ) -> dict[str, Any]:
+        results = self.transcribe_batch(
+            [audio],
+            language=language,
+            hotwords=hotwords,
+            system_prompt=system_prompt,
+            batch_size=1,
+            max_tokens=max_tokens,
+            chunk_duration=chunk_duration,
+            **extra_kwargs,
+        )
+        return results[0]
+
+    def transcribe_batch(
+        self,
+        clips: Sequence[str | pathlib.Path | Any],
+        *,
+        language: str | None = None,
+        hotwords: list[str] | None = None,
+        system_prompt: str | None = None,
+        batch_size: int | None = None,
+        max_tokens: int = 2048,
+        **extra_kwargs: Any,
+    ) -> list[dict[str, Any]]:
+        if not clips:
+            return []
+        model = self.load()
+        eff_batch = max(1, int(batch_size if batch_size is not None else self.batch_size))
+        call_kwargs: dict[str, Any] = dict(extra_kwargs)
+        if language is not None:
+            call_kwargs["language"] = language
+        if hotwords:
+            call_kwargs["hotwords"] = list(hotwords)
+        if system_prompt:
+            call_kwargs["system_prompt"] = system_prompt
+        if max_tokens is not None:
+            call_kwargs["max_tokens"] = max_tokens
+
+        outputs: list[dict[str, Any]] = []
+        items = list(clips)
+        for start in range(0, len(items), eff_batch):
+            chunk = items[start : start + eff_batch]
+            outputs.extend(
+                self._invoke_model_batch(
+                    model,
+                    chunk,
+                    language=language,
+                    call_kwargs=call_kwargs,
+                )
+            )
+        return outputs
 
     def unload(self) -> None:
         with self._lock:
@@ -288,6 +479,7 @@ def _default_linux_asr_factory(cfg: PluginConfig) -> Callable[[], Any]:
         engine=cfg.linux_gpu_engine,
         model_id=cfg.asr_model,
         batch_size=cfg.batch_size,
+        temp_base_dir=cfg.temp_base_dir,
     )
 
 
