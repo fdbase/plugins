@@ -632,3 +632,23 @@ RUN apk add --no-cache ca-certificates ffmpeg && \
 COPY --from=builder-ext-tencent-meeting /out/fdbase-plugin /usr/local/bin/fdbase-plugin
 USER 10002:10002
 ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-webhook-ingest
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.10.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-webhook-ingest && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-webhook-ingest
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-webhook-ingest voice webhook and Omi device card sidecar plugin (UID 10002)"
+COPY --from=builder-ext-webhook-ingest /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-webhook-ingest /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]

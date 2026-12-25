@@ -31,7 +31,7 @@ Usage: $(basename "$0") [options]
                         ext-ambient-capture, ext-atomic-handover, ext-ceo-cockpit,
                         ext-scenario-sandbox, ext-approval-flow, ext-ai-exam-bench,
                         ext-ai-ledger, ext-erp-sync,
-                        ext-tencent-meeting, ext-local-asr
+                        ext-tencent-meeting, ext-local-asr, ext-webhook-ingest
   --targets <csv>       OS/Arch targets (default: linux/amd64,linux/arm64,darwin/arm64)
   --version <semver>    Package version without leading v (default: 0.9.0)
   --out-dir <path>      Output directory (default: ./dist)
@@ -89,6 +89,7 @@ ALL_PLUGINS=(
   "ext-erp-sync"
   "ext-tencent-meeting"
   "ext-local-asr"
+  "ext-webhook-ingest"
 )
 
 if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
@@ -223,7 +224,7 @@ for target in "${TARGET_LIST[@]}"; do
         cp "${bin_path}" "${stage}/sidecar/bin/fdbase-channel-plugin"
         cp "${REPO_ROOT}/${slug}/fdbase-extension.json" "${stage}/fdbase-extension.json"
         ;;
-      channel-feishu|channel-wecom|channel-email|ext-conn-feishu-docs|ext-conn-feishu-drive|ext-conn-feishu-bitable|ext-conn-gdrive|ext-conn-notion|ext-conn-confluence|ext-conn-m365|ext-office-preview|ext-office-tools|ext-office-wopi|ext-office-wps|ext-office-yozo|ext-pm|ext-conn-github|ext-conn-linear|ext-conn-jira|ext-conn-feishu-project|ext-external-portal|ext-matrix-extractor|ext-ambient-capture|ext-atomic-handover|ext-ceo-cockpit|ext-scenario-sandbox|ext-approval-flow|ext-ai-exam-bench|ext-ai-ledger|ext-erp-sync|ext-tencent-meeting)
+      channel-feishu|channel-wecom|channel-email|ext-conn-feishu-docs|ext-conn-feishu-drive|ext-conn-feishu-bitable|ext-conn-gdrive|ext-conn-notion|ext-conn-confluence|ext-conn-m365|ext-office-preview|ext-office-tools|ext-office-wopi|ext-office-wps|ext-office-yozo|ext-pm|ext-conn-github|ext-conn-linear|ext-conn-jira|ext-conn-feishu-project|ext-external-portal|ext-matrix-extractor|ext-ambient-capture|ext-atomic-handover|ext-ceo-cockpit|ext-scenario-sandbox|ext-approval-flow|ext-ai-exam-bench|ext-ai-ledger|ext-erp-sync|ext-tencent-meeting|ext-webhook-ingest)
         bin_path="$(build_binary_once "./${slug}" "${slug}" "${os}" "${arch}")"
         cp "${bin_path}" "${stage}/sidecar/bin/${slug}"
         cp "${REPO_ROOT}/${slug}/fdbase-extension.json" "${stage}/fdbase-extension.json"
@@ -280,6 +281,14 @@ EOF
       for mig in "${REPO_ROOT}/${slug}/migrations"/*.sql; do
         if [[ -f "${mig}" ]]; then
           cp "${mig}" "${stage}/migrations/$(basename "${mig}")"
+        fi
+      done
+    fi
+    if [[ -d "${REPO_ROOT}/${slug}/devices" ]]; then
+      mkdir -p "${stage}/devices"
+      for card in "${REPO_ROOT}/${slug}/devices"/*.json; do
+        if [[ -f "${card}" ]]; then
+          cp "${card}" "${stage}/devices/$(basename "${card}")"
         fi
       done
     fi

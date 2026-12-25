@@ -1,0 +1,97 @@
+{
+  "schema_version": "fdbase.device-card/v1",
+  "card_id": "omi-ble-v1",
+  "tier": "tier1_declarative",
+  "license": "Apache-2.0",
+  "vendor": "Based Hardware (Open-Source Omi)",
+  "model": "Omi / Friend Open-Source BLE Wearable (v1/v2)",
+  "source_type": "omi_ble",
+  "description": {
+    "en": "Pure declarative Tier 1 device descriptor for open-source Omi BLE wearables and Omi mobile/cloud webhook relays. Contains zero firmware code and zero proprietary blobs.",
+    "zh-CN": "面向开源 Omi 蓝牙穿戴设备与 Omi App Webhook 中转的 Tier 1 纯声明式设备说明卡，零硬件固件代码、零闭源二进制。"
+  },
+  "ble": {
+    "service_uuid": "19b10000-e8f2-537e-4f6c-d104768a1214",
+    "audio_data_characteristic_uuid": "19b10001-e8f2-537e-4f6c-d104768a1214",
+    "audio_codec_characteristic_uuid": "19b10002-e8f2-537e-4f6c-d104768a1214",
+    "battery_service_uuid": "0000180f-0000-1000-8000-00805f9b34fb",
+    "battery_level_characteristic_uuid": "00002a19-0000-1000-8000-00805f9b34fb",
+    "packet_header_bytes": 3,
+    "mtu_preferred": 512
+  },
+  "audio": {
+    "default_codec": "opus_16k",
+    "channel_layout": "mono",
+    "fingerprint_format": "env32:v1",
+    "codecs": [
+      {
+        "id": "pcm16_16k",
+        "codec_id": 0,
+        "encoding": "pcm_s16le",
+        "sample_rate_hz": 16000,
+        "channels": 1,
+        "bit_depth": 16,
+        "frame_duration_ms": 20,
+        "bitrate_bps": 256000
+      },
+      {
+        "id": "pcm16_8k",
+        "codec_id": 1,
+        "encoding": "pcm_s16le",
+        "sample_rate_hz": 8000,
+        "channels": 1,
+        "bit_depth": 16,
+        "frame_duration_ms": 20,
+        "bitrate_bps": 128000
+      },
+      {
+        "id": "opus_16k",
+        "codec_id": 20,
+        "encoding": "opus",
+        "sample_rate_hz": 16000,
+        "channels": 1,
+        "bit_depth": 16,
+        "frame_duration_ms": 10,
+        "bitrate_bps": 16000
+      }
+    ]
+  },
+  "webhook": {
+    "memory_endpoint": "/webhooks/omi/memory",
+    "transcript_endpoint": "/webhooks/omi/transcript",
+    "auth_modes": [
+      "hmac_sha256",
+      "bearer"
+    ],
+    "signature_headers": [
+      "X-FDBase-Signature",
+      "X-Omi-Signature"
+    ],
+    "timestamp_header": "X-FDBase-Timestamp",
+    "replay_window_seconds": 300,
+    "field_mapping": {
+      "session_id": "session_id",
+      "memory_id": "id",
+      "started_at": "started_at",
+      "ended_at": "finished_at",
+      "segments_array": "transcript_segments|segments",
+      "segment_text": "text",
+      "segment_speaker": "speaker",
+      "segment_start_seconds": "start",
+      "segment_end_seconds": "end",
+      "segment_is_user": "is_user",
+      "structured_title": "structured.title",
+      "structured_overview": "structured.overview",
+      "structured_category": "structured.category"
+    }
+  },
+  "signature": {
+    "algorithm": "ed25519",
+    "canonicalization": "fdbase-canonical-json/v1",
+    "key_id": "fdbase-device-cards-official-v1",
+    "public_key": "",
+    "value": "",
+    "signed_at": "",
+    "note": "Unsigned declarative source card in repository; release pipelines sign with an offline Ed25519 key. Never commit private keys."
+  }
+}

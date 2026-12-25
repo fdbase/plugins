@@ -1,0 +1,203 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-webhook-ingest",
+  "slug": "ext-webhook-ingest",
+  "version": "0.10.0",
+  "name": {
+    "en": "Universal Webhook & Omi Voice Ingest",
+    "zh-CN": "通用语音 Webhook 与 Omi 硬件接入"
+  },
+  "description": {
+    "en": "Pure-software inbound webhook receiver and Tier 1 Ed25519 declarative device card verifier for Omi open-source wearables, third-party voice recorders, and custom transcript/audio bridges, delivering deduplicated sessions and env32:v1 audio fingerprints to FDBase meetings.",
+    "zh-CN": "纯软件入站语音 Webhook 接收器与 Tier 1 Ed25519 声明式设备卡验签插件，原生兼容 Omi 开源硬件、第三方录音 App 与录音笔中转，支持 HMAC 防重放验签、音频魔数校验、env32:v1 包络指纹计算及 FDBase 跨端会议会话标准化投递。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "webhook_enabled": {
+        "type": "boolean",
+        "default": true,
+        "title": "Enable Inbound Webhook HTTP Listener",
+        "description": "Start the standalone HTTP webhook receiver for /webhooks/omi/* and /webhooks/generic/* endpoints."
+      },
+      "webhook_listen_addr": {
+        "type": "string",
+        "default": "127.0.0.1:18096",
+        "title": "Webhook Listen Address",
+        "description": "Bind host:port for inbound webhook HTTP delivery and /healthz probes (defaults to loopback; place behind a TLS reverse proxy for external ingress)."
+      },
+      "require_auth": {
+        "type": "boolean",
+        "default": true,
+        "title": "Require Fail-Closed Webhook Authentication",
+        "description": "When true, every inbound webhook request must pass HMAC-SHA256 signature verification (with replay window) or configured Bearer token authentication."
+      },
+      "hmac_secret": {
+        "type": "string",
+        "title": "Webhook HMAC-SHA256 Signing Secret",
+        "description": "Shared secret used for constant-time HMAC-SHA256 verification of X-FDBase-Signature and X-Omi-Signature headers, injected exclusively via FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "bearer_token": {
+        "type": "string",
+        "title": "Optional Webhook Bearer Token",
+        "description": "Optional fallback Bearer token for Authorization header authentication on third-party bridges that cannot compute HMAC signatures, injected via FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "replay_window_seconds": {
+        "type": "integer",
+        "default": 300,
+        "minimum": 30,
+        "maximum": 900,
+        "title": "HMAC Replay Protection Window (Seconds)",
+        "description": "Maximum allowed clock skew in seconds around X-FDBase-Timestamp (default +-300s)."
+      },
+      "control_plane_base_url": {
+        "type": "string",
+        "default": "http://127.0.0.1:8080",
+        "title": "FDBase Control Plane Base URL",
+        "description": "Authorized FDBase control plane API base URL for Step 2 capture-sessions delivery (/api/v1/meetings/capture-sessions)."
+      },
+      "control_plane_api_token": {
+        "type": "string",
+        "title": "FDBase Control Plane API Token",
+        "description": "Bearer credential used when delivering normalized capture sessions and segments to FDBase, injected exclusively via FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "allowed_egress_domains": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "title": "Allowed Outbound Domains",
+        "description": "Strict SSRF domain allowlist for outbound control plane requests (bare hostnames or *.suffix; raw IPs, private ranges, and cloud metadata endpoints are always blocked)."
+      },
+      "default_space_id": {
+        "type": "string",
+        "default": "",
+        "title": "Default Target Space ID",
+        "description": "Fallback FDBase space_id when an inbound webhook payload omits space_id and space_slug."
+      },
+      "default_space_slug": {
+        "type": "string",
+        "default": "",
+        "title": "Default Target Space Slug",
+        "description": "Fallback FDBase space_slug when an inbound webhook payload omits space_id and space_slug."
+      },
+      "max_json_bytes": {
+        "type": "integer",
+        "default": 4194304,
+        "minimum": 4096,
+        "maximum": 4194304,
+        "title": "Max JSON Webhook Payload Bytes",
+        "description": "Hard byte cap for JSON transcript and Omi memory webhook payloads (max 4 MiB)."
+      },
+      "max_audio_bytes": {
+        "type": "integer",
+        "default": 268435456,
+        "minimum": 65536,
+        "maximum": 268435456,
+        "title": "Max Audio Webhook Payload Bytes",
+        "description": "Hard byte cap for multipart or binary audio webhook uploads (max 256 MiB)."
+      },
+      "dedup_cache_size": {
+        "type": "integer",
+        "default": 4096,
+        "minimum": 64,
+        "maximum": 100000,
+        "title": "Idempotency Deduplication Cache Size",
+        "description": "Bounded FIFO cache capacity for delivery_id and SHA-256 webhook deduplication."
+      },
+      "device_cards_dir": {
+        "type": "string",
+        "default": "",
+        "title": "Additional Tier 1 Device Cards Directory",
+        "description": "Optional directory containing extra declarative Tier 1 JSON device cards loaded alongside embedded official cards."
+      },
+      "device_card_trusted_pubkeys": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "title": "Trusted Ed25519 Device Card Public Keys",
+        "description": "Hex or Base64 encoded 32-byte Ed25519 public keys trusted when verifying Tier 1 device cards."
+      }
+    }
+  },
+  "provides": [
+    "fdb.tool.provider",
+    "http.invoke",
+    "cap.voice.webhook_ingest/v1",
+    "tool.webhook_ingest.status",
+    "tool.webhook_ingest.list_device_cards",
+    "tool.webhook_ingest.verify_device_card",
+    "tool.webhook_ingest.ingest_test_payload"
+  ],
+  "tools": [
+    {
+      "name": "webhook_ingest.status",
+      "title": "Get Webhook Ingest Status",
+      "description": "Return runtime health, listener address, non-secret security posture, loaded Tier 1 device card count, and ingestion/deduplication counters.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "webhook_ingest.list_device_cards",
+      "title": "List Tier 1 Declarative Device Cards",
+      "description": "List all embedded and configured Tier 1 pure JSON device cards (including omi-ble-v1) with BLE GATT UUIDs, codec declarations, webhook mappings, and Ed25519 signature status.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "webhook_ingest.verify_device_card",
+      "title": "Verify Tier 1 Device Card Ed25519 Signature",
+      "description": "Validate a Tier 1 pure JSON device card schema, compute its deterministic canonical JSON SHA-256 digest, and verify its Ed25519 signature against trusted or supplied public keys.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "webhook_ingest.ingest_test_payload",
+      "title": "Test Webhook Ingestion Pipeline",
+      "description": "Parse and normalize a sample Omi memory, Omi transcript, generic transcript, or WAV audio payload (computing SHA-256 and env32:v1 fingerprint) with optional live control-plane delivery.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    }
+  ],
+  "declaredScopes": [
+    "space:read",
+    "space:write"
+  ],
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": []
+  }
+}

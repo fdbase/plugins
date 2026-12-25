@@ -180,8 +180,8 @@ def scan_hygiene() -> list[str]:
 
 def main() -> int:
     manifests = sorted(REPO_ROOT.glob("*/fdbase-extension.json"))
-    if len(manifests) < 40:
-        print(f"ERROR: expected >= 40 plugin manifests, found {len(manifests)}", file=sys.stderr)
+    if len(manifests) < 41:
+        print(f"ERROR: expected >= 41 plugin manifests, found {len(manifests)}", file=sys.stderr)
         return 1
 
     errors: list[str] = []
