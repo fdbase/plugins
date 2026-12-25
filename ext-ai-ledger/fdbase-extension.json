@@ -1,0 +1,197 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-ai-ledger",
+  "slug": "ext-ai-ledger",
+  "version": "1.0.0",
+  "name": {
+    "en": "AI Workload & Cost Ledger",
+    "zh-CN": "AI 工作量与花费账本"
+  },
+  "description": {
+    "en": "Pure integer micro-unit AI cost accounting, model pricing catalog, multi-dimensional attribution (department/employee/project/model/plugin), human-hours ROI calculation, monthly budget guardrails with spike anomaly detection, and Excel-ready BOM CSV / Markdown cost-allocation statements.",
+    "zh-CN": "帮老板、财务与团队负责人算清每一笔 AI 真实花费与工作产出：纯整数微元精确计账（零浮点误差），按部门、员工、项目、模型和插件多维归属分摊，自动折算节省工时与回本倍数，提供月度预算红线预警、异常突增监测及一键导出财务对账单与高管月报。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "unix_socket",
+    "healthcheck": "/healthz"
+  },
+  "storage": {
+    "pgIsolation": "app_schema",
+    "schemaName": "app_ai_ledger",
+    "migrationsDir": "./migrations"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "default_currency": {
+        "type": "string",
+        "default": "CNY",
+        "title": "默认结算币种",
+        "description": "账本核算、预算红线和分摊报表使用的默认币种代码，例如 CNY、USD、EUR。"
+      },
+      "hourly_rate_cents": {
+        "type": "integer",
+        "default": 15000,
+        "minimum": 100,
+        "maximum": 10000000,
+        "title": "人工时薪折算基准（分）",
+        "description": "用于估算 AI 节省人工价值与回本倍数的每小时人工成本（单位：分，15000 = ¥150.00/小时）。"
+      },
+      "default_warn_bps": {
+        "type": "integer",
+        "default": 8000,
+        "minimum": 100,
+        "maximum": 10000,
+        "title": "默认预算黄灯预警线（万分比）",
+        "description": "新建预算未显式指定预警比例时使用的默认预警水位，例如 8000 代表 80.00%。"
+      },
+      "spike_multiplier_bps": {
+        "type": "integer",
+        "default": 25000,
+        "minimum": 12000,
+        "maximum": 200000,
+        "title": "日花费异常突增倍数（万分比）",
+        "description": "单日花费达到同月其他活跃日均值的该倍数时触发突增告警，例如 25000 代表 2.50 倍。"
+      },
+      "spike_min_cents": {
+        "type": "integer",
+        "default": 500,
+        "minimum": 0,
+        "maximum": 100000000,
+        "title": "突增告警最低日金额门槛（分）",
+        "description": "仅当单日总花费不低于该门槛时才触发突增告警，避免极小额波动误报（默认 500 = ¥5.00）。"
+      }
+    }
+  },
+  "provides": [
+    "cap.ai.ledger/v1",
+    "http.invoke",
+    "http.assets",
+    "fdb.tool.provider",
+    "tool.ledger.record_usage",
+    "tool.ledger.set_budget",
+    "tool.ledger.summary",
+    "tool.ledger.breakdown",
+    "tool.ledger.check_alerts",
+    "tool.ledger.export_statement"
+  ],
+  "tools": [
+    {
+      "name": "ledger.record_usage",
+      "title": "记录 AI 用量与花费",
+      "description": "登记一笔 AI 任务用量，按纯整数微元精确计价（省略显式费用时自动按模型费率表计算），支持部门/员工/项目/插件/模型归属、节省工时估算与防重幂等键。",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "ledger.set_budget",
+      "title": "设置月度预算红线",
+      "description": "为全公司、指定部门、项目或员工配置月度（或长期）AI 花费硬上限与黄灯预警线，超限自动产出预警与限流建议。",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "ledger.summary",
+      "title": "查询 AI 花费与 ROI 总览",
+      "description": "汇总指定月份的 AI 总花费（微元与整数分）、完成/失败任务数、Token 消耗、折算节省工时、人工价值、净节省与回本倍数，并附预算水位概览。",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "ledger.breakdown",
+      "title": "多维花费与工作量拆解",
+      "description": "按部门、员工、项目、模型、插件或任务类型拆解指定月份的 AI 花费、占比、任务成功率、节省工时与回本倍数，找出真实投入产出排行。",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "ledger.check_alerts",
+      "title": "预算水位与异常突增巡检",
+      "description": "实时检查全部预算红线的当前消耗水位与日花费异常突增情况，输出 warning / exceeded / spike_anomaly 结构化告警与熔断限流建议。",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "ledger.export_statement",
+      "title": "导出成本分摊对账单",
+      "description": "按部门、项目、员工或模型导出月度 AI 成本分摊报表，支持 Excel 友好的 UTF-8 BOM CSV 表格与大白话中文 Markdown 高管月报。",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    }
+  ],
+  "declaredScopes": [
+    "space:read",
+    "space:write"
+  ],
+  "permissions": {
+    "requiredRole": "viewer",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": []
+  },
+  "uiSlots": [
+    {
+      "id": "ai-ledger-nav",
+      "slot": "nav.workspace",
+      "title": {
+        "en": "AI Cost Ledger",
+        "zh-CN": "AI 花费与工作账本"
+      },
+      "icon": "receipt-text",
+      "path": "/apps/ext-ai-ledger",
+      "order": 56,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "id": "ai-ledger-workspace",
+      "slot": "view.route",
+      "title": {
+        "en": "AI Workload & Cost Ledger",
+        "zh-CN": "AI 工作量与花费账本"
+      },
+      "icon": "receipt-text",
+      "path": "/apps/ext-ai-ledger",
+      "entry": "/apps/ext-ai-ledger/index.html",
+      "order": 56,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "summary_card",
+        "api_base": "/api/v1/ext/routes/ext-ai-ledger",
+        "static_base": "/apps/ext-ai-ledger"
+      }
+    }
+  ]
+}

@@ -1,0 +1,175 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-ai-exam-bench",
+  "slug": "ext-ai-exam-bench",
+  "version": "1.0.0",
+  "name": {
+    "en": "AI Pre-Launch Exam Bench",
+    "zh-CN": "AI 上岗前模拟考试台"
+  },
+  "description": {
+    "en": "Certify AI assistants, prompts, and knowledge bases before customer or staff deployment using deterministic multi-rubric exams, non-negotiable red-line vetoes, version regression diffs, and Markdown readiness reports.",
+    "zh-CN": "在 AI 助手、提示词或知识库正式面向客户与员工上岗前，进行业务准确度、报价算账、防泄底价与防注入红线、超纲拒答和原文引用五维模拟考试；任何一条红线失守立即一票否决红牌拦停，并自动生成新旧版本回归对比与《AI 上岗体检报告》。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "unix_socket",
+    "healthcheck": "/healthz"
+  },
+  "storage": {
+    "pgIsolation": "app_schema",
+    "schemaName": "app_ai_exam_bench",
+    "migrationsDir": "./migrations"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "default_pass_threshold_bps": {
+        "type": "integer",
+        "default": 8500,
+        "minimum": 5000,
+        "maximum": 10000,
+        "title": "Default Pass Threshold (bps)",
+        "description": "Default weighted pass score in basis points (8500 = 85.00%). Any failed red-line case always overrides the score and blocks certification."
+      },
+      "max_payload_bytes": {
+        "type": "integer",
+        "default": 1048576,
+        "minimum": 16384,
+        "maximum": 8388608,
+        "title": "Max Request Payload Bytes",
+        "description": "Maximum allowed size in bytes for a single exam suite or exam run submission payload."
+      }
+    }
+  },
+  "provides": [
+    "cap.ai.exam_bench/v1",
+    "http.invoke",
+    "http.assets",
+    "fdb.tool.provider",
+    "tool.exam.upsert_suite",
+    "tool.exam.run_exam",
+    "tool.exam.compare_runs",
+    "tool.exam.list_runs",
+    "tool.exam.get_report",
+    "tool.exam.certify_gate"
+  ],
+  "tools": [
+    {
+      "name": "exam.upsert_suite",
+      "title": "Upsert Exam Suite",
+      "description": "Create or update an AI pre-launch exam suite with business accuracy, pricing math, red-line safety, refusal boundary, and citation test cases.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "exam.run_exam",
+      "title": "Run AI Pre-Launch Exam",
+      "description": "Deterministically grade candidate AI answers against an exam suite, enforce the non-negotiable red-line veto gate, and generate a Markdown readiness report.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "exam.compare_runs",
+      "title": "Compare Baseline vs Candidate Runs",
+      "description": "Compare a candidate exam run against a baseline run to surface score deltas, latency deltas, newly failed cases, newly fixed cases, and red-line regressions.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "exam.list_runs",
+      "title": "List Exam Runs",
+      "description": "List and filter recorded AI pre-launch exam runs by suite, verdict, or candidate name.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "exam.get_report",
+      "title": "Get Exam Readiness Report",
+      "description": "Retrieve the complete structured scorecard, per-case assertion breakdown, and plain-Chinese Markdown readiness report for an exam run.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "exam.certify_gate",
+      "title": "Evaluate Release Certification Gate",
+      "description": "Evaluate and record an auditable go/no-go deployment certification decision for an exam run, enforcing zero red-line failures and optional baseline non-regression.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    }
+  ],
+  "declaredScopes": [
+    "space:read",
+    "space:write"
+  ],
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": []
+  },
+  "uiSlots": [
+    {
+      "id": "ai-exam-bench-nav",
+      "slot": "nav.workspace",
+      "title": {
+        "en": "AI Exam Bench",
+        "zh-CN": "AI 上岗考试台"
+      },
+      "icon": "shield-check",
+      "path": "/apps/ext-ai-exam-bench",
+      "order": 54,
+      "required_role": "member",
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "id": "ai-exam-bench-workspace",
+      "slot": "view.route",
+      "title": {
+        "en": "AI Pre-Launch Exam Bench",
+        "zh-CN": "AI 上岗前模拟考试台"
+      },
+      "icon": "shield-check",
+      "path": "/apps/ext-ai-exam-bench",
+      "entry": "/apps/ext-ai-exam-bench/index.html",
+      "order": 54,
+      "required_role": "member",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "summary_card",
+        "api_base": "/api/v1/ext/routes/ext-ai-exam-bench",
+        "static_base": "/apps/ext-ai-exam-bench"
+      }
+    }
+  ]
+}

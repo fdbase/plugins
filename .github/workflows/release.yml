@@ -210,6 +210,36 @@ jobs:
                   "bin": "ext-ceo-cockpit",
                   "target": "ext-ceo-cockpit",
               },
+              "ext-scenario-sandbox": {
+                  "image": "ext-scenario-sandbox",
+                  "pkg": "./ext-scenario-sandbox",
+                  "bin": "ext-scenario-sandbox",
+                  "target": "ext-scenario-sandbox",
+              },
+              "ext-approval-flow": {
+                  "image": "ext-approval-flow",
+                  "pkg": "./ext-approval-flow",
+                  "bin": "ext-approval-flow",
+                  "target": "ext-approval-flow",
+              },
+              "ext-ai-exam-bench": {
+                  "image": "ext-ai-exam-bench",
+                  "pkg": "./ext-ai-exam-bench",
+                  "bin": "ext-ai-exam-bench",
+                  "target": "ext-ai-exam-bench",
+              },
+              "ext-ai-ledger": {
+                  "image": "ext-ai-ledger",
+                  "pkg": "./ext-ai-ledger",
+                  "bin": "ext-ai-ledger",
+                  "target": "ext-ai-ledger",
+              },
+              "ext-erp-sync": {
+                  "image": "ext-erp-sync",
+                  "pkg": "./ext-erp-sync",
+                  "bin": "ext-erp-sync",
+                  "target": "ext-erp-sync",
+              },
           }
 
           if event == "workflow_dispatch":

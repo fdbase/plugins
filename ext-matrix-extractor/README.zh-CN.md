@@ -1,6 +1,11 @@
 # 批量合同与单据对照表
 
-专门用来把一摞合同、供应商报价单、报关单或发票，一次性批量抽成整整齐齐的横纵对照表。每一行对应一份文件，每一列对应你关心的字段，每个格子都保留原始页码、字符起止位置和原话摘录，点一下就能回到原页核对。
+专门用来把一摞合同、供应商报价单、报关单或发票，一次性批量抽成整整齐齐的横纵对照表。每一行对应一份文件，每一列对应你关心的字段，每个格子都保留原始页码、字符起止位置和原话摘录，点一下就能回到原页核对并在线修订。
+
+## 内置可视化工作台与独立存储
+
+- **开箱即用的对照表工作台（`/apps/ext-matrix-extractor`）**：直接在 FDBase 左侧导航栏打开「批量合同对照表」，支持浏览历史对照表、查看横纵二维合同矩阵、点击任意单元格弹出原文页码与摘录并支持行内修订、自动标出最低/最高价与红线风险、一键导出 Excel 可直接打开的 CSV 或审阅清单，以及通过精简弹窗快速发起新一轮批量抽取。
+- **独立 PostgreSQL 17 数据持久化（`app_matrix_extractor`）**：配置 `FDBASE_PLUGIN_DATABASE_URL` 后自动启用独立隔离数据表，持久保存对照表任务、每行文档、每个单元格的页码与原话摘录、红线核查记录以及人工修订留痕；未配置数据库地址时自动降级为内存模式，零配置即可运行和测试。
 
 ## 能解决什么日常问题
 
@@ -30,94 +35,22 @@
 | `matrix.update_cell` | `L1` | 写操作 | 人工复核时修正某个格子的内容并留下修改备注，保留原有出处信息。 |
 | `matrix.export` | `L0` | 只读 | 导出对照表：支持 Excel 直接打开不乱码的 CSV（带 UTF-8 BOM）、结构化 JSON 与附带原文摘录的 Markdown 审阅表。 |
 
-## 查询与导出接口（HTTP）
+## 工作台与 HTTP 接口
 
-除直接调用工具外，也支持通过插件 HTTP 通道查询与导出：
+支持通过工作台与 `/api/v1/ext/routes/ext-matrix-extractor/*` 路径调用：
 
-- `GET /healthz` — 查看服务运行状态与当前对照表数量。
+- `GET /apps/ext-matrix-extractor/*` — 内置中文可视化工作台静态资源。
+- `GET /healthz` — 查看服务运行状态、存储模式（`pg17` 或 `memory`）与当前对照表数量。
 - `GET /matrices` — 列出全部已生成的对照表。
+- `POST /matrices` — 提交多份文档与列配置，并发抽取生成新对照表。
 - `GET /matrices/{matrix_id}` — 查看某张对照表的完整数据。
+- `PATCH /matrices/{matrix_id}/cells` — 人工复核并修订单个格子的内容与修改说明。
 - `GET /matrices/{matrix_id}/audit` — 查看核查与红线扫描结果（若尚未扫描会自动按默认规则计算）。
 - `POST /matrices/{matrix_id}/audit` — 传入自定义红线规则并立即执行对比核查。
 - `GET /matrices/{matrix_id}/export?format=csv|json|markdown&include_provenance=true` — 导出指定格式的对照表。
 
-## 使用示例
-
-### 1. 批量抽取（`matrix.create_and_extract`）
-
-```json
-{
-  "name": "Q4 供应商报价与合同对照",
-  "columns": [
-    {"key": "supplier", "title": "供应商", "type": "party_b"},
-    {"key": "total_amount", "title": "含税总价", "type": "amount", "keywords": ["含税总价", "合同总价"]},
-    {"key": "tax_rate", "title": "税率", "type": "tax_rate", "keywords": ["税率", "增值税"]},
-    {"key": "payment_days", "title": "付款账期", "type": "payment_term"},
-    {"key": "penalty_clause", "title": "违约上限", "type": "penalty"}
-  ],
-  "documents": [
-    {
-      "doc_id": "doc-01",
-      "filename": "星海制造报价单.pdf",
-      "pages": [
-        {
-          "page_number": 1,
-          "text": "乙方：星海精密制造有限公司\n含税总价：¥120,000.00\n增值税税率：13%\n付款周期：月结45天\n违约责任：违约金上限为合同总额的10%。"
-        }
-      ]
-    },
-    {
-      "doc_id": "doc-02",
-      "filename": "宏远机电报价单.pdf",
-      "pages": [
-        {
-          "page_number": 1,
-          "text": "乙方：宏远机电设备有限公司\n含税总价：¥185,000.00\n增值税税率：13%\n付款周期：月结90天\n违约责任：本合同无违约上限。"
-        }
-      ]
-    }
-  ]
-}
-```
-
-### 2. 跨文档比对与红线扫描（`matrix.compare_and_audit`）
-
-```json
-{
-  "matrix_id": "mtx_xxx",
-  "rules": [
-    {
-      "rule_id": "pay-60",
-      "name": "账期超过 60 天",
-      "column_key": "payment_days",
-      "operator": "gt",
-      "threshold": 60,
-      "severity": "high",
-      "message": "付款周期超过 60 天红线，需财务负责人审批"
-    },
-    {
-      "rule_id": "price-cap",
-      "name": "总价超过预算基准",
-      "column_key": "total_amount",
-      "operator": "gt",
-      "baseline": 150000,
-      "severity": "high",
-      "message": "报价超过 150,000 元预算基准线"
-    },
-    {
-      "rule_id": "penalty-cap",
-      "name": "缺少违约赔偿上限",
-      "column_key": "penalty_clause",
-      "operator": "clause_absent",
-      "severity": "high",
-      "message": "合同未设置违约赔偿上限，存在敞口风险"
-    }
-  ]
-}
-```
-
 ## 隐私与安全说明
 
-- **纯离线本地运行（零外网访问）**：所有文档抽取、金额换算、红线检查与文件导出全部在本地完成，不向任何外部网络发送合同或单据内容。
-- **并发稳定**：内置可控并发池处理大批量文件，读写状态独立加锁，多人同时查询、复核和导出互不干扰。
+- **纯离线本地运行（零外网访问）**：所有文档抽取、金额换算、红线检查、前端界面与文件导出全部在本地完成，不向任何外部网络发送合同或单据内容。
+- **并发稳定**：内置可控并发池处理大批量文件，独立事务持久化并自动脱敏日志中的敏感连接信息，多人同时查询、复核和导出互不干扰。
 - **开源协议**：Apache-2.0。

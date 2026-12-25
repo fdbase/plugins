@@ -1,8 +1,8 @@
 # FDBase Official Plugins (`github.com/fdbase/plugins`)
 
-Official plugins for [FDBase](https://github.com/fdbase/fdbase) — 29 standalone plugins covering IM chat channels, enterprise knowledge base & data connectors, Office document suites, official Project Management, bidirectional external PM connectors, offline business operations flagship plugins, local voice/ASR & speaker diarization, and official Tier 1.5 Trusted ESM workbenches. Each plugin lives in its own folder with a manifest, an `icon.svg`, and user-facing docs (`README.md` / `README.zh-CN.md`), following the [FDBase Extension Standard](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md).
+Official plugins for [FDBase](https://github.com/fdbase/fdbase) — 34 standalone plugins covering IM chat channels, enterprise knowledge base & data connectors, Office document suites, official Project Management, bidirectional external PM connectors, Wave-1 & Wave-2 L2 business operations & AI governance flagship plugins, local voice/ASR & speaker diarization, and official Tier 1.5 Trusted ESM workbenches. Each plugin lives in its own folder with a manifest, an `icon.svg`, and user-facing docs (`README.md` / `README.zh-CN.md`), following the [FDBase Extension Standard](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md).
 
-## Included Plugins (29)
+## Included Plugins (34)
 
 ### IM Channels (7)
 Connect your team's daily chat tool so members can ask AI questions and approve actions right inside chat:
@@ -41,13 +41,22 @@ Bidirectionally sync work items, statuses, comments, and webhooks between extern
 - [`ext-conn-jira`](ext-conn-jira/) — Jira (two-way sync for Jira Cloud, Data Center, and JSM issues with safe workflow writeback)
 - [`ext-conn-feishu-project`](ext-conn-feishu-project/) — Feishu Project (two-way sync for Feishu Project / Meego work items with workflow node guardrails)
 
-### Business & Operations Flagship Plugins (5)
-Pure-offline business automation plugins for daily sales, procurement, finance, HR offboarding, and executive decision-making (`ext-external-portal`, `ext-ambient-capture`, and `ext-ceo-cockpit` ship as L2 App Plugins with isolated PG17 `app_<slug>` schemas and embedded Tone UI workbenches at `/apps/<slug>`):
-- [`ext-external-portal`](ext-external-portal/) — External Partner Portal (L2 App Plugin: `app_external_portal` PG17 storage + `/apps/ext-external-portal` Tone UI workbench; login-free, time-limited reconciliation links with automatic cost/margin stripping, internal whisper isolation, line-item disputes, and tamper-evident e-signoff)
-- [`ext-matrix-extractor`](ext-matrix-extractor/) — Batch Document Matrix (concurrent extraction of contracts, quotes, customs forms, and invoices with page/snippet traceability, cross-document comparison, and red-line risk scanning)
-- [`ext-ambient-capture`](ext-ambient-capture/) — Instant Capture & Auto-Fill (L2 App Plugin: `app_ambient_capture` PG17 storage + `/apps/ext-ambient-capture` Tone UI workbench; turn order emails, voice transcripts, OCR slips, and chat forwards into pre-checked drafts, bilingual quotations, reconciliation records, and weekly reports)
-- [`ext-atomic-handover`](ext-atomic-handover/) — One-Click Employee Handover (inventory and atomically transfer customer accounts, orders, receivables, reconciliation pages, approvals, and AI assistants with dry-run checks, one-click rollback, and auto-compiled customer playbooks)
-- [`ext-ceo-cockpit`](ext-ceo-cockpit/) — Executive Profit Cockpit (L2 App Plugin: `app_ceo_cockpit` PG17 storage + `/apps/ext-ceo-cockpit` Tone UI workbench; exact integer-cent true profit breakdown, overdue receivables aging, stagnant inventory & delayed delivery scanning, risk alerts, and 60-second executive morning brief)
+### Business & Operations Flagship L2 App Plugins (10)
+All 5/5 Wave-1 and all 5/5 Wave-2 flagship plugins ship as full FDBase L2 App Plugins with isolated PG17 `app_<slug>` storage (`migrations/0001_app_<slug>.sql`) and embedded Tone UI v1.3 workbenches hosted at `/apps/<slug>`:
+
+#### Wave-1: Daily Operations & Executive Flagships (5)
+- [`ext-external-portal`](ext-external-portal/) — External Partner Portal (`app_external_portal` + `/apps/ext-external-portal`; login-free, time-limited reconciliation links with automatic cost/margin stripping, internal whisper isolation, line-item disputes, and tamper-evident e-signoff)
+- [`ext-matrix-extractor`](ext-matrix-extractor/) — Batch Document Matrix (`app_matrix_extractor` + `/apps/ext-matrix-extractor`; concurrent extraction of contracts, quotes, customs forms, and invoices with page/snippet traceability, cross-document comparison, and red-line risk scanning)
+- [`ext-ambient-capture`](ext-ambient-capture/) — Instant Capture & Auto-Fill (`app_ambient_capture` + `/apps/ext-ambient-capture`; turn order emails, voice transcripts, OCR slips, and chat forwards into pre-checked drafts, bilingual quotations, reconciliation records, and weekly reports)
+- [`ext-atomic-handover`](ext-atomic-handover/) — One-Click Employee Handover (`app_atomic_handover` + `/apps/ext-atomic-handover`; inventory and atomically transfer customer accounts, orders, receivables, reconciliation pages, approvals, and AI assistants with dry-run checks, one-click rollback, and auto-compiled customer playbooks)
+- [`ext-ceo-cockpit`](ext-ceo-cockpit/) — Executive Profit Cockpit (`app_ceo_cockpit` + `/apps/ext-ceo-cockpit`; exact integer-cent true profit breakdown, overdue receivables aging, stagnant inventory & delayed delivery scanning, risk alerts, and 60-second executive morning brief)
+
+#### Wave-2: Simulation, Governance, AI FinOps & ERP Sync Flagships (5)
+- [`ext-scenario-sandbox`](ext-scenario-sandbox/) — Business Scenario Sandbox (`app_scenario_sandbox` + `/apps/ext-scenario-sandbox`; exact integer-cent what-if simulations for pricing, discount, freight, FX, hiring, payment terms, and inventory, with 12-week rolling cash-flow stress testing, break-even analysis, sensitivity ranking, and side-by-side plan comparison)
+- [`ext-approval-flow`](ext-approval-flow/) — Enterprise Approval Flow (`app_approval_flow` + `/apps/ext-approval-flow`; universal multi-stage conditional routing with serial/all-sign/any-sign steps, exact integer-cent/bps rules, strict anti-self-approval guards, SLA overdue tracking, and tamper-evident SHA-256 hash-chained audit ledger)
+- [`ext-ai-exam-bench`](ext-ai-exam-bench/) — AI Pre-Launch Exam Bench (`app_ai_exam_bench` + `/apps/ext-ai-exam-bench`; certify AI assistants, prompts, and knowledge bases before deployment with deterministic multi-rubric exams, non-negotiable red-line vetoes, version regression diffs, and Markdown readiness reports)
+- [`ext-ai-ledger`](ext-ai-ledger/) — AI Workload & Cost Ledger (`app_ai_ledger` + `/apps/ext-ai-ledger`; exact integer micro-unit AI cost accounting, model pricing catalog, multi-dimensional attribution, human-hours ROI calculation, monthly budget guardrails with spike anomaly detection, and Excel-ready BOM CSV / Markdown cost statements)
+- [`ext-erp-sync`](ext-erp-sync/) — Kingdee, Yonyou & Database Sync (`app_erp_sync` + `/apps/ext-erp-sync`; incremental sync for customers, products, inventory, orders, receivables, and invoices from Kingdee K3Cloud, Yonyou YonSuite/U8, PostgreSQL read-only views, and CSV/structured bridges with dry-run reconciliation, conflict guardrails, and strict SSRF & secret protection)
 
 ### Local Voice & Speech AI (1)
 Privacy-first, zero-egress speech-to-text, 192d CAM++ speaker diarization, 0.1s zero-GPU reprocessing, and vocabulary evolution over `ext/wire` v2:
@@ -72,7 +81,7 @@ Every plugin folder follows the same layout so FDBase and the website store can 
 
 ## Packaging & Releases
 
-- **Standalone `.fdbpkg` packages** (per OS/Arch: `linux-amd64`, `linux-arm64`, `darwin-arm64`, `<= 50 MiB`): Built by `scripts/package-tier2.sh`. Each archive includes the plugin binary, `fdbase-extension.json`, `icon.svg`, `README.md`, `README.zh-CN.md`, `LICENSE`, optional compose/manifest assets, and `checksums.json`. Works without Docker.
+- **Standalone `.fdbpkg` packages** (per OS/Arch: `linux-amd64`, `linux-arm64`, `darwin-arm64`, `<= 50 MiB`): Built by `scripts/package-tier2.sh`. Each archive includes the plugin binary, `fdbase-extension.json`, `icon.svg`, `README.md`, `README.zh-CN.md`, `LICENSE`, optional `migrations/` SQL files and compose/manifest assets, and `checksums.json`. Works without Docker.
 - **Container images (GHCR)**: Multi-arch (`linux/amd64`, `linux/arm64`) non-root (`UID 10002`) images:
   - `ghcr.io/fdbase/channel-plugin:<version>`
   - `ghcr.io/fdbase/ext-conn-feishu-docs:<version>`
@@ -95,10 +104,15 @@ Every plugin folder follows the same layout so FDBase and the website store can 
   - `ghcr.io/fdbase/ext-ambient-capture:<version>`
   - `ghcr.io/fdbase/ext-atomic-handover:<version>`
   - `ghcr.io/fdbase/ext-ceo-cockpit:<version>`
+  - `ghcr.io/fdbase/ext-scenario-sandbox:<version>`
+  - `ghcr.io/fdbase/ext-approval-flow:<version>`
+  - `ghcr.io/fdbase/ext-ai-exam-bench:<version>`
+  - `ghcr.io/fdbase/ext-ai-ledger:<version>`
+  - `ghcr.io/fdbase/ext-erp-sync:<version>`
 - **Tier D Linux GPU container (`ext-local-asr`)**: Built from [`ext-local-asr/Dockerfile`](ext-local-asr/Dockerfile) with [`ext-local-asr/compose.local-asr-gpu.yml`](ext-local-asr/compose.local-asr-gpu.yml) (`USER 10002:10002`, `cap_drop: [ALL]`, `no-new-privileges:true`).
 - **Release tags**:
-  - Full release (all 28 sidecar plugins + 1 Tier 1.5 ESM): `v<semver>` (e.g. `v0.10.0`)
-  - Single-plugin release: `<slug>/v<semver>` (e.g. `channel-dingtalk/v0.10.0`, `ext-pm/v0.10.0`, `ext-conn-feishu-bitable/v0.10.0`, `ext-external-portal/v0.10.0`, `ext-local-asr/v0.10.0`)
+  - Full release (all 33 sidecar plugins + 1 Tier 1.5 ESM): `v<semver>` (e.g. `v0.10.0`)
+  - Single-plugin release: `<slug>/v<semver>` (e.g. `channel-dingtalk/v0.10.0`, `ext-pm/v0.10.0`, `ext-conn-feishu-bitable/v0.10.0`, `ext-external-portal/v0.10.0`, `ext-approval-flow/v0.10.0`, `ext-local-asr/v0.10.0`)
 
 ## Local Development & Verification
 

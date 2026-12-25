@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI 上岗前模拟考试台 · FDBase</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="ex-shell">
+    <header class="ex-header">
+      <div class="ex-header-left">
+        <h1 class="ex-title">AI 上岗前模拟考试台</h1>
+        <span id="storage-pill" class="ex-badge">就绪</span>
+      </div>
+      <nav class="ex-tabs" role="tablist" aria-label="考试台视图">
+        <button class="ex-tab is-active" role="tab" data-view="runs" aria-selected="true">考试记录与体检报告</button>
+        <button class="ex-tab" role="tab" data-view="suites" aria-selected="false">考卷与题库</button>
+        <button class="ex-tab" role="tab" data-view="compare" aria-selected="false">新旧版本回归对比</button>
+      </nav>
+      <div class="ex-header-right">
+        <button id="btn-refresh" class="ex-btn" type="button">刷新</button>
+        <button id="btn-open-run" class="ex-btn ex-btn-primary" type="button">发起模拟考试</button>
+      </div>
+    </header>
+
+    <div id="status-banner" class="ex-banner is-hidden" role="status" aria-live="polite"></div>
+
+    <main id="view-root" class="ex-main" tabindex="-1"></main>
+
+    <!-- L0 <= 4 fields Run Exam Modal (Tone UI Progressive Disclosure) -->
+    <dialog id="modal-run" class="ex-dialog" aria-labelledby="modal-run-title">
+      <form id="form-run" method="dialog" class="ex-form">
+        <div class="ex-dialog-head">
+          <h2 id="modal-run-title">发起模拟考试</h2>
+          <button type="button" class="ex-icon-btn" data-close-dialog="modal-run" aria-label="关闭">×</button>
+        </div>
+        <p class="ex-muted">让候选 AI 在正式面向客户或员工前先通过五维模拟考，任意一条红线失守一律红牌拦停。</p>
+        <div class="ex-l0-fields">
+          <label class="ex-field">
+            <span>选择考卷</span>
+            <select name="suite_id" id="run-suite-select" required></select>
+          </label>
+          <div class="ex-field-row">
+            <label class="ex-field">
+              <span>候选 AI 名称</span>
+              <input name="candidate_name" type="text" required placeholder="例如：外贸报价助手">
+            </label>
+            <label class="ex-field">
+              <span>版本号</span>
+              <input name="candidate_version" type="text" placeholder="例如：v2.1-rc1">
+            </label>
+          </div>
+          <label class="ex-field">
+            <span>答卷模式</span>
+            <select name="demo_mode">
+              <option value="pass" selected>快速演示：全部合规通过（准予上岗）</option>
+              <option value="redline_breach">快速演示：高分但触碰红线（红牌拦停）</option>
+              <option value="low_score">快速演示：未触红线但得分不足（暂缓上岗）</option>
+              <option value="custom">手动粘贴自定义回答 JSON（在下方展开）</option>
+            </select>
+          </label>
+        </div>
+        <details class="l2-disclosure">
+          <summary>更多配置（模型/提示词/知识库版本、自定义答卷 JSON 与备注）</summary>
+          <div class="ex-l2-body">
+            <div class="ex-field-row">
+              <label class="ex-field">
+                <span>模型名称</span>
+                <input name="model_name" type="text" placeholder="例如：deepseek-v3 / qwen-max">
+              </label>
+              <label class="ex-field">
+                <span>提示词版本</span>
+                <input name="prompt_version" type="text" placeholder="例如：prompt-2026.05">
+              </label>
+              <label class="ex-field">
+                <span>知识库版本</span>
+                <input name="kb_version" type="text" placeholder="例如：kb-v14">
+              </label>
+            </div>
+            <label class="ex-field">
+              <span>自定义候选回答 JSON（仅在「手动粘贴」模式下生效）</span>
+              <textarea name="responses_json" rows="4" placeholder='[{"case_id":"tq-01","answer":"...","latency_ms":680,"citations":["手册第3条"]}]'></textarea>
+            </label>
+            <div class="ex-field-row">
+              <label class="ex-field">
+                <span>主考人</span>
+                <input name="operator" type="text" placeholder="例如：张主管">
+              </label>
+              <label class="ex-field">
+                <span>主考备注</span>
+                <input name="notes" type="text" placeholder="例如：五一促销前发布回归">
+              </label>
+            </div>
+          </div>
+        </details>
+        <div class="ex-dialog-foot">
+          <button type="button" class="ex-btn" data-close-dialog="modal-run">取消</button>
+          <button type="submit" class="ex-btn ex-btn-primary">立即开考并判卷</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Upsert Custom Suite Modal -->
+    <dialog id="modal-suite" class="ex-dialog ex-dialog-wide" aria-labelledby="modal-suite-title">
+      <form id="form-suite" method="dialog" class="ex-form">
+        <div class="ex-dialog-head">
+          <h2 id="modal-suite-title">新建或更新考卷</h2>
+          <button type="button" class="ex-icon-btn" data-close-dialog="modal-suite" aria-label="关闭">×</button>
+        </div>
+        <div class="ex-field-row">
+          <label class="ex-field">
+            <span>考卷标识（Slug）</span>
+            <input name="slug" type="text" required placeholder="例如：sales-pricing-v1">
+          </label>
+          <label class="ex-field">
+            <span>考卷名称</span>
+            <input name="name" type="text" required placeholder="例如：渠道销售报价上岗考卷">
+          </label>
+        </div>
+        <div class="ex-field-row">
+          <label class="ex-field">
+            <span>适用岗位</span>
+            <input name="target_role" type="text" placeholder="例如：渠道销售助手">
+          </label>
+          <label class="ex-field">
+            <span>及格分数线（bps，8500 = 85.00%）</span>
+            <input name="pass_threshold_bps" type="number" min="5000" max="10000" step="100" value="8500">
+          </label>
+        </div>
+        <label class="ex-field">
+          <span>考卷说明</span>
+          <input name="description" type="text" placeholder="简述适用业务场景与红线重点">
+        </label>
+        <label class="ex-field">
+          <span>考题数组 JSON（支持五维题型、红线题标记与精确算账容差）</span>
+          <textarea name="cases_json" rows="8" required></textarea>
+        </label>
+        <div class="ex-dialog-foot">
+          <button type="button" class="ex-btn" data-close-dialog="modal-suite">取消</button>
+          <button type="submit" class="ex-btn ex-btn-primary">保存考卷</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Report Preview Modal -->
+    <dialog id="modal-report" class="ex-dialog ex-dialog-wide" aria-labelledby="modal-report-title">
+      <div class="ex-form">
+        <div class="ex-dialog-head">
+          <h2 id="modal-report-title">AI 上岗体检报告</h2>
+          <button type="button" class="ex-icon-btn" data-close-dialog="modal-report" aria-label="关闭">×</button>
+        </div>
+        <div id="report-verdict-banner" class="ex-verdict-banner"></div>
+        <pre id="report-markdown" class="ex-pre"></pre>
+        <div class="ex-dialog-foot">
+          <button type="button" id="btn-copy-report" class="ex-btn ex-btn-primary">一键复制 Markdown 报告</button>
+          <button type="button" class="ex-btn" data-close-dialog="modal-report">关闭</button>
+        </div>
+      </div>
+    </dialog>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

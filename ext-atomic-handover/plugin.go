@@ -2,46 +2,47 @@ package main
 
 import (
 	"context"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
 )
 
-//go:embed fdbase-extension.json
-var embeddedManifest []byte
-
 // Config configures the ext-atomic-handover sidecar plugin.
 type Config struct {
 	Slug                    string
 	Version                 string
-	Transport               string // "reverse_ws" | "unix_socket" | "streamable_http"
+	Transport               string // "unix_socket" | "reverse_ws" | "streamable_http"
 	Endpoint                string
 	SocketPath              string
 	Token                   string
+	DatabaseURL             string
 	HeartbeatInterval       time.Duration
 	StateFile               string
 	HighValueThresholdCents int64
 	MaxAssetsPerPlan        int
 	MaxPlaybookTodos        int
 	Now                     func() time.Time
+	Store                   HandoverStorage
+	Dialer                  func(ctx context.Context) (wireclient.Transport, error)
 }
 
-// Plugin serves the 5 employee handover tools and HTTP routes over FDBase ext/wire v2.
+// Plugin serves the 5 employee handover tools, REST API routes, and embedded Tone UI over FDBase ext/wire v2.
 type Plugin struct {
 	cfg        Config
 	manifestV1 *extsdk.Manifest
 	manifestV2 *extsdk.ManifestV2
 	client     *wireclient.Client
-	store      *HandoverStore
+	store      HandoverStorage
 	engine     *HandoverEngine
 	now        func() time.Time
+	closeOnce  sync.Once
 }
 
 func loadEmbeddedManifest() (*extsdk.Manifest, *extsdk.ManifestV2, error) {
@@ -52,8 +53,8 @@ func loadEmbeddedManifest() (*extsdk.Manifest, *extsdk.ManifestV2, error) {
 	return m2.ToManifestV1(), m2, nil
 }
 
-// NewPlugin validates the embedded manifest, initializes the store & engine,
-// and wires ext/wire v2 Reverse WS handlers.
+// NewPlugin validates the embedded manifest, initializes dual-mode storage & engine,
+// and wires ext/wire v2 handlers (tools, HTTP API, and static web assets).
 func NewPlugin(cfg Config) (*Plugin, error) {
 	m1, m2, err := loadEmbeddedManifest()
 	if err != nil {
@@ -70,7 +71,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		cfg.Version = m2.Version
 	}
 	if strings.TrimSpace(cfg.Transport) == "" {
-		cfg.Transport = string(extsdk.TransportReverseWS)
+		cfg.Transport = string(extsdk.TransportUnixSocket)
 	}
 	if cfg.HeartbeatInterval == 0 {
 		cfg.HeartbeatInterval = 15 * time.Second
@@ -79,30 +80,54 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		cfg.Now = time.Now
 	}
 
-	store, err := NewHandoverStore(cfg.StateFile)
-	if err != nil {
-		return nil, err
+	store := cfg.Store
+	if store == nil {
+		if strings.TrimSpace(cfg.DatabaseURL) != "" {
+			initCtx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+			pgStore, pgErr := NewPGStore(initCtx, cfg.DatabaseURL)
+			cancel()
+			if pgErr != nil {
+				return nil, fmt.Errorf("init %s pg17 store: %w", AppHandoverSchemaName, pgErr)
+			}
+			store = pgStore
+		} else {
+			localStore, localErr := NewHandoverStore(cfg.StateFile)
+			if localErr != nil {
+				return nil, localErr
+			}
+			store = localStore
+		}
 	}
-	engine := NewHandoverEngine(store, EngineConfig{
+
+	engineCfg := EngineConfig{
 		HighValueThresholdCents: cfg.HighValueThresholdCents,
 		MaxAssetsPerPlan:        cfg.MaxAssetsPerPlan,
 		MaxPlaybookTodos:        cfg.MaxPlaybookTodos,
 		Now:                     cfg.Now,
-	})
+	}.normalized()
+	cfg.HighValueThresholdCents = engineCfg.HighValueThresholdCents
+	cfg.MaxAssetsPerPlan = engineCfg.MaxAssetsPerPlan
+	cfg.MaxPlaybookTodos = engineCfg.MaxPlaybookTodos
+
+	engine := NewHandoverEngine(store, engineCfg)
 
 	mCopy := *m2
 	mCopy.Slug = cfg.Slug
 	mCopy.Version = cfg.Version
-	if cfg.Endpoint != "" {
-		mCopy.Runtime.Endpoint = cfg.Endpoint
-	}
 	switch cfg.Transport {
 	case string(extsdk.TransportUnixSocket):
 		mCopy.Runtime.Transport = extsdk.TransportUnixSocket
+		mCopy.Runtime.Endpoint = ""
 	case string(extsdk.TransportStreamableHTTP):
 		mCopy.Runtime.Transport = extsdk.TransportStreamableHTTP
+		if cfg.Endpoint != "" {
+			mCopy.Runtime.Endpoint = cfg.Endpoint
+		}
 	default:
 		mCopy.Runtime.Transport = extsdk.TransportReverseWS
+		if cfg.Endpoint != "" {
+			mCopy.Runtime.Endpoint = cfg.Endpoint
+		}
 	}
 
 	p := &Plugin{
@@ -125,11 +150,15 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			"cap.handover.atomic/v1",
+			"http.assets",
 			wireclient.MethodToolList,
 			wireclient.MethodToolInvoke,
 			wireclient.MethodHTTPInvoke,
 			wireclient.MethodPluginHealth,
+			wireclient.MethodRPCCancel,
 		},
+		Reconnect: cfg.Dialer == nil,
+		Dialer:    p.wrapDialer(cfg),
 	})
 
 	p.client.HandleHealth(func(_ context.Context) extsdk.HealthStatus {
@@ -139,6 +168,12 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 			State:     "ready",
 			Message:   fmt.Sprintf("ext-atomic-handover ready (plans=%d, executed=%d, assets=%d)", st.TotalPlans, st.ExecutedPlans, st.TrackedAssets),
 			CheckedAt: p.now().UTC(),
+			Details: map[string]string{
+				"slug":         p.cfg.Slug,
+				"version":      p.cfg.Version,
+				"schema":       AppHandoverSchemaName,
+				"storage_mode": p.store.Mode(),
+			},
 		}
 	}).HandleTools(HandoverToolSpecs(cfg.Slug), p.executeTool).
 		HandleHTTP(p.handleWireHTTP)
@@ -305,8 +340,20 @@ func (p *Plugin) Run(ctx context.Context) error {
 	return err
 }
 
-// Close releases resources on shutdown.
-func (p *Plugin) Close() {}
+// Close releases the wire client and backing storage pool cleanly (safe to call multiple times).
+func (p *Plugin) Close() {
+	if p == nil {
+		return
+	}
+	p.closeOnce.Do(func() {
+		if p.client != nil {
+			_ = p.client.Close()
+		}
+		if p.store != nil {
+			p.store.Close()
+		}
+	})
+}
 
 // Ready returns a channel closed once plugin.register succeeds.
 func (p *Plugin) Ready() <-chan struct{} { return p.client.Ready() }
@@ -316,6 +363,14 @@ func (p *Plugin) ManifestV1() *extsdk.Manifest { return p.manifestV1 }
 
 // ManifestV2 returns the validated ManifestV2 used on ext/wire v2.
 func (p *Plugin) ManifestV2() *extsdk.ManifestV2 { return p.manifestV2 }
+
+// StorageMode reports the active persistence backend ("pg17", "file", or "memory").
+func (p *Plugin) StorageMode() string {
+	if p == nil || p.store == nil {
+		return StorageModeMemory
+	}
+	return p.store.Mode()
+}
 
 // Dispatch exposes direct wire v2 JSON-RPC dispatch for deterministic unit tests.
 func (p *Plugin) Dispatch(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *wireclient.RPCError) {
@@ -327,14 +382,14 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 	case ToolCreatePlan:
 		var req CreatePlanRequest
 		if err := json.Unmarshal(inv.Arguments, &req); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
 		if req.CreatedBy == "" && inv.Principal.UserID != "" {
 			req.CreatedBy = inv.Principal.UserID
 		}
 		plan, err := p.engine.CreatePlan(req)
 		if err != nil {
-			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
 		raw, _ := json.Marshal(plan)
 		summary := fmt.Sprintf("已生成交接预演计划 %s：共盘点 %d 项资产（阻断项 %d，提醒项 %d，可执行：%v）。",
@@ -344,14 +399,14 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 	case ToolExecute:
 		var req ExecutePlanRequest
 		if err := json.Unmarshal(inv.Arguments, &req); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
 		if req.Executor == "" && inv.Principal.UserID != "" {
 			req.Executor = inv.Principal.UserID
 		}
 		res, err := p.engine.ExecutePlan(req)
 		if err != nil {
-			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
 		raw, _ := json.Marshal(res)
 		prefix := "已完成原子交接"
@@ -365,14 +420,14 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 	case ToolRollback:
 		var req RollbackPlanRequest
 		if err := json.Unmarshal(inv.Arguments, &req); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
 		if req.Operator == "" && inv.Principal.UserID != "" {
 			req.Operator = inv.Principal.UserID
 		}
 		res, err := p.engine.RollbackPlan(req)
 		if err != nil {
-			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
 		raw, _ := json.Marshal(res)
 		prefix := "已完成一键原子回滚"
@@ -386,11 +441,11 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 	case ToolGeneratePlaybook:
 		var req PlaybookRequest
 		if err := json.Unmarshal(inv.Arguments, &req); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
 		res, err := p.engine.GeneratePlaybook(req)
 		if err != nil {
-			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
 		raw, _ := json.Marshal(res)
 		summary := fmt.Sprintf("已汇编《客户交接手册》%s：覆盖 %d 家客户、%d 条下周最紧迫待办，引用 %d 处原文来源。",
@@ -401,12 +456,12 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		var req AuditReportRequest
 		if len(inv.Arguments) > 0 {
 			if err := json.Unmarshal(inv.Arguments, &req); err != nil {
-				return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+				return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 			}
 		}
 		res, err := p.engine.GetAuditReport(req)
 		if err != nil {
-			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
 		raw, _ := json.Marshal(res)
 		summary := res.ChainCheckMessage
@@ -423,121 +478,6 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 	}
 }
 
-func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
-	cleanPath := "/" + strings.TrimLeft(strings.TrimSpace(req.Path), "/")
-	cleanPath = strings.TrimRight(cleanPath, "/")
-	if cleanPath == "" {
-		cleanPath = "/"
-	}
-	method := strings.ToUpper(strings.TrimSpace(req.Method))
-
-	switch {
-	case cleanPath == "/healthz" && method == http.MethodGet:
-		st := p.store.Stats()
-		return wireclient.JSONResponse(http.StatusOK, map[string]any{
-			"healthy": true,
-			"plugin":  p.cfg.Slug,
-			"version": p.cfg.Version,
-			"stats":   st,
-		}), nil
-
-	case cleanPath == "/plans" && method == http.MethodGet:
-		res, err := p.engine.GetAuditReport(AuditReportRequest{})
-		if err != nil {
-			return p.httpErrorResponse(err), nil
-		}
-		return wireclient.JSONResponse(http.StatusOK, res), nil
-
-	case cleanPath == "/plans" && method == http.MethodPost:
-		var in CreatePlanRequest
-		if err := json.Unmarshal(req.Body, &in); err != nil {
-			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid handover plan payload"}), nil
-		}
-		if in.CreatedBy == "" && req.Principal.UserID != "" {
-			in.CreatedBy = req.Principal.UserID
-		}
-		plan, err := p.engine.CreatePlan(in)
-		if err != nil {
-			return p.httpErrorResponse(err), nil
-		}
-		return wireclient.JSONResponse(http.StatusCreated, plan), nil
-
-	case cleanPath == "/playbooks" && method == http.MethodPost:
-		var in PlaybookRequest
-		if err := json.Unmarshal(req.Body, &in); err != nil {
-			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid playbook payload"}), nil
-		}
-		res, err := p.engine.GeneratePlaybook(in)
-		if err != nil {
-			return p.httpErrorResponse(err), nil
-		}
-		return wireclient.JSONResponse(http.StatusOK, res), nil
-
-	case strings.HasPrefix(cleanPath, "/assets/") && method == http.MethodGet:
-		assetID := strings.TrimPrefix(cleanPath, "/assets/")
-		if assetID == "" || strings.Contains(assetID, "/") {
-			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid asset_id"}), nil
-		}
-		asset, ok := p.store.GetAsset(assetID)
-		if !ok {
-			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "asset not found"}), nil
-		}
-		return wireclient.JSONResponse(http.StatusOK, asset), nil
-
-	case strings.HasPrefix(cleanPath, "/plans/"):
-		rest := strings.TrimPrefix(cleanPath, "/plans/")
-		parts := strings.Split(rest, "/")
-		planID := strings.TrimSpace(parts[0])
-		if planID == "" {
-			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "plan_id is required"}), nil
-		}
-		switch {
-		case len(parts) == 1 && method == http.MethodGet:
-			res, err := p.engine.GetAuditReport(AuditReportRequest{PlanID: planID})
-			if err != nil {
-				return p.httpErrorResponse(err), nil
-			}
-			return wireclient.JSONResponse(http.StatusOK, res), nil
-
-		case len(parts) == 2 && parts[1] == "execute" && method == http.MethodPost:
-			var in ExecutePlanRequest
-			if len(req.Body) > 0 {
-				if err := json.Unmarshal(req.Body, &in); err != nil {
-					return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid execute payload"}), nil
-				}
-			}
-			in.PlanID = planID
-			if in.Executor == "" && req.Principal.UserID != "" {
-				in.Executor = req.Principal.UserID
-			}
-			res, err := p.engine.ExecutePlan(in)
-			if err != nil {
-				return p.httpErrorResponse(err), nil
-			}
-			return wireclient.JSONResponse(http.StatusOK, res), nil
-
-		case len(parts) == 2 && parts[1] == "rollback" && method == http.MethodPost:
-			var in RollbackPlanRequest
-			if len(req.Body) > 0 {
-				if err := json.Unmarshal(req.Body, &in); err != nil {
-					return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid rollback payload"}), nil
-				}
-			}
-			in.PlanID = planID
-			if in.Operator == "" && req.Principal.UserID != "" {
-				in.Operator = req.Principal.UserID
-			}
-			res, err := p.engine.RollbackPlan(in)
-			if err != nil {
-				return p.httpErrorResponse(err), nil
-			}
-			return wireclient.JSONResponse(http.StatusOK, res), nil
-		}
-	}
-
-	return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "route not found"}), nil
-}
-
 func (p *Plugin) httpErrorResponse(err error) wireclient.HTTPInvokeResult {
 	status := http.StatusInternalServerError
 	switch {
@@ -552,6 +492,6 @@ func (p *Plugin) httpErrorResponse(err error) wireclient.HTTPInvokeResult {
 		status = http.StatusConflict
 	}
 	return wireclient.JSONResponse(status, map[string]string{
-		"error": scrubSecrets(err.Error(), p.cfg.Token),
+		"error": scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL),
 	})
 }

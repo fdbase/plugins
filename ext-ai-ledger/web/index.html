@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI 工作量与花费账本 · FDBase</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="lg-shell">
+    <header class="lg-header">
+      <div class="lg-header-left">
+        <h1 class="lg-title">AI 工作量与花费账本</h1>
+        <label class="sr-only" for="period-input">选择统计月份</label>
+        <input id="period-input" class="lg-input lg-month" type="month" aria-label="选择统计月份">
+      </div>
+      <nav class="lg-tabs" role="tablist" aria-label="账本视图">
+        <button class="lg-tab is-active" role="tab" data-view="overview" aria-selected="true">总览与分摊</button>
+        <button class="lg-tab" role="tab" data-view="budgets" aria-selected="false">预算与预警</button>
+        <button class="lg-tab" role="tab" data-view="ledger" aria-selected="false">明细与费率</button>
+      </nav>
+      <div class="lg-header-right">
+        <button id="btn-demo-seed" class="lg-btn" type="button">体验示例账本</button>
+        <button id="btn-open-budget" class="lg-btn" type="button">设预算红线</button>
+        <button id="btn-open-usage" class="lg-btn lg-btn-primary" type="button">记一笔用量</button>
+      </div>
+    </header>
+
+    <div id="status-banner" class="lg-banner is-hidden" role="status" aria-live="polite"></div>
+
+    <main id="view-root" class="lg-main" tabindex="-1"></main>
+
+    <!-- 记一笔用量 Modal (L0 <= 4 fields + l2-disclosure) -->
+    <dialog id="modal-usage" class="lg-dialog" aria-labelledby="modal-usage-title">
+      <form id="form-usage" method="dialog" class="lg-form">
+        <div class="lg-dialog-head">
+          <h2 id="modal-usage-title">记一笔 AI 用量与产出</h2>
+          <button type="button" class="lg-icon-btn" data-close-dialog="modal-usage" aria-label="关闭">×</button>
+        </div>
+        <div class="lg-l0-fields">
+          <div class="lg-field-row">
+            <label class="lg-field">
+              <span>归属部门</span>
+              <input name="department" type="text" required placeholder="例如：研发部、外贸销售部" autocomplete="off">
+            </label>
+            <label class="lg-field">
+              <span>使用模型</span>
+              <select name="model" id="usage-model-select" required></select>
+            </label>
+          </div>
+          <div class="lg-field-row">
+            <label class="lg-field">
+              <span>本次花费（元，留空按词元自动算）</span>
+              <input name="cost" type="text" inputmode="decimal" placeholder="留空则按下方词元与费率自动核算" autocomplete="off">
+            </label>
+            <label class="lg-field">
+              <span>节省人工（分钟）</span>
+              <input name="saved_minutes" type="number" min="0" max="100000" value="30" required>
+            </label>
+          </div>
+        </div>
+
+        <details class="l2-disclosure">
+          <summary>展开填写员工、项目、词元用量与状态明细（选填）</summary>
+          <div class="lg-l2-body">
+            <div class="lg-field-row">
+              <label class="lg-field">
+                <span>使用员工</span>
+                <input name="employee" type="text" placeholder="例如：林伟" autocomplete="off">
+              </label>
+              <label class="lg-field">
+                <span>所属项目</span>
+                <input name="project" type="text" placeholder="例如：欧洲机电大客户" autocomplete="off">
+              </label>
+            </div>
+            <div class="lg-field-row">
+              <label class="lg-field">
+                <span>输入词元数</span>
+                <input name="input_tokens" type="number" min="0" value="12000">
+              </label>
+              <label class="lg-field">
+                <span>输出词元数</span>
+                <input name="output_tokens" type="number" min="0" value="3500">
+              </label>
+              <label class="lg-field">
+                <span>缓存命中词元</span>
+                <input name="cached_tokens" type="number" min="0" value="0">
+              </label>
+            </div>
+            <div class="lg-field-row">
+              <label class="lg-field">
+                <span>任务类型</span>
+                <input name="task_type" type="text" placeholder="例如：报价识别、代码评审">
+              </label>
+              <label class="lg-field">
+                <span>执行结果</span>
+                <select name="status">
+                  <option value="completed">已完成</option>
+                  <option value="failed">失败重试</option>
+                </select>
+              </label>
+              <label class="lg-field">
+                <span>来源工具</span>
+                <input name="plugin_slug" type="text" placeholder="例如：ext-pm">
+              </label>
+            </div>
+            <div class="lg-field-row">
+              <label class="lg-field">
+                <span>发生日期（留空默认今天）</span>
+                <input name="occurred_at" type="date">
+              </label>
+              <label class="lg-field">
+                <span>防重流水号（选填）</span>
+                <input name="idempotency_key" type="text" placeholder="重复提交自动去重" autocomplete="off">
+              </label>
+            </div>
+            <label class="lg-field">
+              <span>备注说明</span>
+              <input name="note" type="text" placeholder="简要记录任务用途" autocomplete="off">
+            </label>
+          </div>
+        </details>
+
+        <div class="lg-dialog-foot">
+          <button type="button" class="lg-btn" data-close-dialog="modal-usage">取消</button>
+          <button type="submit" class="lg-btn lg-btn-primary">确认入账</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- 设预算红线 Modal (L0 <= 4 fields + l2-disclosure) -->
+    <dialog id="modal-budget" class="lg-dialog" aria-labelledby="modal-budget-title">
+      <form id="form-budget" method="dialog" class="lg-form">
+        <div class="lg-dialog-head">
+          <h2 id="modal-budget-title">设置月度预算红线</h2>
+          <button type="button" class="lg-icon-btn" data-close-dialog="modal-budget" aria-label="关闭">×</button>
+        </div>
+        <div class="lg-l0-fields">
+          <div class="lg-field-row">
+            <label class="lg-field">
+              <span>预算控制范围</span>
+              <select name="scope_type" id="budget-scope-type" required>
+                <option value="global">全公司总预算</option>
+                <option value="department">按部门控制</option>
+                <option value="project">按项目控制</option>
+                <option value="employee">按员工控制</option>
+              </select>
+            </label>
+            <label class="lg-field">
+              <span>对象名称</span>
+              <input name="scope_value" id="budget-scope-value" type="text" value="*" readonly placeholder="例如：研发部" autocomplete="off">
+            </label>
+          </div>
+          <div class="lg-field-row">
+            <label class="lg-field">
+              <span>月度硬上限（元）</span>
+              <input name="hard_cap" type="text" inputmode="decimal" required placeholder="例如：500.00" autocomplete="off">
+            </label>
+            <label class="lg-field">
+              <span>黄灯预警线（%）</span>
+              <input name="warn_pct" type="number" min="1" max="100" value="80" required>
+            </label>
+          </div>
+        </div>
+
+        <details class="l2-disclosure">
+          <summary>展开设置生效月份与备注（选填）</summary>
+          <div class="lg-l2-body">
+            <div class="lg-field-row">
+              <label class="lg-field">
+                <span>生效月份（留空表示每月长期生效）</span>
+                <input name="period_month" type="month">
+              </label>
+              <label class="lg-field">
+                <span>备注说明</span>
+                <input name="note" type="text" placeholder="例如：研发部大模型额度上限" autocomplete="off">
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <div class="lg-dialog-foot">
+          <button type="button" class="lg-btn" data-close-dialog="modal-budget">取消</button>
+          <button type="submit" class="lg-btn lg-btn-primary">保存预算红线</button>
+        </div>
+      </form>
+    </dialog>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

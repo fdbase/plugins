@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>金蝶用友与主流数据库同步 — FDBase</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="erp-shell">
+    <header class="erp-header">
+      <div class="erp-header-left">
+        <h1 class="erp-title">金蝶用友与库同步</h1>
+        <span class="erp-subtitle">增量游标 · 试跑对账 · 冲突留痕 · 凭据零回显</span>
+      </div>
+      <nav class="erp-tabs" aria-label="主功能切换">
+        <button type="button" class="erp-tab is-active" data-tab="connections">数据源连接</button>
+        <button type="button" class="erp-tab" data-tab="runs">同步记录与试跑对账</button>
+        <button type="button" class="erp-tab" data-tab="records">冲突处理与已同步台账</button>
+      </nav>
+      <div class="erp-header-right">
+        <button type="button" class="erp-btn" id="btn-refresh">刷新</button>
+        <button type="button" class="erp-btn erp-btn-primary" id="btn-open-new-conn">新增数据源</button>
+      </div>
+    </header>
+
+    <div class="erp-banner is-hidden" id="status-banner" role="status" aria-live="polite"></div>
+
+    <main class="erp-main">
+      <section class="erp-kpi-grid" aria-label="同步概览">
+        <article class="erp-kpi">
+          <div class="erp-kpi-label">已配置数据源</div>
+          <div class="erp-kpi-val" id="kpi-conns">0</div>
+        </article>
+        <article class="erp-kpi">
+          <div class="erp-kpi-label">累计同步 / 试跑次数</div>
+          <div class="erp-kpi-val" id="kpi-runs">0</div>
+        </article>
+        <article class="erp-kpi erp-kpi-ok">
+          <div class="erp-kpi-label">已入库业务记录</div>
+          <div class="erp-kpi-val" id="kpi-records">0</div>
+        </article>
+        <article class="erp-kpi erp-kpi-warn">
+          <div class="erp-kpi-label">待裁决冲突</div>
+          <div class="erp-kpi-val" id="kpi-conflicts">0</div>
+        </article>
+      </section>
+
+      <!-- Tab 1: 数据源连接 -->
+      <section class="erp-panel" id="panel-connections">
+        <div class="erp-toolbar">
+          <div class="erp-toolbar-title">ERP 与只读数据库数据源</div>
+          <div class="erp-toolbar-right">
+            <select class="erp-select" id="filter-conn-kind" aria-label="按系统类型筛选">
+              <option value="">全部系统类型</option>
+              <option value="kingdee_k3cloud">金蝶云星空</option>
+              <option value="yonyou_yonsuite">用友 YonSuite / U8</option>
+              <option value="postgres_readonly">PostgreSQL 只读视图</option>
+              <option value="mysql_csv_bridge">MySQL / CSV 快照桥接</option>
+              <option value="structured_payload">结构化直灌 / 演练</option>
+            </select>
+          </div>
+        </div>
+        <div class="erp-list" id="connections-list"></div>
+      </section>
+
+      <!-- Tab 2: 同步记录与试跑对账 -->
+      <section class="erp-panel is-hidden" id="panel-runs">
+        <div class="erp-toolbar">
+          <div class="erp-toolbar-title">试跑预览与正式同步审计</div>
+          <div class="erp-toolbar-right">
+            <select class="erp-select" id="filter-run-conn" aria-label="按数据源筛选同步记录">
+              <option value="">全部数据源</option>
+            </select>
+            <button type="button" class="erp-btn erp-btn-primary" id="btn-open-sync">发起试跑 / 同步</button>
+          </div>
+        </div>
+        <div class="erp-list" id="runs-list"></div>
+      </section>
+
+      <!-- Tab 3: 冲突处理与已同步台账 -->
+      <section class="erp-panel is-hidden" id="panel-records">
+        <div class="erp-toolbar">
+          <div class="erp-seg" role="group" aria-label="按冲突状态筛选">
+            <button type="button" class="erp-seg-btn is-active" data-conflict="">全部台账</button>
+            <button type="button" class="erp-seg-btn" data-conflict="conflict">仅看冲突</button>
+            <button type="button" class="erp-seg-btn" data-conflict="none">正常一致</button>
+          </div>
+          <div class="erp-toolbar-right">
+            <select class="erp-select" id="filter-rec-entity" aria-label="按业务实体筛选">
+              <option value="">全部业务实体</option>
+              <option value="customers">客户档案</option>
+              <option value="products">商品与 SKU</option>
+              <option value="inventory">库存结存</option>
+              <option value="orders">销售 / 采购订单</option>
+              <option value="receivables">应收账款</option>
+              <option value="invoices">发票与回款</option>
+            </select>
+            <input type="search" class="erp-input" id="filter-rec-q" placeholder="搜索编号、名称或外部 ID">
+          </div>
+        </div>
+        <div class="erp-table-wrap erp-card">
+          <table class="erp-table">
+            <thead>
+              <tr>
+                <th>实体 / 编号</th>
+                <th>名称</th>
+                <th>金额 (元)</th>
+                <th>数量</th>
+                <th>状态 / 版本</th>
+                <th>内容哈希</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="records-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 新增数据源弹窗：L0 <= 4 字段 + l2-disclosure 高级选项 -->
+  <dialog class="erp-dialog" id="dialog-new-conn">
+    <form class="erp-form" id="form-new-conn" method="dialog">
+      <div class="erp-dialog-head">
+        <h2>新增数据源</h2>
+        <button type="button" class="erp-icon-btn" id="btn-close-new-conn" aria-label="关闭">×</button>
+      </div>
+
+      <div class="erp-l0-fields">
+        <label class="erp-field">
+          <span>系统类型</span>
+          <select name="adapter_kind" id="inp-adapter-kind" required>
+            <option value="kingdee_k3cloud">金蝶云星空 (K3Cloud WebAPI)</option>
+            <option value="yonyou_yonsuite">用友 YonSuite / U8 OpenAPI</option>
+            <option value="postgres_readonly">PostgreSQL 只读视图</option>
+            <option value="mysql_csv_bridge">MySQL / CSV 增量快照桥接</option>
+            <option value="structured_payload">结构化直灌 / 演练通道</option>
+          </select>
+        </label>
+
+        <label class="erp-field">
+          <span>连接名称</span>
+          <input type="text" name="name" id="inp-conn-name" required placeholder="例如：华东金蝶正式账套 / ERP 只读报表库">
+        </label>
+
+        <label class="erp-field">
+          <span>接口地址 / 库名</span>
+          <input type="text" name="endpoint_or_db" id="inp-endpoint-or-db" placeholder="例如：api.kingdee.com 或 erp_readonly_db">
+        </label>
+
+        <label class="erp-field">
+          <span>同步实体</span>
+          <select name="default_entity" id="inp-default-entity" required>
+            <option value="customers">客户档案 (customers)</option>
+            <option value="products">商品与 SKU (products)</option>
+            <option value="inventory">库存结存 (inventory)</option>
+            <option value="orders">销售 / 采购订单 (orders)</option>
+            <option value="receivables">应收账款 (receivables)</option>
+            <option value="invoices">发票与回款 (invoices)</option>
+          </select>
+        </label>
+      </div>
+
+      <details class="l2-disclosure">
+        <summary>高级配置（认证凭据、表单/视图映射、增量游标与限速）</summary>
+        <div class="erp-l2-body">
+          <div class="erp-field-row">
+            <label class="erp-field">
+              <span>账套 / 租户编号</span>
+              <input type="text" name="account_id" placeholder="金蝶 acctID 或用友租户 ID">
+            </label>
+            <label class="erp-field">
+              <span>账号 / AppKey</span>
+              <input type="text" name="username" placeholder="API 用户名或 AppKey">
+            </label>
+          </div>
+          <label class="erp-field">
+            <span>认证密钥 / 密码 / 只读 DSN（仅写入，永不回显）</span>
+            <input type="password" name="secret_value" autocomplete="new-password" placeholder="AppSecret、密码或只读 postgres 连接串">
+          </label>
+          <div class="erp-field-row">
+            <label class="erp-field">
+              <span>表单 ID / 只读视图名</span>
+              <input type="text" name="source_view_or_form" placeholder="留空自动使用预设（如 BD_CUSTOMER）">
+            </label>
+            <label class="erp-field">
+              <span>增量游标字段</span>
+              <input type="text" name="cursor_field" placeholder="如 FModifyDate / pubts / updated_at">
+            </label>
+          </div>
+          <label class="erp-field">
+            <span>自定义字段映射（可选 JSON）</span>
+            <textarea name="field_mapping" rows="2" placeholder='{"amount":"FBillAllAmount","name":"FName"}'></textarea>
+          </label>
+          <div class="erp-field-row">
+            <label class="erp-field">
+              <span>限速（次/分钟）</span>
+              <input type="number" name="rate_limit_rpm" min="1" max="600" value="60">
+            </label>
+            <label class="erp-field">
+              <span>超时（秒）</span>
+              <input type="number" name="timeout_seconds" min="5" max="120" value="30">
+            </label>
+          </div>
+        </div>
+      </details>
+
+      <div class="erp-dialog-foot">
+        <button type="button" class="erp-btn" id="btn-cancel-new-conn">取消</button>
+        <button type="submit" class="erp-btn erp-btn-primary">保存连接</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 试跑 / 正式同步弹窗 -->
+  <dialog class="erp-dialog erp-dialog-lg" id="dialog-sync-run">
+    <form class="erp-form" id="form-sync-run" method="dialog">
+      <div class="erp-dialog-head">
+        <h2>执行增量试跑 / 同步</h2>
+        <button type="button" class="erp-icon-btn" id="btn-close-sync" aria-label="关闭">×</button>
+      </div>
+
+      <div class="erp-field-row">
+        <label class="erp-field">
+          <span>选择数据源</span>
+          <select name="connection_id" id="sync-conn-select" required></select>
+        </label>
+        <label class="erp-field">
+          <span>目标业务实体</span>
+          <select name="entity_type" id="sync-entity-select" required>
+            <option value="customers">客户档案</option>
+            <option value="products">商品与 SKU</option>
+            <option value="inventory">库存结存</option>
+            <option value="orders">销售 / 采购订单</option>
+            <option value="receivables">应收账款</option>
+            <option value="invoices">发票与回款</option>
+          </select>
+        </label>
+      </div>
+
+      <label class="erp-check-row">
+        <input type="checkbox" name="dry_run" id="sync-dry-run" checked>
+        <span>仅试跑预览（零写入，先核对新增/更新/冲突与金额对账差异）</span>
+      </label>
+
+      <details class="l2-disclosure">
+        <summary>离线快照导入 / 游标选项（适用于 CSV 桥接或测试演练）</summary>
+        <div class="erp-l2-body">
+          <label class="erp-field">
+            <span>粘贴 CSV 快照（首行为列名，可选）</span>
+            <textarea name="csv_data" rows="4" placeholder="external_id,code,name,currency,amount,updated_at"></textarea>
+          </label>
+          <label class="erp-check-row">
+            <input type="checkbox" name="reset_cursor">
+            <span>忽略历史游标，从头全量比对</span>
+          </label>
+        </div>
+      </details>
+
+      <div class="erp-dialog-foot">
+        <button type="button" class="erp-btn" id="btn-cancel-sync">取消</button>
+        <button type="submit" class="erp-btn erp-btn-primary">开始执行</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

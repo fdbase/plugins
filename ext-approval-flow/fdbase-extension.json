@@ -1,0 +1,173 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-approval-flow",
+  "slug": "ext-approval-flow",
+  "version": "1.0.0",
+  "name": {
+    "en": "Enterprise Approval Flow",
+    "zh-CN": "公司通用审批流"
+  },
+  "description": {
+    "en": "Universal company approval workflows for quotes, low-margin exceptions, procurement payments, contracts, expenses, and high-risk actions. Features conditional multi-stage routing (serial, all-sign, any-sign) with exact integer-cent/bps math, strict anti-self-approval guards, SLA overdue tracking, and a tamper-evident SHA-256 hash-chained audit ledger.",
+    "zh-CN": "面向报价特批、超低毛利审批、采购付款、合同用印与费用报销的公司通用审批流。支持按金额/毛利率/部门条件自动分流、逐级审批/全员会签/任一或签、严格禁自批与防重复投票保护、超时催办，以及不可篡改的 SHA-256 哈希链审计账本。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "unix_socket",
+    "healthcheck": "/healthz"
+  },
+  "storage": {
+    "pgIsolation": "app_schema",
+    "schemaName": "app_approval_flow",
+    "migrationsDir": "./migrations"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "default_currency": {
+        "type": "string",
+        "default": "CNY",
+        "title": "Default Currency",
+        "description": "Default ISO-4217 currency code used for new approval requests (e.g. CNY, USD, EUR)."
+      },
+      "default_sla_hours": {
+        "type": "integer",
+        "default": 24,
+        "minimum": 1,
+        "maximum": 720,
+        "title": "Default Stage SLA (Hours)",
+        "description": "Default deadline window in hours for an approval stage when a template stage omits sla_hours."
+      }
+    }
+  },
+  "provides": [
+    "cap.approval.flow/v1",
+    "http.invoke",
+    "http.assets",
+    "fdb.tool.provider",
+    "tool.approval.upsert_template",
+    "tool.approval.submit",
+    "tool.approval.decide",
+    "tool.approval.list_inbox",
+    "tool.approval.get_detail",
+    "tool.approval.check_sla_and_audit"
+  ],
+  "tools": [
+    {
+      "name": "approval.upsert_template",
+      "title": "Create or Update Approval Template",
+      "description": "Create or update a company approval workflow template with structured form fields, conditional routing stages (amount_cents, margin_bps, category, department, urgency), stage modes (serial, all, any), CC recipients, SLA hours, and self-approval policy.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "approval.submit",
+      "title": "Submit Approval Request",
+      "description": "Submit a new approval request against a template. Evaluates conditional routing rules using exact int64 cents/bps math, enforces idempotency keys, and appends a SHA-256 hash-chained audit entry.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "approval.decide",
+      "title": "Act on Approval Request",
+      "description": "Execute an approval action (approve, reject, return, delegate, cancel, remind, or resubmit) with strict anti-self-approval, assigned-approver authorization, duplicate-vote protection, and hash-chained audit logging.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "approval.list_inbox",
+      "title": "List Approval Inbox & Requests",
+      "description": "List approvals pending action by the current user, submitted by the user, or across the workspace, with status, category, search filters, SLA overdue flags, and summary metrics.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "approval.get_detail",
+      "title": "Get Approval Request Detail",
+      "description": "Retrieve full details of an approval request including evaluated stage timeline, votes, delegations, SLA status, and verified hash-chained audit trail.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "approval.check_sla_and_audit",
+      "title": "Check SLA Overdue & Verify Audit Chain",
+      "description": "Scan pending approval requests for SLA deadline breaches and cryptographically verify the entire SHA-256 hash-chained audit ledger for tamper evidence.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    }
+  ],
+  "declaredScopes": [
+    "space:read",
+    "space:write"
+  ],
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": []
+  },
+  "uiSlots": [
+    {
+      "id": "approval-flow-nav",
+      "slot": "nav.workspace",
+      "title": {
+        "en": "Approvals",
+        "zh-CN": "公司审批流"
+      },
+      "icon": "check-circle-2",
+      "path": "/apps/ext-approval-flow",
+      "order": 52,
+      "required_role": "member",
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "id": "approval-flow-workspace",
+      "slot": "view.route",
+      "title": {
+        "en": "Enterprise Approval Flow",
+        "zh-CN": "公司通用审批流工作台"
+      },
+      "icon": "check-circle-2",
+      "path": "/apps/ext-approval-flow",
+      "entry": "/apps/ext-approval-flow/index.html",
+      "order": 52,
+      "required_role": "member",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "summary_card",
+        "api_base": "/api/v1/ext/routes/ext-approval-flow",
+        "static_base": "/apps/ext-approval-flow"
+      }
+    }
+  ]
+}
