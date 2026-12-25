@@ -814,6 +814,20 @@ func TestCollabWS_HeaderIntersectionAntiEscalationAndTargetedRevoke(t *testing.T
 		defer cancel()
 
 		const room = "room_ws_hdr_guard"
+		waitRoomMembers := func(roomID string, want int) CollabRoomStatus {
+			t.Helper()
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				st := p.CollabHub().RoomStatus(roomID)
+				if len(st.Members) >= want {
+					return st
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("timed out waiting for %d members in room %s, got %+v", want, roomID, st.Members)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
 
 		// 1. Client A (editor, user-ed) connects via X-FDBase-Collab-* headers.
 		clientA, _, err := websocket.Dial(ctx, fmt.Sprintf("%s?room=%s&client_id=cli_ed", wsBase, room), &websocket.DialOptions{
@@ -828,6 +842,7 @@ func TestCollabWS_HeaderIntersectionAntiEscalationAndTargetedRevoke(t *testing.T
 			t.Fatalf("dial editor A: %v", err)
 		}
 		defer clientA.CloseNow()
+		waitRoomMembers(room, 1)
 
 		// 2. Client B (viewer, user-vw) connects to the same room via X-FDBase-Collab-* headers.
 		clientB, _, err := websocket.Dial(ctx, fmt.Sprintf("%s?room=%s&client_id=cli_vw", wsBase, room), &websocket.DialOptions{
@@ -929,7 +944,7 @@ func TestCollabWS_HeaderIntersectionAntiEscalationAndTargetedRevoke(t *testing.T
 			t.Fatalf("dial standalone query viewer: %v", err)
 		}
 		defer qVwConn.CloseNow()
-		stStandalone := p.CollabHub().RoomStatus(standaloneRoom)
+		stStandalone := waitRoomMembers(standaloneRoom, 2)
 		standaloneMembers := map[string]CollabMemberInfo{}
 		for _, m := range stStandalone.Members {
 			standaloneMembers[m.ClientID] = m

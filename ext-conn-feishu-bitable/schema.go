@@ -19,7 +19,7 @@ import (
 const (
 	// MethodConnectorDiscoverSchema is the canonical ext/wire v2 RPC method and tool name
 	// for external table schema discovery.
-	MethodConnectorDiscoverSchema = "connector.discover_schema"
+	MethodConnectorDiscoverSchema = extsdk.MethodConnectorDiscoverSchema
 
 	sourceSystemFeishuBitable = "feishu_bitable"
 )
@@ -49,16 +49,8 @@ const (
 	feishuFieldAutoNumber   = 1005
 )
 
-// DiscoverSchemaRequest is wire-compatible with FDBase L2 extsdk.DiscoverSchemaRequest.
-type DiscoverSchemaRequest struct {
-	ConnectorID  string            `json:"connector_id"`
-	SpaceSlug    string            `json:"space_slug"`
-	SourceURL    string            `json:"source_url,omitempty"`
-	SourceTable  string            `json:"source_table,omitempty"`
-	IncludeViews bool              `json:"include_views,omitempty"`
-	Config       map[string]any    `json:"config,omitempty"`
-	Secrets      map[string]string `json:"secrets,omitempty"`
-}
+// DiscoverSchemaRequest aliases FDBase L2 extsdk.DiscoverSchemaRequest (v0.11.0+ with Secrets/Sanitized/LogValue).
+type DiscoverSchemaRequest = extsdk.DiscoverSchemaRequest
 
 // ConnectorDiscoverSchemaParams is the wire v2 RPC envelope for `connector.discover_schema`.
 type ConnectorDiscoverSchemaParams struct {
@@ -66,52 +58,17 @@ type ConnectorDiscoverSchemaParams struct {
 	Request   DiscoverSchemaRequest `json:"request"`
 }
 
-// FieldOptionDescriptor matches extsdk.FieldOptionDescriptor.
-type FieldOptionDescriptor struct {
-	ID    string `json:"id,omitempty"`
-	Name  string `json:"name"`
-	Color string `json:"color,omitempty"`
-}
+// FieldOptionDescriptor aliases extsdk.FieldOptionDescriptor.
+type FieldOptionDescriptor = extsdk.FieldOptionDescriptor
 
-// FieldRelationMeta matches extsdk.FieldRelationMeta.
-type FieldRelationMeta struct {
-	TargetTableID   string `json:"target_table_id"`
-	TargetTableName string `json:"target_table_name,omitempty"`
-	TargetFieldKey  string `json:"target_field_key,omitempty"`
-	Bidirectional   bool   `json:"bidirectional,omitempty"`
-	Multiple        bool   `json:"multiple,omitempty"`
-}
+// FieldRelationMeta aliases extsdk.FieldRelationMeta.
+type FieldRelationMeta = extsdk.FieldRelationMeta
 
-// FieldSchemaDescriptor matches extsdk.FieldSchemaDescriptor.
-type FieldSchemaDescriptor struct {
-	Key           string                  `json:"key"`
-	SourceFieldID string                  `json:"source_field_id,omitempty"`
-	Name          string                  `json:"name"`
-	Type          string                  `json:"type"`
-	SourceType    string                  `json:"source_type,omitempty"`
-	Required      bool                    `json:"required,omitempty"`
-	Primary       bool                    `json:"primary,omitempty"`
-	ReadOnly      bool                    `json:"read_only,omitempty"`
-	Description   string                  `json:"description,omitempty"`
-	Options       []FieldOptionDescriptor `json:"options,omitempty"`
-	Relation      *FieldRelationMeta      `json:"relation,omitempty"`
-	CurrencyCode  string                  `json:"currency_code,omitempty"`
-	Precision     int                     `json:"precision,omitempty"`
-	Metadata      map[string]any          `json:"metadata,omitempty"`
-}
+// FieldSchemaDescriptor aliases extsdk.FieldSchemaDescriptor.
+type FieldSchemaDescriptor = extsdk.FieldSchemaDescriptor
 
-// TableSchemaDescriptor matches extsdk.TableSchemaDescriptor.
-type TableSchemaDescriptor struct {
-	SourceTable     string                  `json:"source_table"`
-	SourceAppID     string                  `json:"source_app_id,omitempty"`
-	Name            string                  `json:"name"`
-	Description     string                  `json:"description,omitempty"`
-	PrimaryKeyField string                  `json:"primary_key_field,omitempty"`
-	CursorField     string                  `json:"cursor_field,omitempty"`
-	ReadOnly        bool                    `json:"read_only,omitempty"`
-	Fields          []FieldSchemaDescriptor `json:"fields"`
-	Metadata        map[string]any          `json:"metadata,omitempty"`
-}
+// TableSchemaDescriptor aliases extsdk.TableSchemaDescriptor.
+type TableSchemaDescriptor = extsdk.TableSchemaDescriptor
 
 // DiscoverSchemaResponse matches extsdk.DiscoverSchemaResponse.
 type DiscoverSchemaResponse struct {
