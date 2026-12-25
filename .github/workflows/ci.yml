@@ -97,7 +97,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          SMOKE_PLUGINS="channel-bundle,ext-conn-feishu-docs,ext-conn-notion,ext-conn-confluence"
+          SMOKE_PLUGINS="channel-dingtalk,ext-conn-feishu-docs,ext-conn-notion,ext-conn-confluence"
           if [[ "${EVENT_NAME}" == "pull_request" ]]; then
             bash scripts/package-tier2.sh --plugins "${SMOKE_PLUGINS}" --targets linux/amd64 --version 0.0.0-ci --out-dir dist-run1
           else
@@ -120,6 +120,9 @@ jobs:
                   names = set(tf.getnames())
                   assert "checksums.json" in names, f"{pkg.name}: missing checksums.json"
                   assert "fdbase-extension.json" in names, f"{pkg.name}: missing fdbase-extension.json"
+                  assert "icon.svg" in names, f"{pkg.name}: missing icon.svg"
+                  assert "README.md" in names, f"{pkg.name}: missing README.md"
+                  assert "README.zh-CN.md" in names, f"{pkg.name}: missing README.zh-CN.md"
                   assert "LICENSE" in names, f"{pkg.name}: missing LICENSE"
                   sums = json.loads(tf.extractfile("checksums.json").read().decode("utf-8"))
                   assert sums["algorithm"] == "sha256"

@@ -47,10 +47,10 @@ for m in */fdbase-extension.json; do fdbase-conformance manifest "$m"; done
 # Build deterministic per-arch Tier 2 .fdbpkg bundles + SHA256SUMS.txt locally
 bash scripts/package-tier2.sh --plugins all --targets linux/amd64,linux/arm64,darwin/arm64 --version 0.8.0
 
-# Full ecosystem release (11 Tier 2 .fdbpkg sets + SHA256SUMS.txt + 4 GHCR OCI images):
+# Full ecosystem release (10 standalone plugin .fdbpkg sets + SHA256SUMS.txt + 4 GHCR OCI images):
 git tag -a v<semver> -m "Release v<semver>" && git push origin v<semver>
 
-# Independent single-plugin release (e.g. channel-bundle/v0.8.1 or ext-conn-notion/v0.8.1):
+# Independent single-plugin release (e.g. channel-dingtalk/v0.8.1 or ext-conn-notion/v0.8.1):
 git tag -a <plugin-slug>/v<semver> -m "Release <plugin-slug>/v<semver>" && git push origin <plugin-slug>/v<semver>
 ```
 

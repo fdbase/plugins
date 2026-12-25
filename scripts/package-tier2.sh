@@ -16,7 +16,7 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
   --plugins <csv|all>   Plugins to package (default: all)
-                        Supported: channel-bundle, channel-slack, channel-telegram,
+                        Supported: channel-slack, channel-telegram,
                         channel-dingtalk, channel-wechat-clawbot, channel-discord,
                         channel-whatsapp-cloud, channel-teams,
                         ext-conn-feishu-docs, ext-conn-notion, ext-conn-confluence
@@ -38,7 +38,6 @@ while [[ $# -gt 0 ]]; do
 done
 
 ALL_PLUGINS=(
-  "channel-bundle"
   "channel-slack"
   "channel-telegram"
   "channel-dingtalk"
@@ -178,38 +177,6 @@ for target in "${TARGET_LIST[@]}"; do
     mkdir -p "${stage}/sidecar/bin"
 
     case "${slug}" in
-      channel-bundle)
-        bin_path="$(build_binary_once "./cmd/fdbase-channel-plugin" "fdbase-channel-plugin" "${os}" "${arch}")"
-        cp "${bin_path}" "${stage}/sidecar/bin/fdbase-channel-plugin"
-        mkdir -p "${stage}/manifests"
-        for ch in channel-slack channel-telegram channel-dingtalk channel-wechat-clawbot channel-discord channel-whatsapp-cloud channel-teams; do
-          cp "${REPO_ROOT}/${ch}/fdbase-extension.json" "${stage}/manifests/${ch}.json"
-        done
-        cat > "${stage}/fdbase-extension.json" <<JSON
-{
-  "schemaVersion": "fdbase.ext/v2",
-  "id": "fdbase.channel-bundle",
-  "slug": "channel-bundle",
-  "version": "${VERSION}",
-  "name": {
-    "en": "FDBase Official IM Channel Bundle",
-    "zh-CN": "FDBase 官方 IM 通道合集"
-  },
-  "description": {
-    "en": "Self-contained Tier 2 static binary bundling all 7 official FDBase IM channel adapters.",
-    "zh-CN": "自包含 Tier 2 静态二进制包，集成 7 路 FDBase 官方 IM 通道适配器。"
-  },
-  "license": "Apache-2.0",
-  "runtime": {
-    "tier": "sidecar",
-    "transport": "reverse_ws",
-    "os": "${os}",
-    "arch": "${arch}",
-    "entrypoint": "sidecar/bin/fdbase-channel-plugin"
-  }
-}
-JSON
-        ;;
       channel-slack|channel-telegram|channel-dingtalk|channel-wechat-clawbot|channel-discord|channel-whatsapp-cloud|channel-teams)
         bin_path="$(build_binary_once "./cmd/fdbase-channel-plugin" "fdbase-channel-plugin" "${os}" "${arch}")"
         cp "${bin_path}" "${stage}/sidecar/bin/fdbase-channel-plugin"
@@ -225,6 +192,17 @@ JSON
         exit 2
         ;;
     esac
+
+    for req_asset in icon.svg README.md; do
+      if [[ ! -f "${REPO_ROOT}/${slug}/${req_asset}" ]]; then
+        echo "ERROR: ${slug} is missing required ${req_asset}" >&2
+        exit 2
+      fi
+      cp "${REPO_ROOT}/${slug}/${req_asset}" "${stage}/${req_asset}"
+    done
+    if [[ -f "${REPO_ROOT}/${slug}/README.zh-CN.md" ]]; then
+      cp "${REPO_ROOT}/${slug}/README.zh-CN.md" "${stage}/README.zh-CN.md"
+    fi
 
     cp "${REPO_ROOT}/LICENSE" "${stage}/LICENSE"
     out_pkg="${OUT_DIR}/${slug}-${VERSION}-${os}-${arch}.fdbpkg"

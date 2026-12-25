@@ -84,7 +84,7 @@ jobs:
           owner = os.environ.get("GITHUB_REPOSITORY_OWNER", "fdbase").lower()
 
           all_oci = {
-              "channel-bundle": {
+              "channel-plugin": {
                   "image": "channel-plugin",
                   "pkg": "./cmd/fdbase-channel-plugin",
                   "bin": "fdbase-channel-plugin",
@@ -118,7 +118,7 @@ jobs:
               if "/v" in ref_name:
                   slug, version = ref_name.rsplit("/v", 1)
                   plugins = slug.strip()
-                  push_oci = plugins in all_oci
+                  push_oci = plugins.startswith("channel-") or plugins in all_oci
               else:
                   plugins = "all"
                   version = ref_name.lstrip("v")
@@ -134,7 +134,7 @@ jobs:
               seen = set()
               oci_list = []
               for slug in selected:
-                  key = "channel-bundle" if slug == "channel-bundle" else slug
+                  key = "channel-plugin" if slug.startswith("channel-") else slug
                   if key in all_oci and all_oci[key]["image"] not in seen:
                       seen.add(all_oci[key]["image"])
                       oci_list.append(all_oci[key])
