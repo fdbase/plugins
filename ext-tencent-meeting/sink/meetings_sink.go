@@ -19,7 +19,9 @@ import (
 )
 
 const (
-	// MeetingSourceIMImport is the canonical FDBase Meetings source for external IM/meeting imports.
+	// MeetingSourceTencentMeeting is the native FDBase Meetings source for Tencent Meeting imports (fdbase PR #238+).
+	MeetingSourceTencentMeeting = "tencent_meeting"
+	// MeetingSourceIMImport is the legacy/fallback FDBase Meetings source for older FDBase hosts.
 	MeetingSourceIMImport = "im_import"
 	// MeetingSourceUpload is the canonical FDBase Meetings source for local file uploads.
 	MeetingSourceUpload = "upload"
@@ -67,7 +69,7 @@ type MeetingsIngestOptions struct {
 	Enabled          bool
 	SpaceSlug        string
 	FDBasePAT        string
-	Source           string // Optional override; MUST be "im_import" or "upload" (NEVER "tencent_meeting").
+	Source           string // Optional override; must be "tencent_meeting", "im_import", or "upload".
 	TemplateKey      string // general | sales | review | interview | weekly
 	ProjectID        string
 	TranscriptMDPath string
@@ -164,7 +166,8 @@ func NewMeetingsSink(cfg MeetingsSinkConfig) (*MeetingsSink, error) {
 }
 
 // ValidateMeetingsIngest enforces all 3 FDBase Meetings Center hard validations before any network call:
-//  1. source MUST be "im_import" or "upload" (NEVER "tencent_meeting").
+//  1. source MUST be "tencent_meeting", "im_import", or "upload" (defaults to "tencent_meeting" for
+//     non-file Tencent Meeting channels and "upload" for file_import).
 //  2. consent_ack MUST be true, consent_mode MUST be valid (and never "none" for audio capture),
 //     and retention_policy MUST be one of keep | burn_24h | burn_7d.
 //  3. enable_cross_meeting_voiceprint is hard-locked to false (PIPL redline).
@@ -178,13 +181,13 @@ func ValidateMeetingsIngest(payload *normalizer.CanonicalMeetingPayload, opts Me
 		if payload.SourceChannel == normalizer.ChannelFileImport {
 			source = MeetingSourceUpload
 		} else {
-			source = MeetingSourceIMImport
+			source = MeetingSourceTencentMeeting
 		}
 	}
 	switch source {
-	case MeetingSourceIMImport, MeetingSourceUpload:
+	case MeetingSourceTencentMeeting, MeetingSourceIMImport, MeetingSourceUpload:
 	default:
-		return "", fmt.Errorf("invalid meetings source %q: must be %q or %q (never \"tencent_meeting\")", source, MeetingSourceIMImport, MeetingSourceUpload)
+		return "", fmt.Errorf("invalid meetings source %q: must be %q, %q, or %q", source, MeetingSourceTencentMeeting, MeetingSourceIMImport, MeetingSourceUpload)
 	}
 
 	isAudio := opts.IsAudioCapture || payload.SourceChannel == normalizer.ChannelDesktopDualTrack || opts.Audio != nil
@@ -297,7 +300,18 @@ func (s *MeetingsSink) Ingest(ctx context.Context, payload *normalizer.Canonical
 	endpoint := fmt.Sprintf("%s/api/v1/spaces/%s/meetings", s.apiBase, url.PathEscape(space))
 	var created MeetingResponse
 	if err := s.doJSON(ctx, http.MethodPost, endpoint, pat, body, &created); err != nil {
-		return nil, err
+		if source == MeetingSourceTencentMeeting && isUnsupportedTencentMeetingSourceErr(err) {
+			reqPayload.Source = MeetingSourceIMImport
+			fallbackBody, mErr := json.Marshal(reqPayload)
+			if mErr != nil {
+				return nil, fmt.Errorf("marshal fallback create meeting request: %w", mErr)
+			}
+			if fbErr := s.doJSON(ctx, http.MethodPost, endpoint, pat, fallbackBody, &created); fbErr != nil {
+				return nil, fbErr
+			}
+		} else {
+			return nil, err
+		}
 	}
 
 	res := &MeetingsIngestResult{
@@ -449,6 +463,24 @@ func (s *MeetingsSink) UploadAudio(ctx context.Context, meetingID, fdbasePAT str
 	return &out, nil
 }
 
+type meetingsAPIError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *meetingsAPIError) Error() string {
+	return fmt.Sprintf("meetings api HTTP %d: %s", e.StatusCode, e.Body)
+}
+
+func isUnsupportedTencentMeetingSourceErr(err error) bool {
+	var apiErr *meetingsAPIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	lower := strings.ToLower(apiErr.Body)
+	return strings.Contains(lower, "source") || strings.Contains(lower, MeetingSourceTencentMeeting)
+}
+
 func (s *MeetingsSink) doJSON(ctx context.Context, method, endpoint, pat string, body []byte, dst any) error {
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
 	if err != nil {
@@ -465,7 +497,10 @@ func (s *MeetingsSink) doJSON(ctx context.Context, method, endpoint, pat string,
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, maxMeetingsErrorBytes))
-		return fmt.Errorf("meetings api HTTP %d: %s", resp.StatusCode, security.ScrubSecrets(strings.TrimSpace(string(rawErr)), pat))
+		return &meetingsAPIError{
+			StatusCode: resp.StatusCode,
+			Body:       security.ScrubSecrets(strings.TrimSpace(string(rawErr)), pat),
+		}
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxMeetingsRespBytes))
