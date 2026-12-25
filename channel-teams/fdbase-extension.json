@@ -4,12 +4,12 @@
   "slug": "channel-teams",
   "version": "0.8.0",
   "name": {
-    "en": "Microsoft Teams Channel Plugin",
-    "zh-CN": "Microsoft Teams 官方通道插件"
+    "en": "Microsoft Teams",
+    "zh-CN": "Microsoft Teams"
   },
   "description": {
-    "en": "Official out-of-process FDBase Channel Plugin for Microsoft Teams Bot Framework with Adaptive Cards 1.5 interactive approvals, <=32B Action.Submit callback tokens, and JSON-RPC 2.0 Reverse WebSocket transport.",
-    "zh-CN": "FDBase 官方 Microsoft Teams 独立进程通道插件，基于官方 Bot Framework 与 Adaptive Cards 1.5 交互审批卡片，支持 <=32 字节 Action.Submit 回调 Token 与 JSON-RPC 2.0 Reverse WebSocket 双向通道。"
+    "en": "Use your AI assistant and approval cards directly inside Microsoft Teams.",
+    "zh-CN": "在 Teams 中使用 AI 与审批流。"
   },
   "license": "Apache-2.0",
   "runtime": {

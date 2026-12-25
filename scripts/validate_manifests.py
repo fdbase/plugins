@@ -49,6 +49,45 @@ def validate_egress_domain(pattern: str) -> str | None:
     return None
 
 
+MAX_ICON_SVG_BYTES = 16 * 1024
+
+UNSAFE_SVG_PATTERNS = [
+    (re.compile(r"<\s*(?:script|foreignObject|iframe|object|embed)\b", re.IGNORECASE), "forbidden SVG tag"),
+    (re.compile(r"\bon[a-z]{2,24}\s*=", re.IGNORECASE), "inline SVG event handler"),
+    (re.compile(r"javascript\s*:", re.IGNORECASE), "javascript: URI in SVG"),
+    (re.compile(r"(?:xlink:)?href\s*=\s*[\"']\s*https?:", re.IGNORECASE), "external URL reference in SVG"),
+]
+
+
+def validate_extension_docs_and_icon(ext_dir: pathlib.Path) -> list[str]:
+    errs: list[str] = []
+    rel_dir = str(ext_dir.relative_to(REPO_ROOT))
+    for req_doc in ("README.md", "README.zh-CN.md"):
+        doc_path = ext_dir / req_doc
+        if not doc_path.is_file() or not doc_path.read_text(encoding="utf-8").strip():
+            errs.append(f"{rel_dir}: missing or empty required {req_doc} (Extension Standard v1)")
+
+    icon_path = ext_dir / "icon.svg"
+    if not icon_path.is_file():
+        errs.append(f"{rel_dir}: missing required icon.svg (Extension Standard v1)")
+    else:
+        raw = icon_path.read_bytes()
+        if len(raw) == 0 or len(raw) > MAX_ICON_SVG_BYTES:
+            errs.append(f"{rel_dir}/icon.svg: size must be 1..{MAX_ICON_SVG_BYTES} bytes")
+        else:
+            try:
+                svg_text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                errs.append(f"{rel_dir}/icon.svg: must be valid UTF-8")
+            else:
+                if "<svg" not in svg_text.lower() or "</svg>" not in svg_text.lower():
+                    errs.append(f"{rel_dir}/icon.svg: missing <svg> root element")
+                for pat, label in UNSAFE_SVG_PATTERNS:
+                    if pat.search(svg_text):
+                        errs.append(f"{rel_dir}/icon.svg: {label}")
+    return errs
+
+
 def validate_manifest(path: pathlib.Path) -> list[str]:
     errs: list[str] = []
     try:
@@ -127,6 +166,7 @@ def main() -> int:
     seen_slugs: set[str] = set()
     for m in manifests:
         errors.extend(validate_manifest(m))
+        errors.extend(validate_extension_docs_and_icon(m.parent))
         try:
             slug = json.loads(m.read_text(encoding="utf-8")).get("slug", "")
             if slug in seen_slugs:

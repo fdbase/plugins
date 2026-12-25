@@ -1,28 +1,17 @@
-# WhatsApp Business Cloud Official Channel Plugin (`fdbase.channel-whatsapp-cloud`)
+# WhatsApp
 
-Official compliant out-of-process **Tier C Sidecar** channel plugin implementing **FDBase Extension Architecture v1.0** and **FDBase Channel Plugin Protocol v1.0** for the Meta **WhatsApp Business Cloud API**.
+Connect the official WhatsApp Business Cloud API so export and global teams can receive alerts and approve requests from WhatsApp.
 
-## Compliance Statement
+## What it does
+- Receive order alerts and approval requests directly on WhatsApp and reply to confirm.
+- Look up customer history and past quotes with your AI assistant on the road.
+- Uses the official Meta Cloud API for reliability and compliance.
 
-- **100% Official Meta Cloud API Only**: Strictly communicates with `https://graph.facebook.com` using authorized System User tokens and official Cloud API webhooks.
-- **Zero Unofficial Libraries**: Contains no Baileys/WebSocket reverse-engineering, QR-code scraping, or unofficial WhatsApp Web client hooks (`"unofficial": false`).
+## Setup
+1. Enable WhatsApp Business Cloud in Meta for Developers and copy your `Phone Number ID` and `Access Token`.
+2. Open **Settings → Store** in FDBase, enable **WhatsApp**, and paste your credentials.
+3. Authorize your team's phone numbers to get started.
 
-## Capabilities
-
-- **Card Tier**: Tier 2 Interactive Reply Buttons — renders `extsdk.AbstractCardIR` into official WhatsApp Cloud `type: "interactive"` (`interactive.type: "button"`) payloads with structured header/body/footer and reply buttons.
-- **Callback Token Guard**: Strictly enforces `<= 32` bytes per `reply.id` (`callback_token`) across all interactive buttons and inbound callbacks.
-- **Inbound Parsing**: Parses official `whatsapp_business_account` webhook envelopes (`interactive.button_reply` / `interactive.list_reply` -> `CardAction`; `text` messages -> `InboundMessage`).
-- **Zero-Frontend Config**: All sensitive credentials (`access_token`, `app_secret`, `verify_token`) are annotated with `"x-secret": true`.
-- **Webhook Security**: Verifies Meta `hub.verify_token` GET challenges and `X-Hub-Signature-256` (`sha256=` HMAC-SHA256) using constant-time comparison, failing closed unless verified via Meta signature or Mode B HMAC (`--webhook-secret`).
-
-## Quick Start (Reverse WebSocket Runtime)
-
-```bash
-go run ./cmd/fdbase-channel-plugin --server-url http://127.0.0.1:8080 --token "$FDBASE_PLUGIN_TOKEN" --adapter whatsapp-cloud
-```
-
-## Conformance Verification
-
-```bash
-fdbase-conformance manifest channel-whatsapp-cloud/fdbase-extension.json
-```
+## Permissions & Network
+- **Network access**: Only connects to `graph.facebook.com`.
+- **Data safety**: Access tokens remain encrypted inside your own FDBase server.

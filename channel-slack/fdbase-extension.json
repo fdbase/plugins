@@ -4,12 +4,12 @@
   "slug": "channel-slack",
   "version": "0.8.0",
   "name": {
-    "en": "Slack Channel Plugin",
-    "zh-CN": "Slack 官方通道插件"
+    "en": "Slack",
+    "zh-CN": "Slack"
   },
   "description": {
-    "en": "Official out-of-process FDBase Channel Plugin for Slack workspaces with Block Kit interactive approval cards, <=32B callback tokens, and JSON-RPC 2.0 Reverse WebSocket transport.",
-    "zh-CN": "FDBase 官方 Slack 独立进程通道插件，支持 Block Kit 交互审批卡片、<=32 字节回调 Token 与 JSON-RPC 2.0 Reverse WebSocket 双向通道。"
+    "en": "Query business data, run workflows, and approve requests in Slack.",
+    "zh-CN": "在 Slack 查数据、跑流程、批申请。"
   },
   "license": "Apache-2.0",
   "runtime": {

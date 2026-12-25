@@ -1,30 +1,17 @@
-# WeChat ClawBot Official 1v1 Channel Plugin (`fdbase.channel-wechat-clawbot`)
+# WeChat
 
-Official compliant out-of-process **Tier C Sidecar** channel plugin implementing **FDBase Extension Architecture v1.0** and **FDBase Channel Plugin Protocol v1.0** for WeChat ClawBot 1v1 messaging.
+Connect FDBase via compliant 1-on-1 WeChat messaging so executives and operators can look up data and approve requests right in WeChat.
 
-## Compliance Statement
+## What it does
+- Ask AI about customers, quotes, or contracts directly in a 1-on-1 WeChat chat.
+- Receive pending approvals in real time and confirm with full audit history.
+- Enforces each bound employee's role permissions automatically.
 
-- **100% Official API Only**: Strictly integrates with official WeChat ClawBot 1v1 bot APIs and standard FDBase Mobile PWA signed links.
-- **Zero Unofficial Hooks**: Contains no client reverse-engineering, memory hooking, desktop protocol scraping, or account-risk workarounds (`"unofficial": false`).
+## Setup
+1. Prepare your official WeChat `AppID` and `AppSecret`.
+2. Open **Settings → Store** in FDBase, enable **WeChat**, and enter your credentials.
+3. Have team members link their accounts to start using it.
 
-## Capabilities
-
-- **Card Tier**: Tier 3 Plaintext Command + Signed Mobile PWA Link — degrades `extsdk.AbstractCardIR` gracefully into a clean 1v1 structured card message featuring:
-  - Reply commands: `/批准 <shortID>` and `/驳回 <shortID>`
-  - Tamper-evident HMAC-SHA256 signed Mobile PWA approval direct link (`aid`, `exp`, `sig`)
-  - Strictly validated `<= 32`-byte `callback_token` mapping
-- **Inbound Parsing**: Parses 1v1 text replies (`/批准 <shortID> [note]`, `/驳回 <shortID> [note]`, `/approve`, `/reject`) into `CardAction` events, and normal 1v1 messages into `InboundMessage` events.
-- **Zero-Frontend Config**: Sensitive fields (`clawbot_api_token`, `webhook_signing_secret`, `pwa_sign_secret`) are annotated with `"x-secret": true`.
-- **Webhook Security**: Verifies `X-ClawBot-Timestamp` (±300s replay window) and `X-ClawBot-Signature` (`sha256=` HMAC-SHA256) using constant-time comparison, failing closed unless verified via ClawBot signature or Mode B HMAC (`--webhook-secret`).
-
-## Quick Start (Reverse WebSocket Runtime)
-
-```bash
-go run ./cmd/fdbase-channel-plugin --server-url http://127.0.0.1:8080 --token "$FDBASE_PLUGIN_TOKEN" --adapter wechat-clawbot
-```
-
-## Conformance Verification
-
-```bash
-fdbase-conformance manifest channel-wechat-clawbot/fdbase-extension.json
-```
+## Permissions & Network
+- **Network access**: Only connects to `api.weixin.qq.com` and `qyapi.weixin.qq.com`.
+- **Data safety**: All credentials stay encrypted inside your own server.

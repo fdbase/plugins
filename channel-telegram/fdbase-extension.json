@@ -4,12 +4,12 @@
   "slug": "channel-telegram",
   "version": "0.8.0",
   "name": {
-    "en": "Telegram Channel Plugin",
-    "zh-CN": "Telegram 官方通道插件"
+    "en": "Telegram",
+    "zh-CN": "Telegram"
   },
   "description": {
-    "en": "Official out-of-process FDBase Channel Plugin for Telegram Bot API supporting InlineKeyboard approval buttons with strict <=32B callback_data tokens and JSON-RPC 2.0 Reverse WebSocket transport.",
-    "zh-CN": "FDBase 官方 Telegram 独立进程通道插件，基于官方 Bot API 支持 InlineKeyboard 交互审批按钮、严格 <=32 字节 callback_data 约束与 JSON-RPC 2.0 Reverse WebSocket 双向通道。"
+    "en": "Check data, get alerts, and approve requests through Telegram.",
+    "zh-CN": "在 Telegram 查数、收提醒、批流程。"
   },
   "license": "Apache-2.0",
   "runtime": {

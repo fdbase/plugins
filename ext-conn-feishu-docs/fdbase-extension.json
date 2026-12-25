@@ -4,12 +4,12 @@
   "slug": "ext-conn-feishu-docs",
   "version": "0.8.0",
   "name": {
-    "en": "Feishu Docs & Wiki Connector",
-    "zh-CN": "飞书云文档与知识库连接器"
+    "en": "Feishu Docs",
+    "zh-CN": "飞书文档"
   },
   "description": {
-    "en": "Tier C ext/wire v2 enterprise KB connector for Feishu/Lark Docs and Wiki spaces with incremental page-token cursors, zero-Base64 AttachmentRef streaming, and user/department ACL mirroring.",
-    "zh-CN": "基于 ext/wire v2 协议的飞书/Lark 云文档与知识库 Tier C 连接器，支持增量游标同步、零 Base64 附件流与成员/部门级 ACL 权限镜像。"
+    "en": "Sync Feishu docs and wikis with permissions intact for grounded AI answers.",
+    "zh-CN": "同步飞书文档与知识库，继承原权限。"
   },
   "license": "Apache-2.0",
   "runtime": {

@@ -1,22 +1,17 @@
-# DingTalk Official Channel Plugin (`fdbase.channel-dingtalk`)
+# DingTalk
 
-Official out-of-process **Tier C Sidecar** channel plugin implementing **FDBase Extension Architecture v1.0** and **FDBase Channel Plugin Protocol v1.0** for DingTalk Open Platform.
+Connect FDBase to DingTalk so your team can ask AI questions from live business data and approve requests right inside chat.
 
-## Capabilities
+## What it does
+- Mention the AI assistant in DingTalk group chats or direct messages to look up live tables and documents.
+- Receive interactive approval cards for high-impact changes such as pricing or payouts and approve in one tap.
+- Shared group replies only draw from records every participant is allowed to see.
 
-- **Card Tier**: Tier 1 Native Card — renders `extsdk.AbstractCardIR` into DingTalk **ActionCard** (`msgtype: "actionCard"`) with structured Markdown fields and action buttons carrying `<= 32`-byte callback tokens.
-- **Inbound Parsing**: Parses DingTalk ActionCard interactive callbacks and robot text messages into canonical FDBase `CardAction` / `InboundMessage` envelopes.
-- **Zero-Frontend Config**: Sensitive fields (`app_secret`, `robot_sign_secret`, `robot_webhook_url`) are annotated with `"x-secret": true`.
-- **Webhook Security**: Verifies DingTalk `timestamp` (±1h replay window) and `sign` (base64 HMAC-SHA256) using constant-time comparison, failing closed unless verified via DingTalk signature or Mode B HMAC (`--webhook-secret`).
+## Setup
+1. Create an enterprise app in the DingTalk Open Platform and copy its `AppKey` and `AppSecret`.
+2. Open **Settings → Store** in FDBase, enable **DingTalk**, and paste your credentials.
+3. Add the bot to any team chat to start querying and approving.
 
-## Quick Start (Reverse WebSocket Runtime)
-
-```bash
-go run ./cmd/fdbase-channel-plugin --server-url http://127.0.0.1:8080 --token "$FDBASE_PLUGIN_TOKEN" --adapter dingtalk
-```
-
-## Conformance Verification
-
-```bash
-fdbase-conformance manifest channel-dingtalk/fdbase-extension.json
-```
+## Permissions & Network
+- **Network access**: Only connects to `oapi.dingtalk.com` and `api.dingtalk.com`.
+- **Data safety**: Credentials stay encrypted inside your own FDBase server.

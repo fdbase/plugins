@@ -1,23 +1,17 @@
-# Telegram Official Channel Plugin (`fdbase.channel-telegram`)
+# Telegram
 
-Official out-of-process **Tier C Sidecar** channel plugin implementing **FDBase Extension Architecture v1.0** and **FDBase Channel Plugin Protocol v1.0** for the official Telegram Bot API.
+Connect your FDBase workspace to a Telegram bot to look up business data, receive alerts, and approve actions on the go.
 
-## Capabilities
+## What it does
+- Message your bot anytime to check orders, customers, or daily summaries.
+- Get instant alerts and approve or reject pending requests with inline buttons.
+- Only authorized accounts can access company records.
 
-- **Card Tier**: Tier 2 Inline Buttons — renders `extsdk.AbstractCardIR` into Telegram `sendMessage` payloads with `reply_markup.inline_keyboard`.
-- **Callback Token Guard**: Telegram allows up to 64 bytes for `callback_data`, and FDBase enforces a stricter **`<= 32` bytes** `callback_token` invariant for cross-channel portability.
-- **Inbound Parsing**: Parses Telegram `callback_query` button taps and `message` updates into canonical FDBase `CardAction` / `InboundMessage` envelopes.
-- **Zero-Frontend Config**: Sensitive fields (`bot_token`, `webhook_secret_token`) are annotated with `"x-secret": true`.
-- **Webhook Security**: Verifies `X-Telegram-Bot-Api-Secret-Token` using constant-time comparison and scrubs `bot_token` from all outbound transport errors, failing closed unless verified via Telegram secret or Mode B HMAC (`--webhook-secret`).
+## Setup
+1. Create a bot via `@BotFather` in Telegram and copy the `Bot Token`.
+2. Enable **Telegram** under **Settings → Store** in FDBase and paste the token.
+3. Link your account to start chatting and approving.
 
-## Quick Start (Reverse WebSocket Runtime)
-
-```bash
-go run ./cmd/fdbase-channel-plugin --server-url http://127.0.0.1:8080 --token "$FDBASE_PLUGIN_TOKEN" --adapter telegram
-```
-
-## Conformance Verification
-
-```bash
-fdbase-conformance manifest channel-telegram/fdbase-extension.json
-```
+## Permissions & Network
+- **Network access**: Only connects to `api.telegram.org`.
+- **Data safety**: Your bot token stays encrypted inside your own server.

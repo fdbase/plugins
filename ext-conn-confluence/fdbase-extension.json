@@ -4,12 +4,12 @@
   "slug": "ext-conn-confluence",
   "version": "0.8.0",
   "name": {
-    "en": "Confluence Cloud & Data Center Connector",
-    "zh-CN": "Confluence Cloud / Data Center 知识库连接器"
+    "en": "Confluence",
+    "zh-CN": "Confluence"
   },
   "description": {
-    "en": "Tier C ext/wire v2 enterprise KB connector for Confluence Cloud and Data Center with CQL incremental cursors, XHTML Storage Format to Markdown conversion, zero-Base64 attachments, and page restriction ACL mirroring.",
-    "zh-CN": "基于 ext/wire v2 协议的 Confluence Cloud / Data Center Tier C 连接器，支持 CQL 增量游标、XHTML 存储格式转 Markdown、零 Base64 附件流与页面权限限制镜像。"
+    "en": "Sync Confluence spaces and pages so AI answers from up-to-date docs.",
+    "zh-CN": "同步 Confluence 文档供检索。"
   },
   "license": "Apache-2.0",
   "runtime": {

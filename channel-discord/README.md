@@ -1,23 +1,17 @@
-# Discord Official Channel Plugin (`fdbase.channel-discord`)
+# Discord
 
-Official out-of-process **Tier C Sidecar** channel plugin implementing **FDBase Extension Architecture v1.0** and **FDBase Channel Plugin Protocol v1.0** for Discord Bot API v10 and Interactions Webhooks.
+Bring FDBase into Discord so remote and global teams can query business data and sign off on approvals without leaving their channels.
 
-## Capabilities
+## What it does
+- Ask the AI assistant questions in Discord channels or DMs with answers grounded in live company data.
+- Receive interactive approval messages with one-click Approve / Reject buttons.
+- Channel responses honor the shared permissions of participants in the room.
 
-- **Card Tier**: Tier 1 Native Card — renders `extsdk.AbstractCardIR` into **Discord Embed + ActionRow Buttons** (`embeds` + `components` ActionRow `type: 1` with interactive Button components `type: 2`).
-- **Callback Token Guard**: Discord Button `custom_id` accepts up to 100 characters, and FDBase enforces a stricter **`<= 32` bytes** `callback_token` invariant for cross-channel portability.
-- **Inbound Parsing**: Parses Discord `MESSAGE_COMPONENT` (Interaction `type: 3`) button clicks into canonical FDBase `CardAction` envelopes and `MESSAGE_CREATE` / channel text events into `InboundMessage` envelopes.
-- **Zero-Frontend Config**: Sensitive credentials (`bot_token`, `public_key`, `webhook_url`) are annotated with `"x-secret": true` for automatic AES-256-GCM encryption in FDBase.
-- **Webhook Security**: Verifies `X-Signature-Ed25519` and `X-Signature-Timestamp` (±300s replay window) with Ed25519 verification, failing closed unless verified via Discord signature or Mode B HMAC (`--webhook-secret`).
+## Setup
+1. Create a bot application in the Discord Developer Portal and copy its `Bot Token` and `Public Key`.
+2. Enable **Discord** under **Settings → Store** in FDBase and enter your credentials.
+3. Invite the bot to your Discord server channels.
 
-## Quick Start (Reverse WebSocket Runtime)
-
-```bash
-go run ./cmd/fdbase-channel-plugin --server-url http://127.0.0.1:8080 --token "$FDBASE_PLUGIN_TOKEN" --adapter discord
-```
-
-## Conformance Verification
-
-```bash
-fdbase-conformance manifest channel-discord/fdbase-extension.json
-```
+## Permissions & Network
+- **Network access**: Only connects to `discord.com`, `gateway.discord.gg`, and `cdn.discordapp.com`.
+- **Data safety**: All tokens are encrypted inside your own FDBase server.

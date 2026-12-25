@@ -4,12 +4,12 @@
   "slug": "channel-dingtalk",
   "version": "0.8.0",
   "name": {
-    "en": "DingTalk Channel Plugin",
-    "zh-CN": "钉钉官方通道插件"
+    "en": "DingTalk",
+    "zh-CN": "钉钉"
   },
   "description": {
-    "en": "Official out-of-process FDBase Channel Plugin for DingTalk Open Platform with ActionCard interactive approval cards, <=32B callback tokens, JSON-RPC 2.0 Reverse WebSocket transport, and Mode B HMAC webhook verification.",
-    "zh-CN": "FDBase 官方钉钉独立进程通道插件，对接钉钉开放平台，支持 ActionCard 交互审批卡片、<=32 字节回调 Token、JSON-RPC 2.0 Reverse WebSocket 双向通道与 Mode B HMAC 验签。"
+    "en": "Query data and approve actions directly inside DingTalk chats.",
+    "zh-CN": "在钉钉群里查数与审批。"
   },
   "license": "Apache-2.0",
   "runtime": {
