@@ -803,6 +803,264 @@ func TestCollabHTTP_FrameRelayEndpointsAndSecurity(t *testing.T) {
 	}
 }
 
+func TestCollabWS_HeaderIntersectionAntiEscalationAndTargetedRevoke(t *testing.T) {
+	t.Run("StandaloneHandler_HeaderIntersectionAndTargetedRevoke", func(t *testing.T) {
+		p := newTestDocPlugin(t)
+		srv := httptest.NewServer(p.StandaloneHandler())
+		defer srv.Close()
+
+		wsBase := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/ext/routes/ext-doc/collab/ws"
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+
+		const room = "room_ws_hdr_guard"
+
+		// 1. Client A (editor, user-ed) connects via X-FDBase-Collab-* headers.
+		clientA, _, err := websocket.Dial(ctx, fmt.Sprintf("%s?room=%s&client_id=cli_ed", wsBase, room), &websocket.DialOptions{
+			HTTPHeader: http.Header{
+				"X-FDBase-Collab-Room-ID":      []string{room},
+				"X-FDBase-Collab-User-ID":      []string{"user-ed"},
+				"X-FDBase-Collab-Role":         []string{"editor"},
+				"X-FDBase-Collab-Display-Name": []string{"Alice Editor"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("dial editor A: %v", err)
+		}
+		defer clientA.CloseNow()
+
+		// 2. Client B (viewer, user-vw) connects to the same room via X-FDBase-Collab-* headers.
+		clientB, _, err := websocket.Dial(ctx, fmt.Sprintf("%s?room=%s&client_id=cli_vw", wsBase, room), &websocket.DialOptions{
+			HTTPHeader: http.Header{
+				"X-FDBase-Collab-Room-ID":      []string{room},
+				"X-FDBase-Collab-User-ID":      []string{"user-vw"},
+				"X-FDBase-Collab-Role":         []string{"viewer"},
+				"X-FDBase-Collab-Display-Name": []string{"Bob Viewer"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("dial viewer B: %v", err)
+		}
+		defer clientB.CloseNow()
+
+		// Drain leader Sync Step 1 trigger sent to A when B joined.
+		_, trigger, err := clientA.Read(ctx)
+		if err != nil || !bytes.Equal(trigger, EmptySyncStep1Frame()) {
+			t.Fatalf("expected leader Sync Step 1 trigger on A, got %v err=%v", trigger, err)
+		}
+
+		// Verify /collab/status reflects exact bound user_id, display_name, and downgraded role.
+		statusResp, err := http.Get(srv.URL + "/api/v1/ext/routes/ext-doc/collab/status?room=" + room)
+		if err != nil {
+			t.Fatalf("GET /collab/status: %v", err)
+		}
+		var st CollabRoomStatus
+		if err := json.NewDecoder(statusResp.Body).Decode(&st); err != nil {
+			statusResp.Body.Close()
+			t.Fatalf("decode /collab/status: %v", err)
+		}
+		statusResp.Body.Close()
+		if len(st.Members) != 2 {
+			t.Fatalf("expected 2 members in room, got %+v", st.Members)
+		}
+		membersByID := map[string]CollabMemberInfo{}
+		for _, m := range st.Members {
+			membersByID[m.ClientID] = m
+		}
+		if ed := membersByID["cli_ed"]; ed.UserID != "user-ed" || ed.DisplayName != "Alice Editor" || ed.Role != CollabRoleEditor {
+			t.Fatalf("unexpected editor A member info: %+v", ed)
+		}
+		if vw := membersByID["cli_vw"]; vw.UserID != "user-vw" || vw.DisplayName != "Bob Viewer" || vw.Role != CollabRoleViewer {
+			t.Fatalf("unexpected viewer B member info: %+v", vw)
+		}
+
+		// 3. Viewer B sends Sync Update write frame -> hard-rejected with y-protocols/auth frame, A never receives it.
+		illegalWrite := makeSyncFrame(YSyncUpdate, []byte{0x01, 0xba, 0xad, 0xf0, 0x0d})
+		if err := clientB.Write(ctx, websocket.MessageBinary, illegalWrite); err != nil {
+			t.Fatalf("viewer B write sync update: %v", err)
+		}
+		_, authFrame, err := clientB.Read(ctx)
+		if err != nil {
+			t.Fatalf("viewer B expected y-protocols/auth rejection frame, got err=%v", err)
+		}
+		parsedAuth, parseErr := ParseYProtocolFrame(authFrame)
+		if parseErr != nil || parsedAuth.MsgType != YMsgAuth {
+			t.Fatalf("expected YMsgAuth (2) rejection frame for viewer B, got %+v raw=%v", parsedAuth, authFrame)
+		}
+
+		// Sentinel Awareness frame from B must be the very next frame received by A (proving zero write leak).
+		sentinel := makeAwarenessFrame([]byte(`{"sentinel":"after-viewer-write"}`))
+		if err := clientB.Write(ctx, websocket.MessageBinary, sentinel); err != nil {
+			t.Fatalf("viewer B write sentinel awareness: %v", err)
+		}
+		_, gotByA, err := clientA.Read(ctx)
+		if err != nil {
+			t.Fatalf("editor A read sentinel: %v", err)
+		}
+		if !bytes.Equal(gotByA, sentinel) {
+			t.Fatalf("security violation: editor A received unexpected frame before sentinel (leaked viewer write?): %x", gotByA)
+		}
+
+		// 4. Cross-room hijack check: X-FDBase-Collab-Room-ID != query ?room must be rejected with HTTP 403.
+		_, mismatchResp, mismatchErr := websocket.Dial(ctx, fmt.Sprintf("%s?room=other_room&client_id=cli_hijack", wsBase), &websocket.DialOptions{
+			HTTPHeader: http.Header{
+				"X-FDBase-Collab-Room-ID": []string{room},
+				"X-FDBase-Collab-User-ID": []string{"user-hijack"},
+				"X-FDBase-Collab-Role":    []string{"viewer"},
+			},
+		})
+		if mismatchErr == nil || mismatchResp == nil || mismatchResp.StatusCode != http.StatusForbidden {
+			statusCode := 0
+			if mismatchResp != nil {
+				statusCode = mismatchResp.StatusCode
+			}
+			t.Fatalf("expected 403 on cross-room header/query mismatch, got status=%d err=%v", statusCode, mismatchErr)
+		}
+
+		// 5. Standalone default (no headers) preserves standalone/editor convenience; ?role=viewer downgrades.
+		const standaloneRoom = "room_standalone_compat"
+		defConn, _, err := websocket.Dial(ctx, fmt.Sprintf("%s?room=%s&client_id=cli_def", wsBase, standaloneRoom), nil)
+		if err != nil {
+			t.Fatalf("dial standalone default: %v", err)
+		}
+		defer defConn.CloseNow()
+		qVwConn, _, err := websocket.Dial(ctx, fmt.Sprintf("%s?room=%s&client_id=cli_qvw&role=viewer&user_id=user-qvw", wsBase, standaloneRoom), nil)
+		if err != nil {
+			t.Fatalf("dial standalone query viewer: %v", err)
+		}
+		defer qVwConn.CloseNow()
+		stStandalone := p.CollabHub().RoomStatus(standaloneRoom)
+		standaloneMembers := map[string]CollabMemberInfo{}
+		for _, m := range stStandalone.Members {
+			standaloneMembers[m.ClientID] = m
+		}
+		if m := standaloneMembers["cli_def"]; m.UserID != "standalone" || m.Role != CollabRoleEditor {
+			t.Fatalf("expected standalone default standalone/editor, got %+v", m)
+		}
+		if m := standaloneMembers["cli_qvw"]; m.UserID != "user-qvw" || m.Role != CollabRoleViewer {
+			t.Fatalf("expected standalone ?role=viewer downgrade, got %+v", m)
+		}
+
+		// 6. Targeted POST /collab/revoke for user-vw kicks ONLY B (WS 4403), leaving A online.
+		revokeBody := fmt.Sprintf(`{"room_id":%q,"user_id":"user-vw"}`, room)
+		revResp, err := http.Post(srv.URL+"/api/v1/ext/routes/ext-doc/collab/revoke", "application/json", strings.NewReader(revokeBody))
+		if err != nil {
+			t.Fatalf("POST /collab/revoke: %v", err)
+		}
+		var revPayload struct {
+			RevokedSessions int              `json:"revoked_sessions"`
+			Status          CollabRoomStatus `json:"status"`
+		}
+		if err := json.NewDecoder(revResp.Body).Decode(&revPayload); err != nil {
+			revResp.Body.Close()
+			t.Fatalf("decode revoke response: %v", err)
+		}
+		revResp.Body.Close()
+		if revResp.StatusCode != http.StatusOK || revPayload.RevokedSessions != 1 {
+			t.Fatalf("expected 200 revoked_sessions=1, got status=%d payload=%+v", revResp.StatusCode, revPayload)
+		}
+
+		_, _, errB := clientB.Read(ctx)
+		if errB == nil {
+			t.Fatalf("expected viewer B to be disconnected after targeted revoke")
+		}
+		if code := websocket.CloseStatus(errB); code != WSClosePolicyRevoked {
+			t.Fatalf("expected viewer B WS close code %d (4403), got %d (err=%v)", WSClosePolicyRevoked, code, errB)
+		}
+
+		// Verify editor A is still online and unaffected.
+		stAfter := p.CollabHub().RoomStatus(room)
+		if stAfter.MemberCount != 1 || len(stAfter.Members) != 1 || stAfter.Members[0].ClientID != "cli_ed" || stAfter.Members[0].UserID != "user-ed" {
+			t.Fatalf("expected editor A to remain sole online member after revoking user-vw, got %+v", stAfter)
+		}
+		if err := clientA.Write(ctx, websocket.MessageBinary, makeSyncFrame(YSyncUpdate, []byte("editor-still-alive"))); err != nil {
+			t.Fatalf("expected editor A connection to remain writable after revoking user-vw: %v", err)
+		}
+	})
+
+	t.Run("HTTPHandlerWithPrincipal_ViewerPrincipalCannotEscalateViaHeader", func(t *testing.T) {
+		p := newTestDocPlugin(t)
+		srv := httptest.NewServer(p.HTTPHandlerWithPrincipal(func(r *http.Request) (extsdk.Principal, error) {
+			if r.URL.Query().Get("client_id") == "cli_ed" {
+				return extsdk.Principal{UserID: "usr_editor", Role: extsdk.RoleMember, SpaceSlug: "eng"}, nil
+			}
+			return extsdk.Principal{UserID: "usr_strict_viewer", Role: extsdk.RoleViewer, SpaceSlug: "eng"}, nil
+		}))
+		defer srv.Close()
+
+		wsBase := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/ext/routes/ext-doc/collab/ws"
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+
+		const room = "room_anti_escalate"
+
+		editorConn, _, err := websocket.Dial(ctx, fmt.Sprintf("%s?room=%s&client_id=cli_ed", wsBase, room), nil)
+		if err != nil {
+			t.Fatalf("dial editor: %v", err)
+		}
+		defer editorConn.CloseNow()
+
+		// Viewer Principal attempts to forge X-FDBase-Collab-Role: editor -> MUST stay locked as viewer!
+		forgedConn, _, err := websocket.Dial(ctx, fmt.Sprintf("%s?room=%s&client_id=cli_forged", wsBase, room), &websocket.DialOptions{
+			HTTPHeader: http.Header{
+				"X-FDBase-Collab-Room-ID": []string{room},
+				"X-FDBase-Collab-User-ID": []string{"usr_forged_viewer"},
+				"X-FDBase-Collab-Role":    []string{"editor"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("dial forged viewer: %v", err)
+		}
+		defer forgedConn.CloseNow()
+
+		// Drain leader Sync Step 1 trigger on editor.
+		_, _, err = editorConn.Read(ctx)
+		if err != nil {
+			t.Fatalf("editor read join trigger: %v", err)
+		}
+
+		// Verify forged viewer is strictly locked as viewer.
+		st := p.CollabHub().RoomStatus(room)
+		var foundForged bool
+		for _, m := range st.Members {
+			if m.ClientID == "cli_forged" {
+				foundForged = true
+				if m.Role != CollabRoleViewer {
+					t.Fatalf("security violation: viewer Principal escalated to %q via forged header", m.Role)
+				}
+			}
+		}
+		if !foundForged {
+			t.Fatalf("cli_forged not found in room status: %+v", st.Members)
+		}
+
+		// Attempting Sync Update must be rejected with YMsgAuth and never reach editor.
+		forgedWrite := makeSyncFrame(YSyncUpdate, []byte("escalated-write-attempt"))
+		if err := forgedConn.Write(ctx, websocket.MessageBinary, forgedWrite); err != nil {
+			t.Fatalf("forged viewer write: %v", err)
+		}
+		_, authFrame, err := forgedConn.Read(ctx)
+		if err != nil {
+			t.Fatalf("forged viewer expected YMsgAuth rejection frame: %v", err)
+		}
+		if parsed, pErr := ParseYProtocolFrame(authFrame); pErr != nil || parsed.MsgType != YMsgAuth {
+			t.Fatalf("expected YMsgAuth rejection frame, got %+v err=%v", parsed, pErr)
+		}
+
+		sentinel := makeAwarenessFrame([]byte(`{"sentinel":"anti-escalation"}`))
+		if err := forgedConn.Write(ctx, websocket.MessageBinary, sentinel); err != nil {
+			t.Fatalf("forged viewer write sentinel: %v", err)
+		}
+		_, gotByEditor, err := editorConn.Read(ctx)
+		if err != nil {
+			t.Fatalf("editor read sentinel: %v", err)
+		}
+		if !bytes.Equal(gotByEditor, sentinel) {
+			t.Fatalf("security violation: editor received leaked write from forged viewer: %x", gotByEditor)
+		}
+	})
+}
+
 func mustMarshalJSON(t *testing.T, v any) json.RawMessage {
 	t.Helper()
 	b, err := json.Marshal(v)
