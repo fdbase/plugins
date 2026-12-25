@@ -20,7 +20,7 @@
   "ui": {
     "renderMode": "trusted_esm",
     "hostSdkRange": ">=1.0.0 <2.0.0",
-    "entry": "./src/index.mjs",
+    "entry": "index.mjs",
     "platforms": [
       "web",
       "desktop"
@@ -35,7 +35,7 @@
     "cap.tables.slot.data-source/v1"
   ],
   "requires": [
-    "mod-tables"
+    "tables"
   ],
   "declaredScopes": [
     "space:read",
@@ -55,7 +55,7 @@
       },
       "icon": "table-2",
       "path": "/tables",
-      "entry": "./src/index.mjs",
+      "entry": "index.mjs",
       "order": 20,
       "required_role": "viewer",
       "props": {
@@ -112,7 +112,7 @@
   },
   "events": {
     "subscribes": [
-      "base.field_schema_changed",
+      "base.field.schema_changed",
       "base.record.upserted",
       "base.record.deleted"
     ],

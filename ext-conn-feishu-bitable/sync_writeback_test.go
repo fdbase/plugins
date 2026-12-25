@@ -2,9 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -132,8 +135,20 @@ func TestFeishuBitable_SyncBatch_Watermark_Pagination_Lineage_And_BatchGet100(t 
 	}))
 	defer mockAPI.Close()
 
+	mockVFS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		sp := r.Header.Get("X-FDBase-Space-Slug")
+		ftok := r.Header.Get("X-FDBase-File-Token")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"vfs_uri": "fdb://" + sp + "/vfs/file/uploaded_" + ftok,
+		})
+	}))
+	defer mockVFS.Close()
+
 	conn, err := NewConnector(Config{
 		BaseURL:           mockAPI.URL,
+		VFSEndpoint:       mockVFS.URL + "/api/v1/ext/vfs-stream/tkt_sync",
+		Token:             "plug_tok_sync",
 		AllowCustomBase:   true,
 		DataQPS:           1000,
 		MetaQPS:           1000,
@@ -145,7 +160,8 @@ func TestFeishuBitable_SyncBatch_Watermark_Pagination_Lineage_And_BatchGet100(t 
 	}
 	defer conn.Close()
 
-	// Page 1 via wire RPC connector.sync_batch (requesting BatchSize=999 must clamp to 500).
+	// Page 1 via wire RPC connector.sync_batch (requesting BatchSize=999 must clamp to 500;
+	// app_secret passed ONLY in Vault req.Secrets, never in Config).
 	p1Params, _ := json.Marshal(wireclient.ConnectorSyncBatchParams{
 		Request: extsdk.SyncBatchRequest{
 			ConnectorID: "conn_1",
@@ -158,10 +174,12 @@ func TestFeishuBitable_SyncBatch_Watermark_Pagination_Lineage_And_BatchGet100(t 
 				Value:  "1766640000000",
 			},
 			Config: map[string]any{
-				"app_id":     "cli_1",
-				"app_secret": "sec_1",
-				"app_token":  "bascnSync1",
-				"table_id":   "tblOrders",
+				"app_id":    "cli_1",
+				"app_token": "bascnSync1",
+				"table_id":  "tblOrders",
+			},
+			Secrets: map[string]string{
+				"app_secret": "sec_1_vault",
 			},
 		},
 	})
@@ -171,8 +189,12 @@ func TestFeishuBitable_SyncBatch_Watermark_Pagination_Lineage_And_BatchGet100(t 
 	}
 	var out1 extsdk.SyncBatchResponse
 	_ = json.Unmarshal(raw1, &out1)
-	if !out1.HasMore || out1.NextCursor == nil || out1.NextCursor.OpaqueToken != "pt_page_2" {
-		t.Fatalf("expected page 1 cursor pt_page_2, got %+v", out1)
+	decodedP1 := decodeOpaquePageCursor("")
+	if out1.NextCursor != nil {
+		decodedP1 = decodeOpaquePageCursor(out1.NextCursor.OpaqueToken)
+	}
+	if !out1.HasMore || out1.NextCursor == nil || decodedP1.PageToken != "pt_page_2" {
+		t.Fatalf("expected page 1 cursor wrapping pt_page_2, got %+v decoded=%+v", out1, decodedP1)
 	}
 	if len(out1.Records) != 1 {
 		t.Fatalf("expected 1 record on page 1, got %d", len(out1.Records))
@@ -188,17 +210,21 @@ func TestFeishuBitable_SyncBatch_Watermark_Pagination_Lineage_And_BatchGet100(t 
 	if strings.Contains(string(rec1JSON), "tmp_url") {
 		t.Fatalf("tmp_url leaked into projected record: %s", string(rec1JSON))
 	}
+	if !strings.Contains(string(rec1JSON), "fdb://trade/vfs/file/uploaded_tok_small") {
+		t.Fatalf("expected real uploaded VFS URI for tok_small, got %s", string(rec1JSON))
+	}
 	if _, hasWarn := out1.Records[0].Data["_media_warnings"]; !hasWarn {
 		t.Fatalf("expected _media_warnings for oversized attachment, got %+v", out1.Records[0].Data)
 	}
 	if searchPageSz[0] != "500" {
 		t.Fatalf("expected records/search page_size clamped to 500, got %q", searchPageSz[0])
 	}
-	if searchRequests[0]["filter"] == nil {
-		t.Fatalf("expected watermark filter in records/search request body")
+	if searchRequests[0]["filter"] == nil || searchRequests[0]["sort"] == nil {
+		t.Fatalf("expected watermark filter and deterministic sort in records/search request body, got %+v", searchRequests[0])
 	}
 
-	// Page 2 resumes from NextCursor and advances watermark to 1766640200000 with empty OpaqueToken.
+	// Page 2 resumes from NextCursor: filter MUST remain identical (snapshot pinned with 5s lookback)
+	// and final watermark advances to 1766640200000 with empty OpaqueToken.
 	p2Params, _ := json.Marshal(wireclient.ConnectorSyncBatchParams{
 		Request: extsdk.SyncBatchRequest{
 			ConnectorID: "conn_1",
@@ -207,10 +233,12 @@ func TestFeishuBitable_SyncBatch_Watermark_Pagination_Lineage_And_BatchGet100(t 
 			SyncMode:    extsdk.SyncModeIncrementalCursor,
 			Cursor:      out1.NextCursor,
 			Config: map[string]any{
-				"app_id":     "cli_1",
-				"app_secret": "sec_1",
-				"app_token":  "bascnSync1",
-				"table_id":   "tblOrders",
+				"app_id":    "cli_1",
+				"app_token": "bascnSync1",
+				"table_id":  "tblOrders",
+			},
+			Secrets: map[string]string{
+				"app_secret": "sec_1_vault",
 			},
 		},
 	})
@@ -222,6 +250,15 @@ func TestFeishuBitable_SyncBatch_Watermark_Pagination_Lineage_And_BatchGet100(t 
 	_ = json.Unmarshal(raw2, &out2)
 	if out2.HasMore || out2.NextCursor.OpaqueToken != "" || out2.NextCursor.Value != "1766640200000" {
 		t.Fatalf("unexpected page 2 cursor: hasMore=%v cursor=%+v", out2.HasMore, out2.NextCursor)
+	}
+	f1, _ := json.Marshal(searchRequests[0]["filter"])
+	f2, _ := json.Marshal(searchRequests[1]["filter"])
+	if string(f1) != string(f2) {
+		t.Fatalf("pagination mutated filter mid-snapshot: page1=%s page2=%s", string(f1), string(f2))
+	}
+	// Verify 5000ms safety lookback window applied: 1766640000000 - 5000 = 1766639995000.
+	if !strings.Contains(string(f1), "1766639995000") {
+		t.Fatalf("expected 5s lookback overlap (1766639995000) in filter, got %s", string(f1))
 	}
 
 	// Verify BatchGetRecords strictly chunks 250 IDs into 100 + 100 + 50.
@@ -681,5 +718,358 @@ func TestFeishuBitable_CDCEvent_And_30sAntiLoopSuppression(t *testing.T) {
 	_ = json.Unmarshal(rawCDC2, &cdcOut2)
 	if cdcOut2.SuppressedCount != 0 || len(cdcOut2.UpsertedRecords) != 2 {
 		t.Fatalf("expected 0 suppressed & 2 upserted after 30s TTL expiry, got %+v", cdcOut2)
+	}
+}
+
+func TestFeishuBitable_SyncBatch_WithoutType1002_NeverFabricatesLastModifiedTimeFilter(t *testing.T) {
+	var seenFilters atomic.Int32
+	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "t-no1002", "expire": 7200})
+		case "/open-apis/bitable/v1/apps/bascnNo1002/tables/tblSimple/fields":
+			// Deliberately NO Type 1002 field!
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"items": []map[string]any{
+						{"field_id": "fld_title", "field_name": "Title", "type": 1, "is_primary": true},
+					},
+				},
+			})
+		case "/open-apis/bitable/v1/apps/bascnNo1002/tables/tblSimple/records/search":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["filter"] != nil {
+				seenFilters.Add(1)
+				// Simulate real Feishu 1254045 FieldNameNotFound error!
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 1254045, "msg": "FieldNameNotFound: last_modified_time"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"has_more": false,
+					"items": []map[string]any{
+						{"record_id": "rec_old", "last_modified_time": int64(1766600000000), "fields": map[string]any{"Title": "Old"}},
+						{"record_id": "rec_new", "last_modified_time": int64(1766640001000), "fields": map[string]any{"Title": "New"}},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockAPI.Close()
+
+	conn, err := NewConnector(Config{BaseURL: mockAPI.URL, AllowCustomBase: true, DataQPS: 1000, MetaQPS: 1000})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	out, err := conn.handleSyncBatch(context.Background(), extsdk.Principal{}, extsdk.SyncBatchRequest{
+		ConnectorID: "conn_no1002",
+		SpaceSlug:   "trade",
+		SourceTable: "tblSimple",
+		SyncMode:    extsdk.SyncModeIncrementalCursor,
+		Cursor: &extsdk.SyncCursor{
+			Column: "last_modified_time", // nonexistent column must be ignored!
+			Value:  "1766640000000",
+		},
+		Config:  map[string]any{"app_id": "cli_1", "app_token": "bascnNo1002", "table_id": "tblSimple"},
+		Secrets: map[string]string{"app_secret": "sec_1"},
+	})
+	if err != nil {
+		t.Fatalf("sync without Type 1002 field failed: %v", err)
+	}
+	if seenFilters.Load() != 0 {
+		t.Fatalf("must NOT send server-side filter when table has no Type 1002 column")
+	}
+	if len(out.Records) != 1 || out.Records[0].SourcePK != "rec_new" {
+		t.Fatalf("expected client-side watermark filter to emit only rec_new, got %+v", out.Records)
+	}
+	if out.NextCursor.Column != "" || out.NextCursor.Value != "1766640001000" {
+		t.Fatalf("unexpected NextCursor: %+v", out.NextCursor)
+	}
+}
+
+func TestFeishuBitable_IngestWebhook_SignatureVerification_And_VaultSecrets(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "t-wh", "expire": 7200})
+		case "/open-apis/bitable/v1/apps/bascnWH1/tables/tblOrders/fields":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"items": []map[string]any{
+						{"field_id": "fld_title", "field_name": "Title", "type": 1},
+					},
+				},
+			})
+		case "/open-apis/bitable/v1/apps/bascnWH1/tables/tblOrders/records/batch_get":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"records": []map[string]any{
+						{"record_id": "rec_wh_1", "fields": map[string]any{"Title": "Webhook Updated"}},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockAPI.Close()
+
+	conn, err := NewConnector(Config{
+		BaseURL:         mockAPI.URL,
+		AllowCustomBase: true,
+		DataQPS:         1000,
+		MetaQPS:         1000,
+		NowFunc:         func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	rawBody := []byte(`{
+		"schema": "2.0",
+		"header": {
+			"event_id": "evt_wh_100",
+			"event_type": "drive.file.bitable_record_changed_v1",
+			"token": "verify_tok_secret",
+			"tenant_key": "tk_acme"
+		},
+		"event": {
+			"file_type": "bitable",
+			"file_token": "bascnWH1",
+			"table_id": "tblOrders",
+			"action_list": [
+				{"record_id": "rec_wh_1", "action": "record_edited"},
+				{"record_id": "rec_wh_del", "action": "record_deleted"}
+			]
+		}
+	}`)
+
+	tsStr := fmt.Sprintf("%d", fixedNow.Unix())
+	nonce := "nonce_xyz"
+	encryptKey := "enc_key_super_secret"
+	sigHash := sha256.Sum256([]byte(tsStr + nonce + encryptKey + string(rawBody)))
+	validSig := hex.EncodeToString(sigHash[:])
+
+	// 1. Fail-closed when no webhook secret configured.
+	unconfParams, _ := json.Marshal(wireclient.ConnectorIngestWebhookParams{
+		Request: extsdk.IngestWebhookRequest{
+			ConnectorID: "conn_wh",
+			SpaceSlug:   "trade",
+			SourceTable: "tblOrders",
+			RawBody:     rawBody,
+			Config:      map[string]any{"app_id": "cli_wh"},
+		},
+	})
+	rawResp, rpcErr := conn.Dispatch(context.Background(), wireclient.MethodConnectorIngestWebhook, unconfParams)
+	if rpcErr != nil {
+		t.Fatalf("ingest_webhook RPC failed: %v", rpcErr)
+	}
+	var resp extsdk.IngestWebhookResponse
+	_ = json.Unmarshal(rawResp, &resp)
+	if resp.Verified || !resp.Rejected {
+		t.Fatalf("expected fail-closed rejection without webhook secret, got %+v", resp)
+	}
+
+	// 2. Reject invalid signature.
+	badSigParams, _ := json.Marshal(wireclient.ConnectorIngestWebhookParams{
+		Request: extsdk.IngestWebhookRequest{
+			ConnectorID: "conn_wh",
+			SpaceSlug:   "trade",
+			SourceTable: "tblOrders",
+			Headers: map[string]string{
+				"X-Lark-Request-Timestamp": tsStr,
+				"X-Lark-Request-Nonce":     nonce,
+				"X-Lark-Signature":         strings.Repeat("0", 64),
+			},
+			RawBody: rawBody,
+			Config:  map[string]any{"app_id": "cli_wh"},
+			Secrets: map[string]string{
+				"app_secret":                 "sec_wh_vault",
+				"webhook_encrypt_key":        encryptKey,
+				"webhook_verification_token": "verify_tok_secret",
+			},
+		},
+	})
+	rawResp, rpcErr = conn.Dispatch(context.Background(), wireclient.MethodConnectorIngestWebhook, badSigParams)
+	if rpcErr != nil {
+		t.Fatalf("ingest_webhook bad sig RPC failed: %v", rpcErr)
+	}
+	resp = extsdk.IngestWebhookResponse{}
+	_ = json.Unmarshal(rawResp, &resp)
+	if resp.Verified || !resp.Rejected {
+		t.Fatalf("expected bad signature rejection, got %+v", resp)
+	}
+
+	// 3. Valid SHA-256 signature + valid verification token + Vault req.Secrets emits upsert + delete tombstone.
+	goodParams, _ := json.Marshal(wireclient.ConnectorIngestWebhookParams{
+		Request: extsdk.IngestWebhookRequest{
+			ConnectorID: "conn_wh",
+			SpaceSlug:   "trade",
+			SourceTable: "tblOrders",
+			Headers: map[string]string{
+				"X-Lark-Request-Timestamp": tsStr,
+				"X-Lark-Request-Nonce":     nonce,
+				"X-Lark-Signature":         validSig,
+			},
+			RawBody: rawBody,
+			Config:  map[string]any{"app_id": "cli_wh"},
+			Secrets: map[string]string{
+				"app_secret":                 "sec_wh_vault",
+				"webhook_encrypt_key":        encryptKey,
+				"webhook_verification_token": "verify_tok_secret",
+			},
+		},
+	})
+	rawResp, rpcErr = conn.Dispatch(context.Background(), wireclient.MethodConnectorIngestWebhook, goodParams)
+	if rpcErr != nil {
+		t.Fatalf("ingest_webhook valid RPC failed: %v", rpcErr)
+	}
+	resp = extsdk.IngestWebhookResponse{}
+	_ = json.Unmarshal(rawResp, &resp)
+	if !resp.Verified || resp.Rejected || resp.EventType != "drive.file.bitable_record_changed_v1" {
+		t.Fatalf("expected verified webhook response, got %+v", resp)
+	}
+	if len(resp.Records) != 2 {
+		t.Fatalf("expected 1 upsert + 1 tombstone = 2 records, got %+v", resp.Records)
+	}
+	if resp.Records[0].SourcePK != "rec_wh_1" || resp.Records[0].Deleted {
+		t.Fatalf("unexpected upsert record: %+v", resp.Records[0])
+	}
+	if resp.Records[1].SourcePK != "rec_wh_del" || !resp.Records[1].Deleted {
+		t.Fatalf("expected tombstone for rec_wh_del, got %+v", resp.Records[1])
+	}
+}
+
+func TestFeishuBitable_Writeback_VaultSecrets_And_PartialBatchRetryIdempotency(t *testing.T) {
+	var (
+		createCallNum  atomic.Int32
+		totalCreated   atomic.Int32
+		batchSizesMu   sync.Mutex
+		createSizesLog []int
+	)
+	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "t-wb-retry", "expire": 7200})
+		case "/open-apis/bitable/v1/apps/bascnRetry1/tables/tblOrders/fields":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"items": []map[string]any{
+						{"field_id": "fld_title", "field_name": "Title", "type": 1},
+					},
+				},
+			})
+		case "/open-apis/bitable/v1/apps/bascnRetry1/tables/tblOrders/records/batch_create":
+			call := createCallNum.Add(1)
+			var body struct {
+				Records []struct {
+					Fields map[string]any `json:"fields"`
+				} `json:"records"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			batchSizesMu.Lock()
+			createSizesLog = append(createSizesLog, len(body.Records))
+			batchSizesMu.Unlock()
+
+			// Fail the 2nd batch (call == 2) with transient HTTP 500 to simulate mid-writeback failure.
+			if call == 2 {
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 500, "msg": "transient feishu error"})
+				return
+			}
+			outRecs := make([]map[string]any, len(body.Records))
+			for i, rec := range body.Records {
+				n := totalCreated.Add(1)
+				outRecs[i] = map[string]any{
+					"record_id": fmt.Sprintf("rec_created_%d", n),
+					"fields":    rec.Fields,
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"records": outRecs}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockAPI.Close()
+
+	conn, err := NewConnector(Config{
+		BaseURL:         mockAPI.URL,
+		AllowCustomBase: true,
+		DataQPS:         10000,
+		MetaQPS:         10000,
+	})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	records := make([]map[string]any, 700)
+	for i := range records {
+		records[i] = map[string]any{
+			"fields": map[string]any{"Title": fmt.Sprintf("Order-%d", i)},
+		}
+	}
+
+	req := extsdk.WritebackRequest{
+		RequestID:   "req_partial_retry_700",
+		ConnectorID: "conn_retry",
+		SpaceSlug:   "trade",
+		Operation:   "batch_create",
+		ApprovalID:  "appr_retry_ok",
+		Payload: map[string]any{
+			"config": map[string]any{
+				"app_id":    "cli_retry",
+				"app_token": "bascnRetry1",
+				"table_id":  "tblOrders",
+			},
+			"records": records,
+		},
+		// Pass app_secret strictly via Vault req.Secrets (not in Payload).
+		Secrets: map[string]string{
+			"app_secret": "sec_vault_only",
+		},
+	}
+
+	// Attempt 1: Batch 1 (500) succeeds, Batch 2 (200) fails transiently.
+	resp1, err := conn.handleWriteback(context.Background(), extsdk.Principal{}, req)
+	if err != nil {
+		t.Fatalf("attempt 1 returned unexpected Go error: %v", err)
+	}
+	if resp1.Status != extsdk.WritebackStatusFailed || !resp1.Retryable {
+		t.Fatalf("expected retryable failure on attempt 1, got %+v", resp1)
+	}
+	if totalCreated.Load() != 500 {
+		t.Fatalf("expected 500 rows committed before failure, got %d", totalCreated.Load())
+	}
+
+	// Attempt 2 (retry with same RequestID): MUST skip the already-committed 500 rows and create ONLY the remaining 200!
+	resp2, err := conn.handleWriteback(context.Background(), extsdk.Principal{}, req)
+	if err != nil {
+		t.Fatalf("attempt 2 returned unexpected Go error: %v", err)
+	}
+	if resp2.Status != extsdk.WritebackStatusSucceeded {
+		t.Fatalf("expected attempt 2 to succeed, got %+v", resp2)
+	}
+	if totalCreated.Load() != 700 {
+		t.Fatalf("DUPLICATE ROWS DETECTED! expected exactly 700 total created rows across retries, got %d (batch sizes=%v)", totalCreated.Load(), createSizesLog)
+	}
+	if len(createSizesLog) != 3 || createSizesLog[0] != 500 || createSizesLog[1] != 200 || createSizesLog[2] != 200 {
+		t.Fatalf("expected batch sizes [500, 200(fail), 200(retry)], got %v", createSizesLog)
+	}
+	gotIDs, _ := resp2.Result["record_ids"].([]string)
+	if len(gotIDs) != 700 {
+		t.Fatalf("expected 700 total record_ids in recovered response, got %d", len(gotIDs))
 	}
 }

@@ -30,12 +30,151 @@ const (
 
 // MediaSinkMeta describes an attachment being streamed into FDBase VFS/BlobStore.
 type MediaSinkMeta struct {
-	SpaceSlug string
-	FileToken string
-	FieldName string
-	Filename  string
-	MimeType  string
-	ETag      string
+	SpaceSlug   string
+	FileToken   string
+	FieldName   string
+	Filename    string
+	MimeType    string
+	ETag        string
+	UploadURL   string
+	UploadToken string
+}
+
+// ErrMediaSinkUnconfigured is returned when no host VFS endpoint or per-request upload URL is configured.
+var ErrMediaSinkUnconfigured = errors.New("host VFS media sink endpoint is not configured")
+
+// HostVFSSinkConfig configures the real streaming HTTP MediaTransferSink targeting FDBase VFS.
+type HostVFSSinkConfig struct {
+	Endpoint   string
+	Token      string
+	HTTPClient *http.Client
+}
+
+// NewHostVFSMediaSink returns a real streaming MediaTransferSink that uploads attachment bytes
+// over HTTP PUT to the FDBase host VFS endpoint (e.g. /api/v1/ext/vfs-stream/{ticket} or a
+// configured host VFS upload URL) and returns the host-confirmed fdb:// VFS URI.
+// It never discards bytes or fabricates dangling URIs when the host endpoint is unconfigured.
+func NewHostVFSMediaSink(cfg HostVFSSinkConfig) MediaTransferSink {
+	hc := newVFSHTTPClient(cfg.HTTPClient)
+	defaultEndpoint := strings.TrimSpace(cfg.Endpoint)
+	defaultToken := strings.TrimSpace(cfg.Token)
+
+	return func(ctx context.Context, meta MediaSinkMeta, body io.Reader) (string, error) {
+		rawTarget := strings.TrimSpace(meta.UploadURL)
+		if rawTarget == "" {
+			rawTarget = defaultEndpoint
+		}
+		if rawTarget == "" {
+			return "", ErrMediaSinkUnconfigured
+		}
+		targetURL, err := resolveVFSUploadURL(rawTarget, meta)
+		if err != nil {
+			return "", err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, targetURL, body)
+		if err != nil {
+			return "", fmt.Errorf("build host VFS upload request: %w", err)
+		}
+		mimeType := strings.TrimSpace(meta.MimeType)
+		if mimeType == "" {
+			mimeType = "application/octet-stream"
+		}
+		req.Header.Set("Content-Type", mimeType)
+		req.Header.Set("X-FDBase-Space-Slug", strings.TrimSpace(meta.SpaceSlug))
+		req.Header.Set("X-FDBase-File-Token", strings.TrimSpace(meta.FileToken))
+		req.Header.Set("X-FDBase-Filename", sanitizeAttachmentFilename(meta.Filename))
+		if meta.FieldName != "" {
+			req.Header.Set("X-FDBase-Field-Name", strings.TrimSpace(meta.FieldName))
+		}
+		if meta.ETag != "" {
+			req.Header.Set("X-Source-ETag", strings.TrimSpace(meta.ETag))
+		}
+		tok := strings.TrimSpace(meta.UploadToken)
+		if tok == "" {
+			tok = defaultToken
+		}
+		if tok != "" {
+			req.Header.Set("X-FDBase-Plugin-Token", tok)
+		}
+
+		resp, err := hc.Do(req)
+		if err != nil {
+			return "", fmt.Errorf("host VFS upload failed: %w", err)
+		}
+		defer resp.Body.Close()
+
+		raw, readErr := readBoundedBody(resp.Body, 1<<20)
+		if readErr != nil {
+			return "", fmt.Errorf("read host VFS upload response: %w", readErr)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return "", fmt.Errorf("host VFS upload returned HTTP %d: %s", resp.StatusCode, scrubSecrets(string(raw), tok))
+		}
+
+		var parsed struct {
+			VFSURI  string `json:"vfs_uri"`
+			URI     string `json:"uri"`
+			RelPath string `json:"rel_path"`
+			FileID  string `json:"file_id"`
+			ID      string `json:"id"`
+			SHA256  string `json:"sha256"`
+		}
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			return "", fmt.Errorf("decode host VFS upload response: %w", err)
+		}
+		if u := strings.TrimSpace(parsed.VFSURI); u != "" {
+			return u, nil
+		}
+		if u := strings.TrimSpace(parsed.URI); u != "" {
+			return u, nil
+		}
+		sp := strings.TrimSpace(meta.SpaceSlug)
+		if sp == "" {
+			sp = "default"
+		}
+		if rp := strings.TrimLeft(strings.TrimSpace(parsed.RelPath), "/"); rp != "" {
+			return fmt.Sprintf("fdb://%s/vfs/file/%s", sp, rp), nil
+		}
+		if fid := strings.TrimSpace(parsed.FileID); fid != "" {
+			return fmt.Sprintf("fdb://%s/vfs/file/%s", sp, fid), nil
+		}
+		if id := strings.TrimSpace(parsed.ID); id != "" {
+			return fmt.Sprintf("fdb://%s/vfs/file/%s", sp, id), nil
+		}
+		if sum := strings.TrimSpace(parsed.SHA256); sum != "" {
+			return fmt.Sprintf("fdb://%s/vfs/file/%s", sp, sum), nil
+		}
+		return "", errors.New("host VFS upload response missing vfs_uri, rel_path, file_id, or sha256")
+	}
+}
+
+func resolveVFSUploadURL(rawEndpoint string, meta MediaSinkMeta) (string, error) {
+	cleaned, err := validateVFSUploadURL(rawEndpoint)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(cleaned)
+	if err != nil {
+		return "", err
+	}
+	// If configured as a bare host origin without a path, target the standard /api/v1/ext/vfs-stream path.
+	if u.Path == "" || u.Path == "/" {
+		u.Path = "/api/v1/ext/vfs-stream"
+	}
+	// Substitute optional path template placeholders safely.
+	if strings.Contains(u.Path, "{space}") || strings.Contains(u.Path, "{file_token}") {
+		u.Path = strings.ReplaceAll(u.Path, "{space}", url.PathEscape(strings.TrimSpace(meta.SpaceSlug)))
+		u.Path = strings.ReplaceAll(u.Path, "{file_token}", url.PathEscape(strings.TrimSpace(meta.FileToken)))
+	}
+	return u.String(), nil
+}
+
+func mediaDedupKey(spaceSlug, fileToken string) string {
+	sp := strings.TrimSpace(spaceSlug)
+	if sp == "" {
+		sp = "default"
+	}
+	return sp + "\x00" + strings.TrimSpace(fileToken)
 }
 
 // MediaTransferSink receives streamed attachment bytes and returns the persisted VFS/BlobStore URI.
@@ -191,11 +330,12 @@ func (c *Connector) downloadSingleMedia(
 		}, nil
 	}
 
-	// Check dedupe cache by file_token.
+	// Check dedupe cache scoped by (spaceSlug, file_token) to prevent cross-space URI bleed.
+	dedupKey := mediaDedupKey(spaceSlug, item.FileToken)
 	c.mediaMu.Lock()
-	cached, hasCached := c.mediaDedup[item.FileToken]
+	cached, hasCached := c.mediaDedup[dedupKey]
 	c.mediaMu.Unlock()
-	if hasCached && cached.sha256 != "" && (item.SizeBytes == 0 || cached.sizeBytes == item.SizeBytes) {
+	if hasCached && cached.sha256 != "" && cached.vfsURI != "" && (item.SizeBytes == 0 || cached.sizeBytes == item.SizeBytes) {
 		baseRes.SizeBytes = cached.sizeBytes
 		baseRes.SHA256 = cached.sha256
 		baseRes.ETag = cached.etag
@@ -205,6 +345,19 @@ func (c *Connector) downloadSingleMedia(
 		}
 		baseRes.DedupeHit = true
 		return baseRes, nil, nil
+	}
+
+	// Never discard attachment bytes or fabricate a dangling VFS URI when MediaSink is unconfigured.
+	if c.cfg.MediaSink == nil {
+		baseRes.Skipped = true
+		return baseRes, &MediaTransferWarning{
+			FieldName:   item.FieldName,
+			FileToken:   item.FileToken,
+			Name:        safeName,
+			Reason:      "media_sink_unconfigured",
+			ActualBytes: item.SizeBytes,
+			Message:     fmt.Sprintf("attachment %q skipped: host VFS media sink is not configured", safeName),
+		}, nil
 	}
 
 	dlURL := fmt.Sprintf("%s/open-apis/drive/v1/medias/%s/download", baseURL, url.PathEscape(item.FileToken))
@@ -281,76 +434,59 @@ func (c *Connector) downloadSingleMedia(
 		maxBytes: maxBytes,
 	}
 
-	var vfsURI string
-	if c.cfg.MediaSink != nil {
-		vfsURI, err = c.cfg.MediaSink(ctx, MediaSinkMeta{
-			SpaceSlug: spaceSlug,
-			FileToken: item.FileToken,
-			FieldName: item.FieldName,
-			Filename:  safeName,
-			MimeType:  mimeType,
-			ETag:      etag,
-		}, limited)
-		if err != nil {
-			if errors.Is(err, errMediaQuotaExceeded) {
-				baseRes.Skipped = true
-				baseRes.SizeBytes = limited.total
-				return baseRes, &MediaTransferWarning{
-					FieldName:   item.FieldName,
-					FileToken:   item.FileToken,
-					Name:        safeName,
-					Reason:      "quota_exceeded",
-					LimitBytes:  maxBytes,
-					ActualBytes: limited.total,
-					Message:     fmt.Sprintf("attachment %q stream exceeded per-file quota of %d bytes", safeName, maxBytes),
-				}, nil
-			}
-			return baseRes, nil, errors.New(scrubSecrets(err.Error(), secrets...))
+	uploadURL, uploadToken := mediaUploadTargetFromContext(ctx)
+	vfsURI, err := c.cfg.MediaSink(ctx, MediaSinkMeta{
+		SpaceSlug:   spaceSlug,
+		FileToken:   item.FileToken,
+		FieldName:   item.FieldName,
+		Filename:    safeName,
+		MimeType:    mimeType,
+		ETag:        etag,
+		UploadURL:   uploadURL,
+		UploadToken: uploadToken,
+	}, limited)
+	if err != nil {
+		if errors.Is(err, errMediaQuotaExceeded) {
+			baseRes.Skipped = true
+			baseRes.SizeBytes = limited.total
+			return baseRes, &MediaTransferWarning{
+				FieldName:   item.FieldName,
+				FileToken:   item.FileToken,
+				Name:        safeName,
+				Reason:      "quota_exceeded",
+				LimitBytes:  maxBytes,
+				ActualBytes: limited.total,
+				Message:     fmt.Sprintf("attachment %q stream exceeded per-file quota of %d bytes", safeName, maxBytes),
+			}, nil
 		}
-		// Drain any unread bytes if sink returned early.
-		if _, drainErr := io.Copy(io.Discard, limited); drainErr != nil {
-			if errors.Is(drainErr, errMediaQuotaExceeded) {
-				baseRes.Skipped = true
-				baseRes.SizeBytes = limited.total
-				return baseRes, &MediaTransferWarning{
-					FieldName:   item.FieldName,
-					FileToken:   item.FileToken,
-					Name:        safeName,
-					Reason:      "quota_exceeded",
-					LimitBytes:  maxBytes,
-					ActualBytes: limited.total,
-					Message:     fmt.Sprintf("attachment %q stream exceeded per-file quota of %d bytes", safeName, maxBytes),
-				}, nil
-			}
-			return baseRes, nil, errors.New(scrubSecrets(drainErr.Error(), secrets...))
+		if errors.Is(err, ErrMediaSinkUnconfigured) {
+			return baseRes, nil, ErrMediaSinkUnconfigured
 		}
-	} else {
-		if _, copyErr := io.Copy(io.Discard, limited); copyErr != nil {
-			if errors.Is(copyErr, errMediaQuotaExceeded) {
-				baseRes.Skipped = true
-				baseRes.SizeBytes = limited.total
-				return baseRes, &MediaTransferWarning{
-					FieldName:   item.FieldName,
-					FileToken:   item.FileToken,
-					Name:        safeName,
-					Reason:      "quota_exceeded",
-					LimitBytes:  maxBytes,
-					ActualBytes: limited.total,
-					Message:     fmt.Sprintf("attachment %q stream exceeded per-file quota of %d bytes", safeName, maxBytes),
-				}, nil
-			}
-			return baseRes, nil, errors.New(scrubSecrets(copyErr.Error(), secrets...))
+		return baseRes, nil, errors.New(scrubSecrets(err.Error(), secrets...))
+	}
+	// Drain any remaining bytes so SHA-256 and quota accounting are exact when the sink consumed a prefix.
+	if _, drainErr := io.Copy(io.Discard, limited); drainErr != nil {
+		if errors.Is(drainErr, errMediaQuotaExceeded) {
+			baseRes.Skipped = true
+			baseRes.SizeBytes = limited.total
+			return baseRes, &MediaTransferWarning{
+				FieldName:   item.FieldName,
+				FileToken:   item.FileToken,
+				Name:        safeName,
+				Reason:      "quota_exceeded",
+				LimitBytes:  maxBytes,
+				ActualBytes: limited.total,
+				Message:     fmt.Sprintf("attachment %q stream exceeded per-file quota of %d bytes", safeName, maxBytes),
+			}, nil
 		}
+		return baseRes, nil, errors.New(scrubSecrets(drainErr.Error(), secrets...))
 	}
 
-	sumHex := hex.EncodeToString(hasher.Sum(nil))
+	vfsURI = strings.TrimSpace(vfsURI)
 	if vfsURI == "" {
-		sp := strings.TrimSpace(spaceSlug)
-		if sp == "" {
-			sp = "default"
-		}
-		vfsURI = fmt.Sprintf("fdb://%s/vfs/file/%s", sp, sumHex[:32])
+		return baseRes, nil, errors.New("media sink returned empty vfs_uri; refusing to fabricate dangling VFS URI")
 	}
+	sumHex := hex.EncodeToString(hasher.Sum(nil))
 
 	c.mediaMu.Lock()
 	if c.mediaDedup == nil {
@@ -359,7 +495,7 @@ func (c *Connector) downloadSingleMedia(
 	if len(c.mediaDedup) >= maxMediaDedupEntries {
 		clear(c.mediaDedup)
 	}
-	c.mediaDedup[item.FileToken] = cachedMediaEntry{
+	c.mediaDedup[dedupKey] = cachedMediaEntry{
 		etag:      etag,
 		sha256:    sumHex,
 		sizeBytes: limited.total,

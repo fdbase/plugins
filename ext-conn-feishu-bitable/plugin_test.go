@@ -47,6 +47,18 @@ func TestFeishuBitable_ManifestCompliance_AndToolRegistration(t *testing.T) {
 			t.Fatalf("egressDomains[%d] = %q, want %q", i, m.Permissions.EgressDomains[i], dom)
 		}
 	}
+	hasTableWrite := false
+	for _, sc := range m.Permissions.Scopes {
+		if sc == "tables:write" {
+			t.Fatalf("manifest scopes must use singular table:write, found plural tables:write")
+		}
+		if sc == "table:write" {
+			hasTableWrite = true
+		}
+	}
+	if !hasTableWrite {
+		t.Fatalf("manifest scopes missing table:write: %v", m.Permissions.Scopes)
+	}
 
 	rawTools, rpcErr := conn.Dispatch(context.Background(), wireclient.MethodToolList, nil)
 	if rpcErr != nil {
@@ -59,6 +71,11 @@ func TestFeishuBitable_ManifestCompliance_AndToolRegistration(t *testing.T) {
 	gotNames := make(map[string]bool, len(specs))
 	for _, s := range specs {
 		gotNames[s.Name] = true
+		if s.Name == wireclient.MethodConnectorWriteback {
+			if len(s.RequiredScopes) != 1 || s.RequiredScopes[0] != "table:write" {
+				t.Fatalf("writeback tool required scopes = %v, want [table:write]", s.RequiredScopes)
+			}
+		}
 	}
 	for _, want := range []string{
 		extsdk.ToolConnectorHealthProbe,
@@ -67,6 +84,7 @@ func TestFeishuBitable_ManifestCompliance_AndToolRegistration(t *testing.T) {
 		MethodConnectorDiscoverSchema,
 		wireclient.MethodConnectorSyncBatch,
 		wireclient.MethodConnectorWriteback,
+		wireclient.MethodConnectorIngestWebhook,
 		MethodProcessCDCEvt,
 	} {
 		if !gotNames[want] {
@@ -216,10 +234,10 @@ func TestFeishuBitable_SSRF_Redirect_TokenCache_Reauth_ScrubSecrets(t *testing.T
 		}
 	}
 
-	// Token cache concurrency + 60s early refresh check.
+	// Token cache concurrency (singleflight dedupes cold refresh to 1 upstream call) + 60s early refresh check.
 	injectCode.Store(0)
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := 0; i < 16; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -231,6 +249,9 @@ func TestFeishuBitable_SSRF_Redirect_TokenCache_Reauth_ScrubSecrets(t *testing.T
 	}
 	wg.Wait()
 	initialCalls := tokenCalls.Load()
+	if initialCalls != 1 {
+		t.Fatalf("expected singleflight to coalesce 16 concurrent cold token refreshes into 1 HTTP call, got %d", initialCalls)
+	}
 
 	// At +50s (within 120-60=60s window), cache must hit without HTTP call.
 	advanceClock(50 * time.Second)
@@ -270,6 +291,15 @@ func TestFeishuBitable_RateLimit_DualBuckets_429_And_99991400(t *testing.T) {
 	}
 	if defaultConn.metaLimiter.Rate() != 8.0 {
 		t.Fatalf("expected metaLimiter 8 QPS, got %v", defaultConn.metaLimiter.Rate())
+	}
+	if defaultConn.dataLimiter.Rate()+defaultConn.dataLimiter.Burst() > 20.0 {
+		t.Fatalf("dataLimiter 1s burst ceiling exceeds 20 QPS: rate=%v burst=%v", defaultConn.dataLimiter.Rate(), defaultConn.dataLimiter.Burst())
+	}
+	if defaultConn.metaLimiter.Rate()+defaultConn.metaLimiter.Burst() > 10.0 {
+		t.Fatalf("metaLimiter 1s burst ceiling exceeds 10 QPS: rate=%v burst=%v", defaultConn.metaLimiter.Rate(), defaultConn.metaLimiter.Burst())
+	}
+	if defaultConn.globalLimiter.Rate()+defaultConn.globalLimiter.Burst() > 20.0 {
+		t.Fatalf("globalLimiter 1s burst ceiling exceeds 20 QPS: rate=%v burst=%v", defaultConn.globalLimiter.Rate(), defaultConn.globalLimiter.Burst())
 	}
 
 	// Verify 429 and Feishu code 99991400 backoff parsing of x-ogw-ratelimit-reset.
@@ -448,5 +478,94 @@ func TestFeishuBitable_ResolveACL_SyncDeltaBridge_And_ResourceHandlers(t *testin
 	rrParams, _ := json.Marshal(wireclient.ResourceResolveParams{URI: "fdb://trade/ext:ext-conn-feishu-bitable/record/rec_1"})
 	if _, rpcErr := conn.Dispatch(context.Background(), wireclient.MethodResourceResolve, rrParams); rpcErr != nil {
 		t.Fatalf("resource.resolve failed: %v", rpcErr)
+	}
+}
+
+func TestFeishuBitable_TokenEvictionAndRefreshOn99991663(t *testing.T) {
+	var tokenSeq atomic.Int32
+	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			n := tokenSeq.Add(1)
+			tok := "t-stale"
+			if n >= 2 {
+				tok = "t-fresh"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":                0,
+				"tenant_access_token": tok,
+				"expire":              7200,
+			})
+		case "/open-apis/bitable/v1/apps/bascnTok1/tables/tbl1/fields":
+			if r.Header.Get("Authorization") != "Bearer t-fresh" {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 99991663,
+					"msg":  "Invalid access token for authorization",
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"items": []map[string]any{
+						{"field_id": "fld_title", "field_name": "Title", "type": 1, "is_primary": true},
+					},
+				},
+			})
+		case "/open-apis/bitable/v1/apps/bascnTok1/tables/tbl1/records/search":
+			if r.Header.Get("Authorization") != "Bearer t-fresh" {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 99991663, "msg": "token expired"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"has_more": false,
+					"items": []map[string]any{
+						{"record_id": "rec_refreshed_1", "fields": map[string]any{"Title": "Recovered After 99991663"}},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockAPI.Close()
+
+	conn, err := NewConnector(Config{
+		BaseURL:         mockAPI.URL,
+		AllowCustomBase: true,
+		DataQPS:         1000,
+		MetaQPS:         1000,
+	})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	res, err := conn.handleSyncBatch(context.Background(), extsdk.Principal{}, extsdk.SyncBatchRequest{
+		ConnectorID: "conn_tok",
+		SpaceSlug:   "trade",
+		SourceTable: "tbl1",
+		SyncMode:    extsdk.SyncModeFullRefresh,
+		Config: map[string]any{
+			"app_id":    "cli_tok",
+			"app_token": "bascnTok1",
+			"table_id":  "tbl1",
+		},
+		Secrets: map[string]string{
+			"app_secret": "sec_tok_vault",
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected transparent 99991663 token eviction and refresh, got err=%v", err)
+	}
+	if len(res.Records) != 1 || res.Records[0].SourcePK != "rec_refreshed_1" {
+		t.Fatalf("unexpected records after 99991663 refresh: %+v", res.Records)
+	}
+	if tokenSeq.Load() != 2 {
+		t.Fatalf("expected exactly 2 token fetches (stale + refreshed), got %d", tokenSeq.Load())
 	}
 }
