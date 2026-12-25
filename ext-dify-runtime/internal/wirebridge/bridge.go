@@ -310,7 +310,9 @@ func (b *Bridge) handleToolInvoke(ctx context.Context, raw json.RawMessage) (jso
 	}
 
 	orgID := firstNonEmpty(in.OrgID, in.Principal.OrgID)
-	spaceID := firstNonEmpty(in.SpaceID, in.SpaceSlug, in.Principal.SpaceSlug)
+	// Never substitute human-readable space_slug for UUID space_id: L1 HostRPCGateway
+	// validates space_id against the signed RunToken and derives SpaceID from RunToken when empty.
+	spaceID := strings.TrimSpace(in.SpaceID)
 	userID := in.Principal.UserID
 
 	accessType := "tool"
@@ -401,7 +403,7 @@ func (b *Bridge) handleToolOptions(ctx context.Context, raw json.RawMessage) (js
 	res, err := b.cfg.Pool.Invoke(ctx, spec.DifyPluginID, runner.InvocationRequest{
 		RunToken:    in.RunToken,
 		OrgID:       firstNonEmpty(in.OrgID, in.Principal.OrgID),
-		SpaceID:     firstNonEmpty(in.SpaceID, in.Principal.SpaceSlug),
+		SpaceID:     strings.TrimSpace(in.SpaceID),
 		UserID:      in.Principal.UserID,
 		AccessType:  "dynamic_parameter",
 		Action:      "fetch_parameter_options",
