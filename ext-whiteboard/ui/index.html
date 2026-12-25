@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>双模协作白板 · FDBase Whiteboard</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="wb-shell">
+    <header class="wb-header">
+      <div class="wb-header-group">
+        <h1 class="wb-brand">协作白板</h1>
+        <div class="wb-seg" role="tablist" aria-label="白板模式切换">
+          <button type="button" class="wb-seg-btn is-active" data-mode="excalidraw" role="tab" aria-selected="true">自由草图 .excalidraw</button>
+          <button type="button" class="wb-seg-btn" data-mode="spatial" role="tab" aria-selected="false">空间画布 .fdbboard.json</button>
+        </div>
+        <span id="wb-conn-badge" class="wb-badge">离线示例</span>
+      </div>
+      <div class="wb-header-group">
+        <button type="button" id="btn-style-toggle" class="wb-btn" title="切换手绘感与工整矢量风">风格: 手绘感</button>
+        <button type="button" id="btn-mermaid-open" class="wb-btn wb-btn-accent">Mermaid 转图元</button>
+        <button type="button" id="btn-add-spatial" class="wb-btn wb-btn-accent is-hidden">+ 添加卡片/分组</button>
+        <button type="button" id="btn-export-svg" class="wb-btn">导出 .svg</button>
+        <button type="button" id="btn-export-json" class="wb-btn">导出 JSON</button>
+        <button type="button" id="btn-theme-toggle" class="wb-btn" title="切换浅色/深色主题">浅色</button>
+      </div>
+    </header>
+
+    <div class="wb-toolbar-row">
+      <div id="toolbar-excalidraw" class="wb-tools" role="toolbar" aria-label="自由草图工具栏">
+        <button type="button" class="wb-tool is-active" data-tool="select">选择</button>
+        <button type="button" class="wb-tool" data-tool="pan">平移</button>
+        <span class="wb-divider" aria-hidden="true"></span>
+        <button type="button" class="wb-tool" data-tool="rectangle">矩形</button>
+        <button type="button" class="wb-tool" data-tool="diamond">菱形</button>
+        <button type="button" class="wb-tool" data-tool="ellipse">椭圆</button>
+        <button type="button" class="wb-tool" data-tool="arrow">箭头</button>
+        <button type="button" class="wb-tool" data-tool="line">直线</button>
+        <button type="button" class="wb-tool" data-tool="freedraw">画笔</button>
+        <button type="button" class="wb-tool" data-tool="text">文本</button>
+        <button type="button" class="wb-tool" data-tool="frame">分组 Frame</button>
+        <span class="wb-divider" aria-hidden="true"></span>
+        <button type="button" id="btn-undo" class="wb-tool">撤销</button>
+        <button type="button" id="btn-redo" class="wb-tool">重做</button>
+        <button type="button" id="btn-clear" class="wb-tool wb-tool-danger">清空</button>
+      </div>
+
+      <div id="toolbar-spatial" class="wb-tools is-hidden" role="toolbar" aria-label="空间画布工具栏">
+        <button type="button" class="wb-tool is-active" data-sp-tool="select">拖拽卡片</button>
+        <button type="button" class="wb-tool" data-sp-tool="connect">拖拽连线</button>
+        <button type="button" class="wb-tool" data-sp-tool="pan">平移画布</button>
+        <span class="wb-divider" aria-hidden="true"></span>
+        <button type="button" id="btn-sp-reset" class="wb-tool">重置示例</button>
+      </div>
+
+      <div class="wb-zoom-controls">
+        <button type="button" id="btn-zoom-out" class="wb-btn wb-btn-sm" aria-label="缩小">-</button>
+        <button type="button" id="btn-zoom-reset" class="wb-btn wb-btn-sm">100%</button>
+        <button type="button" id="btn-zoom-in" class="wb-btn wb-btn-sm" aria-label="放大">+</button>
+      </div>
+    </div>
+
+    <div id="wb-toast" class="wb-toast is-hidden" role="status" aria-live="polite"></div>
+
+    <main id="wb-stage" class="wb-stage" tabindex="0" aria-label="双模协作白板画布">
+      <svg id="wb-svg" class="wb-canvas-svg" xmlns="http://www.w3.org/2000/svg"></svg>
+      <div id="wb-spatial-layer" class="wb-spatial-layer is-hidden"></div>
+    </main>
+
+    <footer class="wb-footer">
+      <span id="wb-status-text">就绪 · 滚轮缩放 · 空格拖拽平移</span>
+      <span id="wb-counts-text">0 图元</span>
+    </footer>
+  </div>
+
+  <!-- Mermaid -> Excalidraw Modal -->
+  <dialog id="dlg-mermaid" class="wb-dialog">
+    <form id="form-mermaid" class="wb-form" method="dialog">
+      <div class="wb-dialog-head">
+        <h2>Mermaid 一键转可编辑图元</h2>
+        <button type="button" class="wb-icon-btn" data-close="dlg-mermaid" aria-label="关闭">×</button>
+      </div>
+      <label class="wb-field">
+        <span>输入 Mermaid flowchart / graph（支持 TD/LR、节点形状与 subgraph）</span>
+        <textarea id="input-mermaid" rows="9" spellcheck="false"></textarea>
+      </label>
+      <div class="wb-dialog-foot">
+        <button type="button" class="wb-btn" data-close="dlg-mermaid">取消</button>
+        <button type="submit" class="wb-btn wb-btn-primary">生成到白板</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Spatial Add Card / Frame Modal -->
+  <dialog id="dlg-spatial" class="wb-dialog">
+    <form id="form-spatial" class="wb-form" method="dialog">
+      <div class="wb-dialog-head">
+        <h2>添加空间卡片或分组 Frame</h2>
+        <button type="button" class="wb-icon-btn" data-close="dlg-spatial" aria-label="关闭">×</button>
+      </div>
+      <label class="wb-field">
+        <span>类型</span>
+        <select id="sp-kind">
+          <option value="doc_ref">文档引用 (doc_ref · fdb://)</option>
+          <option value="table_ref">多维表引用 (table_ref · fdb://)</option>
+          <option value="slide_ref">演示文稿引用 (slide_ref · fdb://)</option>
+          <option value="entity">本体实体 (entity · fdb://)</option>
+          <option value="note">空间便签 (note)</option>
+          <option value="frame">分组区域 (Frame)</option>
+        </select>
+      </label>
+      <label class="wb-field">
+        <span>标题</span>
+        <input id="sp-title" type="text" required placeholder="例如：Q4 需求评审文档">
+      </label>
+      <label class="wb-field">
+        <span>摘要内容（可选）</span>
+        <input id="sp-content" type="text" placeholder="核心要点或上下文摘要">
+      </label>
+      <label class="wb-field">
+        <span>fdb:// 资源 URI（引用卡片必填）</span>
+        <input id="sp-uri" type="text" placeholder="fdb://product/vfs/file/docs/spec.fdbdoc.md#block:blk_01">
+      </label>
+      <div class="wb-dialog-foot">
+        <button type="button" class="wb-btn" data-close="dlg-spatial">取消</button>
+        <button type="submit" class="wb-btn wb-btn-primary">添加到画布</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

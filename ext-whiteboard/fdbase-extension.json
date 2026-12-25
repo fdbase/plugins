@@ -1,0 +1,212 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-whiteboard",
+  "slug": "ext-whiteboard",
+  "version": "0.1.0",
+  "name": {
+    "en": "Dual-Mode Collaborative Whiteboard",
+    "zh-CN": "双模协作白板"
+  },
+  "description": {
+    "en": "Pure Apache-2.0 offline dual-mode whiteboard: Excalidraw-compatible freehand sketch (.excalidraw) with Mermaid-to-Excalidraw layout plus spatial knowledge canvas (.fdbboard.json) with fdb:// resource cards, safe vector SVG export, and L1 Tone IR mobile fallback.",
+    "zh-CN": "纯 Apache-2.0 离线双模协作白板：同时支持自由草图（.excalidraw，含 Mermaid 一键转可编辑图元）与空间知识画布（.fdbboard.json，支持 Frame 分组与 fdb:// 资源引用卡片）、安全矢量 SVG 快照导出与移动端 L1 Tone IR 零 WebView 原生降级。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "unix_socket",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "default_mode": {
+        "type": "string",
+        "enum": [
+          "excalidraw",
+          "spatial"
+        ],
+        "default": "excalidraw",
+        "title": "Default Canvas Mode",
+        "description": "Default mode when creating a new whiteboard: excalidraw (freehand sketch) or spatial (knowledge canvas)."
+      },
+      "default_roughness": {
+        "type": "integer",
+        "default": 1,
+        "minimum": 0,
+        "maximum": 2,
+        "title": "Default Sketch Roughness",
+        "description": "0 renders crisp architectural vector lines; 1 renders hand-drawn Excalidraw feel."
+      },
+      "max_elements": {
+        "type": "integer",
+        "default": 2000,
+        "minimum": 50,
+        "maximum": 10000,
+        "title": "Maximum Canvas Elements",
+        "description": "Safety upper bound on elements or nodes accepted per whiteboard document."
+      },
+      "svg_padding": {
+        "type": "integer",
+        "default": 32,
+        "minimum": 0,
+        "maximum": 256,
+        "title": "SVG Export Padding (px)",
+        "description": "Outer viewport padding applied when rendering vector SVG snapshots."
+      }
+    }
+  },
+  "provides": [
+    "cap.whiteboard.canvas/v1",
+    "http.invoke",
+    "http.assets",
+    "fdb.tool.provider",
+    "tool.whiteboard.create_board",
+    "tool.whiteboard.from_mermaid",
+    "tool.whiteboard.upsert_nodes",
+    "tool.whiteboard.export_svg",
+    "tool.whiteboard.render_tone_ir"
+  ],
+  "tools": [
+    {
+      "name": "whiteboard.create_board",
+      "title": "Create Whiteboard",
+      "description": "Create and validate a new dual-mode whiteboard (.excalidraw freehand sketch or .fdbboard.json spatial knowledge canvas).",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "whiteboard.from_mermaid",
+      "title": "Mermaid to Excalidraw",
+      "description": "Parse Mermaid flowchart/graph diagrams (TD/LR/RL/BT, node shapes, edge labels, and subgraphs) into auto-laid-out editable .excalidraw elements.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "whiteboard.upsert_nodes",
+      "title": "Upsert Spatial Canvas Nodes",
+      "description": "Insert or update frames, positioned nodes (note, doc_ref, table_ref, slide_ref, entity with fdb:// URIs), and directed edges on a .fdbboard.json spatial canvas.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "whiteboard.export_svg",
+      "title": "Export Vector SVG Snapshot",
+      "description": "Render an .excalidraw or .fdbboard.json whiteboard into an XSS-safe, offline-friendly vector SVG snapshot using system CJK sans-serif fonts.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "whiteboard.render_tone_ir",
+      "title": "Render Mobile L1 Tone IR",
+      "description": "Compile a whiteboard's KPI summary, frame anchors (#frame:<id>), and fdb:// resource references into FDBase canonical tone.blocks/v1 for zero-WebView mobile rendering.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    }
+  ],
+  "declaredScopes": [
+    "space:read",
+    "space:write"
+  ],
+  "permissions": {
+    "requiredRole": "viewer",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": []
+  },
+  "uiSlots": [
+    {
+      "id": "whiteboard-preview-tab",
+      "slot": "space.previewTab",
+      "title": {
+        "en": "Whiteboard Canvas",
+        "zh-CN": "白板画布"
+      },
+      "icon": "pen-tool",
+      "uri_pattern": "fdb://*/vfs/file/*",
+      "entry": "/apps/ext-whiteboard/index.html",
+      "order": 20,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "tone_ir",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-whiteboard/mobile-view",
+        "api_base": "/api/v1/ext/routes/ext-whiteboard",
+        "static_base": "/apps/ext-whiteboard",
+        "file_match": {
+          "extensions": [
+            ".excalidraw",
+            ".fdbboard.json"
+          ],
+          "max_bytes": 10485760
+        }
+      }
+    },
+    {
+      "id": "whiteboard-nav",
+      "slot": "nav.workspace",
+      "title": {
+        "en": "Whiteboard",
+        "zh-CN": "协作白板"
+      },
+      "icon": "pen-tool",
+      "path": "/apps/ext-whiteboard",
+      "order": 38,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "id": "whiteboard-workspace",
+      "slot": "view.route",
+      "title": {
+        "en": "Dual-Mode Whiteboard",
+        "zh-CN": "双模协作白板"
+      },
+      "icon": "pen-tool",
+      "path": "/apps/ext-whiteboard",
+      "entry": "/apps/ext-whiteboard/index.html",
+      "order": 38,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "tone_ir",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-whiteboard/mobile-view",
+        "api_base": "/api/v1/ext/routes/ext-whiteboard",
+        "static_base": "/apps/ext-whiteboard"
+      }
+    }
+  ]
+}
