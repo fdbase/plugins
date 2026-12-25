@@ -1,4 +1,4 @@
-package main
+package channelkit
 
 import (
 	"bufio"
@@ -27,13 +27,11 @@ import (
 )
 
 const (
-	defaultPingInterval       = 25 * time.Second
-	defaultWriteTimeout       = 5 * time.Second
-	defaultRPCTimeout         = 15 * time.Second
-	defaultInitialBackoff     = 500 * time.Millisecond
-	defaultMaxBackoff         = 30 * time.Second
-	defaultReadLimitBytes     = 16 << 20 // 16 MiB (aligned with server wire.DefaultMaxFrameBytes)
-	defaultWebhookMaxBody     = 4 << 20  // 4 MiB max inbound webhook HTTP body
+	DefaultPingInterval       = 25 * time.Second
+	DefaultRPCTimeout         = 15 * time.Second
+	DefaultInitialBackoff     = 500 * time.Millisecond
+	DefaultMaxBackoff         = 30 * time.Second
+	defaultWebhookMaxBody     = 4 << 20 // 4 MiB max inbound webhook HTTP body
 	defaultUDSReadTimeout     = 10 * time.Second
 	defaultUDSInlineThreshold = 128 * 1024
 	defaultSendQueueSize      = 128
@@ -46,31 +44,35 @@ const (
 	wsClosePluginBanned websocket.StatusCode = 4403
 )
 
-// ErrNotConnected is returned when channel.inbound is called while Reverse WS is offline.
-var ErrNotConnected = errors.New("reverse websocket session is not connected")
+// ErrNotConnected is returned when channel.inbound is called while Reverse WS/UDS is offline.
+var ErrNotConnected = errors.New("ext/wire v2 session is not connected")
 
-// RuntimeConfig configures the channel plugin runtime (Reverse WS or UDS, wire v2 or legacy).
+// ErrInvalidOutbound is returned when an outbound request fails validation.
+var ErrInvalidOutbound = errors.New("invalid outbound request")
+
+// RuntimeConfig configures a standalone single-channel ext/wire v2 plugin runtime.
 type RuntimeConfig struct {
-	ServerURL      string
-	UDSSocket      string // Optional Unix Domain Socket path for local ext/wire v2 transport.
-	Protocol       string // "" or "auto" (default), "wire_v2" (fdbase.wire/v2), "legacy" (channel.*)
-	Token          string
-	AuthMode       string // "" or "both" (default), "header" (X-FDBase-Plugin-Token), "bearer" (Authorization: Bearer)
-	Adapter        string
-	Slug           string
+	Version               string
+	Manifest              *extsdk.ManifestV2
+	Adapter               ProviderAdapter
+	Endpoint              string // Reverse WS endpoint or control-plane base URL (resolves to /api/v1/ext/wire/ws).
+	UDSSocket             string // Optional Unix Domain Socket path for local ext/wire v2 transport.
+	Token                 string
+	AuthMode              string // "" or "both" (default), "header" (X-FDBase-Plugin-Token), "bearer" (Authorization: Bearer)
+	Slug                  string
 	WebhookListen         string
 	WebhookSecret         string
 	AllowInsecureWebhooks bool  // Explicit dev opt-in to accept webhooks when neither Mode B nor adapter secret is configured.
 	MaxWebhookBodyBytes   int64 // Optional override for max inbound webhook HTTP body bytes (defaults to 4 MiB).
-	AdapterConfigs        map[string]map[string]any
-	DryRun         bool
-	PingInterval   time.Duration
-	WriteTimeout   time.Duration
-	RPCTimeout     time.Duration
-	InitialBackoff time.Duration
-	MaxBackoff     time.Duration
-	HTTPClient     *http.Client
-	Logger         *slog.Logger
+	AdapterConfig         map[string]any
+	DryRun                bool
+	PingInterval          time.Duration
+	WriteTimeout          time.Duration
+	RPCTimeout            time.Duration
+	InitialBackoff        time.Duration
+	MaxBackoff            time.Duration
+	HTTPClient            *http.Client
+	Logger                *slog.Logger
 }
 
 type inFlightEntry struct {
@@ -154,7 +156,7 @@ func (s *wsSession) readFrame(ctx context.Context) ([]byte, error) {
 			return nil, err
 		}
 		size := binary.BigEndian.Uint32(hdr[:])
-		if size == 0 || size > defaultReadLimitBytes {
+		if size == 0 || size > DefaultReadLimitBytes {
 			return nil, fmt.Errorf("invalid uds frame size %d", size)
 		}
 
@@ -244,9 +246,6 @@ func (s *wsSession) close(code websocket.StatusCode, reason string) {
 			return
 		}
 
-		// Bound the RFC 6455 close handshake via the underlying net.Conn deadline so
-		// coder/websocket's internal 5s waitCloseHandshake() can never stall shutdown,
-		// then guarantee immediate teardown with CloseNow().
 		if s.rawConn != nil {
 			_ = s.rawConn.SetDeadline(time.Now().Add(150 * time.Millisecond))
 			_ = s.conn.Close(code, reason)
@@ -359,17 +358,17 @@ func (s *wsSession) call(ctx context.Context, method string, params any) (json.R
 	}
 }
 
-// PluginRuntime manages the out-of-process Reverse WebSocket connection, JSON-RPC 2.0
-// multiplexing, automatic exponential-backoff reconnection, heartbeat pings, and optional
-// external IM webhook ingress HTTP server.
-type PluginRuntime struct {
+// Runtime manages one standalone IM channel sidecar over ext/wire v2 (Reverse WS or UDS),
+// handling `plugin.register`, `plugin.health`, `rpc.cancel`, `channel.outbound`, `channel.update`,
+// `channel.inbound`, optional background ingress, and hardened Mode B + provider-native webhooks.
+type Runtime struct {
 	cfg          RuntimeConfig
+	version      string
 	slug         string
+	manifest     *extsdk.ManifestV2
 	wsEndpoint   string
 	udsSocket    string
-	useWireV2    bool
-	adapters     map[string]ProviderAdapter
-	adapterOrder []string
+	adapter      ProviderAdapter
 	adapterCaps  map[string][]string
 	capabilities []string
 	httpClient   *http.Client
@@ -392,117 +391,95 @@ type PluginRuntime struct {
 	readyCh chan struct{}
 }
 
-// NewPluginRuntime validates cfg and initializes the requested official IM adapter(s).
-func NewPluginRuntime(cfg RuntimeConfig) (*PluginRuntime, error) {
+// NewRuntime validates cfg and initializes a standalone single-provider ext/wire v2 channel runtime.
+func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
+	if cfg.Adapter == nil {
+		return nil, errors.New("channelkit: provider adapter is required")
+	}
 	udsSocket := strings.TrimSpace(cfg.UDSSocket)
-	if udsSocket == "" && strings.TrimSpace(cfg.ServerURL) == "" {
-		return nil, errors.New("--server-url (or FDBASE_SERVER_URL) or --uds-socket is required")
-	}
-	adapterSpec := normalizeAdapterKey(cfg.Adapter)
-	if adapterSpec == "" {
-		return nil, errors.New("--adapter (or FDBASE_PLUGIN_ADAPTER) is required")
+	if udsSocket == "" && strings.TrimSpace(cfg.Endpoint) == "" {
+		return nil, errors.New("--endpoint (or --server-url / FDBASE_WIRE_URL) or --socket is required")
 	}
 
-	var keys []string
-	if adapterSpec == "all" {
-		keys = append(keys, allAdapterKeys...)
-	} else {
-		keys = []string{adapterSpec}
+	adpCfg := make(map[string]any, len(cfg.AdapterConfig)+1)
+	for k, v := range cfg.AdapterConfig {
+		adpCfg[k] = v
 	}
-
-	adapters := make(map[string]ProviderAdapter, len(keys))
-	adapterCaps := make(map[string][]string, len(keys))
-	capSet := make(map[string]bool)
-	for _, key := range keys {
-		adp, err := newProviderAdapter(key)
-		if err != nil {
-			return nil, err
-		}
-		adpCfg := make(map[string]any)
-		if cfg.AdapterConfigs != nil {
-			for k, v := range cfg.AdapterConfigs[key] {
-				adpCfg[k] = v
-			}
-			for k, v := range cfg.AdapterConfigs[adp.Driver()] {
-				adpCfg[k] = v
-			}
-			for k, v := range cfg.AdapterConfigs[adp.Slug()] {
-				adpCfg[k] = v
-			}
-		}
-		if cfg.DryRun {
-			adpCfg["dry_run"] = true
-		}
-		if err := adp.Init(adpCfg); err != nil {
-			return nil, fmt.Errorf("init adapter %q: %w", key, err)
-		}
-		adapters[adp.AdapterKey()] = adp
-		adpCaps := append([]string(nil), adp.Capabilities()...)
-		adapterCaps[adp.AdapterKey()] = adpCaps
-		for _, c := range adpCaps {
-			capSet[c] = true
-		}
+	if cfg.DryRun {
+		adpCfg["dry_run"] = true
+	}
+	if err := cfg.Adapter.Init(adpCfg); err != nil {
+		return nil, fmt.Errorf("init adapter %q: %w", cfg.Adapter.AdapterKey(), err)
 	}
 
 	slug := strings.TrimSpace(cfg.Slug)
+	if slug == "" && cfg.Manifest != nil {
+		slug = strings.TrimSpace(cfg.Manifest.Slug)
+	}
 	if slug == "" {
-		if len(keys) == 1 {
-			slug = adapters[keys[0]].Slug()
-		} else {
-			slug = "channel-all"
-		}
+		slug = cfg.Adapter.Slug()
 	}
 
-	protoMode := strings.ToLower(strings.TrimSpace(cfg.Protocol))
-	useWireV2 := protoMode == "wire_v2" || protoMode == "v2" || udsSocket != "" ||
-		strings.Contains(strings.ToLower(cfg.ServerURL), "/api/v1/ext/wire/ws")
+	ver := strings.TrimSpace(cfg.Version)
+	if ver == "" && cfg.Manifest != nil {
+		ver = strings.TrimSpace(cfg.Manifest.Version)
+	}
+	if ver == "" {
+		ver = "0.10.0"
+	}
 
 	var wsEndpoint string
 	if udsSocket == "" {
 		var err error
-		wsEndpoint, err = buildWSEndpointForMode(cfg.ServerURL, slug, useWireV2)
+		wsEndpoint, err = BuildWSEndpoint(cfg.Endpoint, slug)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	caps := make([]string, 0, len(capSet))
-	for c := range capSet {
-		caps = append(caps, c)
+	adpCaps := append([]string(nil), cfg.Adapter.Capabilities()...)
+	sort.Strings(adpCaps)
+	adapterCaps := map[string][]string{
+		cfg.Adapter.AdapterKey(): adpCaps,
 	}
-	sort.Strings(caps)
 
 	if cfg.PingInterval <= 0 {
-		cfg.PingInterval = defaultPingInterval
+		cfg.PingInterval = DefaultPingInterval
 	}
 	if cfg.WriteTimeout <= 0 {
-		cfg.WriteTimeout = defaultWriteTimeout
+		cfg.WriteTimeout = DefaultWriteTimeout
 	}
 	if cfg.RPCTimeout <= 0 {
-		cfg.RPCTimeout = defaultRPCTimeout
+		cfg.RPCTimeout = DefaultRPCTimeout
 	}
 	if cfg.InitialBackoff <= 0 {
-		cfg.InitialBackoff = defaultInitialBackoff
+		cfg.InitialBackoff = DefaultInitialBackoff
 	}
 	if cfg.MaxBackoff <= 0 {
-		cfg.MaxBackoff = defaultMaxBackoff
+		cfg.MaxBackoff = DefaultMaxBackoff
 	}
-	httpClient := ensureSafeHTTPClient(cfg.HTTPClient)
+	httpClient := EnsureSafeHTTPClient(cfg.HTTPClient)
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 
-	return &PluginRuntime{
+	var manifestCopy *extsdk.ManifestV2
+	if cfg.Manifest != nil {
+		cp := *cfg.Manifest
+		manifestCopy = &cp
+	}
+
+	return &Runtime{
 		cfg:          cfg,
+		version:      ver,
 		slug:         slug,
+		manifest:     manifestCopy,
 		wsEndpoint:   wsEndpoint,
 		udsSocket:    udsSocket,
-		useWireV2:    useWireV2,
-		adapters:     adapters,
-		adapterOrder: keys,
+		adapter:      cfg.Adapter,
 		adapterCaps:  adapterCaps,
-		capabilities: caps,
+		capabilities: adpCaps,
 		httpClient:   httpClient,
 		logger:       logger,
 		startedAt:    time.Now().UTC(),
@@ -511,15 +488,13 @@ func NewPluginRuntime(cfg RuntimeConfig) (*PluginRuntime, error) {
 	}, nil
 }
 
-func buildWSEndpoint(serverURL, slug string) (string, error) {
-	return buildWSEndpointForMode(serverURL, slug, false)
-}
-
-func buildWSEndpointForMode(serverURL, slug string, wireV2 bool) (string, error) {
-	raw := strings.TrimSpace(serverURL)
+// BuildWSEndpoint resolves a base server URL or explicit ext/wire v2 endpoint to
+// ws(s)://<host>/api/v1/ext/wire/ws?slug=<slug>. Legacy /api/v1/ext/channels/* endpoints are rejected.
+func BuildWSEndpoint(rawEndpoint, slug string) (string, error) {
+	raw := strings.TrimSpace(rawEndpoint)
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
-		return "", fmt.Errorf("invalid server URL %q", serverURL)
+		return "", fmt.Errorf("invalid wire endpoint URL %q", rawEndpoint)
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "http":
@@ -528,30 +503,41 @@ func buildWSEndpointForMode(serverURL, slug string, wireV2 bool) (string, error)
 		u.Scheme = "wss"
 	case "ws", "wss":
 	default:
-		return "", fmt.Errorf("unsupported server URL scheme %q", u.Scheme)
+		return "", fmt.Errorf("unsupported wire endpoint scheme %q", u.Scheme)
 	}
 	cleanPath := strings.TrimRight(u.Path, "/")
-	if !strings.HasSuffix(cleanPath, "/ws") {
-		if wireV2 {
-			u.Path = cleanPath + "/api/v1/ext/wire/ws"
-			q := u.Query()
-			if q.Get("slug") == "" {
-				q.Set("slug", slug)
-			}
-			u.RawQuery = q.Encode()
-		} else {
-			u.Path = cleanPath + "/api/v1/ext/channels/" + url.PathEscape(slug) + "/ws"
-		}
+	if strings.Contains(strings.ToLower(cleanPath), "/api/v1/ext/channels/") {
+		return "", fmt.Errorf("legacy channel ws endpoint %q is no longer supported; use /api/v1/ext/wire/ws", SanitizeURLForError(rawEndpoint))
 	}
+	if !strings.HasSuffix(cleanPath, "/ws") {
+		u.Path = cleanPath + "/api/v1/ext/wire/ws"
+	}
+	q := u.Query()
+	if q.Get("slug") == "" && strings.TrimSpace(slug) != "" {
+		q.Set("slug", slug)
+	}
+	u.RawQuery = q.Encode()
 	return u.String(), nil
 }
 
 // Slug returns the plugin slug registered on the control plane.
-func (r *PluginRuntime) Slug() string { return r.slug }
+func (r *Runtime) Slug() string { return r.slug }
 
-// ManifestV2 builds the canonical fdbase.ext/v2 manifest sent in `plugin.register`
-// so live Cordis-bound wire v2 Hubs accept and mount this channel plugin cleanly.
-func (r *PluginRuntime) ManifestV2(transportName string) *extsdk.ManifestV2 {
+// Version returns the runtime semantic version string.
+func (r *Runtime) Version() string { return r.version }
+
+// WSEndpoint returns the resolved ext/wire v2 Reverse WebSocket URL.
+func (r *Runtime) WSEndpoint() string { return r.wsEndpoint }
+
+// WebhookAddr returns the actual bound HTTP address when --webhook-listen is enabled.
+func (r *Runtime) WebhookAddr() string {
+	r.webhookMu.Lock()
+	defer r.webhookMu.Unlock()
+	return r.webhookAddr
+}
+
+// ManifestV2 builds the canonical fdbase.ext/v2 manifest sent in `plugin.register`.
+func (r *Runtime) ManifestV2(transportName string) *extsdk.ManifestV2 {
 	tr := extsdk.TransportReverseWS
 	ep := r.wsEndpoint
 	if transportName == string(extsdk.TransportUnixSocket) || r.udsSocket != "" {
@@ -561,73 +547,69 @@ func (r *PluginRuntime) ManifestV2(transportName string) *extsdk.ManifestV2 {
 			ep = "unix://" + ep
 		}
 	}
-	ver := strings.TrimSpace(Version)
-	if ver == "" {
-		ver = "0.9.0"
-	}
-	provides := []string{"ext.channel." + r.slug}
-	for _, adp := range r.adapterOrder {
-		tok := "ext.channel.adapter." + adp
-		if tok != provides[0] {
-			provides = append(provides, tok)
+
+	var m extsdk.ManifestV2
+	if r.manifest != nil {
+		m = *r.manifest
+	} else {
+		m = extsdk.ManifestV2{
+			SchemaVersion: extsdk.SchemaVersionV2,
+			ID:            "fdbase." + r.slug,
+			Slug:          r.slug,
+			Version:       r.version,
+			Name: map[string]string{
+				"en":    "FDBase Channel Plugin (" + r.slug + ")",
+				"zh-CN": "FDBase 渠道插件 (" + r.slug + ")",
+			},
+			License: "Apache-2.0",
+			Provides: []string{
+				"cap.channel.driver/v1",
+				"ext.channel." + r.slug,
+				"ext.channel.adapter." + r.adapter.AdapterKey(),
+			},
+			Permissions: extsdk.Permissions{
+				RequiredRole: extsdk.RoleMember,
+			},
 		}
 	}
-	m := &extsdk.ManifestV2{
-		SchemaVersion: extsdk.SchemaVersionV2,
-		ID:            "fdbase." + r.slug,
-		Slug:          r.slug,
-		Version:       ver,
-		Name: map[string]string{
-			"en":    "FDBase Channel Plugin (" + r.slug + ")",
-			"zh-CN": "FDBase 渠道插件 (" + r.slug + ")",
-		},
-		License: "Apache-2.0",
-		Runtime: extsdk.RuntimeSpec{
-			Tier:        extsdk.TierSidecar,
-			Transport:   tr,
-			Endpoint:    ep,
-			Healthcheck: "/healthz",
-		},
-		Provides: provides,
-		Permissions: extsdk.Permissions{
-			RequiredRole: extsdk.RoleMember,
-		},
+	m.SchemaVersion = extsdk.SchemaVersionV2
+	m.Slug = r.slug
+	if strings.TrimSpace(r.version) != "" {
+		m.Version = r.version
+	}
+	m.Runtime.Tier = extsdk.TierSidecar
+	m.Runtime.Transport = tr
+	if ep != "" {
+		m.Runtime.Endpoint = ep
+	}
+	if strings.TrimSpace(m.Runtime.Healthcheck) == "" {
+		m.Runtime.Healthcheck = "/healthz"
 	}
 	if m.Validate() != nil {
 		// Ensure non-semver dev build strings (e.g. "dev") never break runtime mounting.
-		m.Version = "0.9.0"
+		m.Version = "0.10.0"
 	}
-	return m
-}
-
-// WSEndpoint returns the resolved Reverse WebSocket URL.
-func (r *PluginRuntime) WSEndpoint() string { return r.wsEndpoint }
-
-// WebhookAddr returns the actual bound HTTP address when --webhook-listen is enabled.
-func (r *PluginRuntime) WebhookAddr() string {
-	r.webhookMu.Lock()
-	defer r.webhookMu.Unlock()
-	return r.webhookAddr
+	return &m
 }
 
 // Health returns a point-in-time HealthResult snapshot.
-func (r *PluginRuntime) Health() HealthResult {
+func (r *Runtime) Health() HealthResult {
 	r.sessMu.RLock()
 	connected := r.session != nil
 	r.sessMu.RUnlock()
 	return HealthResult{
 		OK:        true,
 		Slug:      r.slug,
-		Version:   Version,
-		Adapters:  append([]string(nil), r.adapterOrder...),
+		Version:   r.version,
+		Adapters:  []string{r.adapter.AdapterKey()},
 		Connected: connected,
 		UptimeMS:  time.Since(r.startedAt).Milliseconds(),
 		PingCount: r.pingCount.Load(),
 	}
 }
 
-// WaitConnected blocks until the plugin completes channel.register on an active session or ctx expires.
-func (r *PluginRuntime) WaitConnected(ctx context.Context) error {
+// WaitConnected blocks until the plugin completes plugin.register on an active session or ctx expires.
+func (r *Runtime) WaitConnected(ctx context.Context) error {
 	for {
 		r.sessMu.RLock()
 		connected := r.session != nil
@@ -647,10 +629,10 @@ func (r *PluginRuntime) WaitConnected(ctx context.Context) error {
 	}
 }
 
-// Run starts the optional webhook HTTP server, any adapter-native background ingress
-// (e.g. Slack Socket Mode when app_token is configured), and maintains the Reverse WS session
-// with exponential-backoff reconnection until ctx is cancelled or the server closes with a terminal code.
-func (r *PluginRuntime) Run(ctx context.Context) error {
+// Run starts the optional webhook HTTP server, optional adapter background ingress,
+// and maintains the ext/wire v2 session with exponential-backoff reconnection until ctx is cancelled
+// or the server closes with a terminal status code (4401 / 4403).
+func (r *Runtime) Run(ctx context.Context) error {
 	if strings.TrimSpace(r.cfg.WebhookListen) != "" {
 		if err := r.startWebhookServer(r.cfg.WebhookListen); err != nil {
 			return fmt.Errorf("start webhook server: %w", err)
@@ -664,13 +646,8 @@ func (r *PluginRuntime) Run(ctx context.Context) error {
 		ingressCancel()
 		ingressWG.Wait()
 	}()
-	for _, key := range r.adapterOrder {
-		adp := r.adapters[key]
-		runner, ok := adp.(BackgroundIngressRunner)
-		if !ok || !runner.HasBackgroundIngress() {
-			continue
-		}
-		adpKey := key
+	if runner, ok := r.adapter.(BackgroundIngressRunner); ok && runner.HasBackgroundIngress() {
+		adpKey := r.adapter.AdapterKey()
 		ingressWG.Add(1)
 		go func() {
 			defer ingressWG.Done()
@@ -699,7 +676,7 @@ func (r *PluginRuntime) Run(ctx context.Context) error {
 			backoff = r.cfg.InitialBackoff
 		}
 		if err != nil {
-			r.logger.Warn("reverse ws session ended; scheduling reconnect",
+			r.logger.Warn("ext/wire v2 session ended; scheduling reconnect",
 				"slug", r.slug, "backoff", backoff.String(), "err", err)
 		}
 
@@ -718,7 +695,7 @@ func (r *PluginRuntime) Run(ctx context.Context) error {
 	}
 }
 
-func (r *PluginRuntime) runSession(ctx context.Context) (registered bool, terminal bool, err error) {
+func (r *Runtime) runSession(ctx context.Context) (registered bool, terminal bool, err error) {
 	var (
 		sess          *wsSession
 		transportName = string(extsdk.TransportReverseWS)
@@ -777,9 +754,9 @@ func (r *PluginRuntime) runSession(ctx context.Context) (registered bool, termin
 		})
 		dialCancel()
 		if dErr != nil {
-			return false, false, fmt.Errorf("dial %s: %w", sanitizeURLForError(r.wsEndpoint), sanitizeHTTPError(dErr, r.cfg.Token))
+			return false, false, fmt.Errorf("dial %s: %w", SanitizeURLForError(r.wsEndpoint), SanitizeHTTPError(dErr, r.cfg.Token))
 		}
-		conn.SetReadLimit(defaultReadLimitBytes)
+		conn.SetReadLimit(DefaultReadLimitBytes)
 
 		rawConnMu.Lock()
 		dialedRawConn := rawConn
@@ -833,7 +810,7 @@ func (r *PluginRuntime) runSession(ctx context.Context) (registered bool, termin
 			if uErr := json.Unmarshal(data, &frame); uErr != nil {
 				_ = sess.tryEnqueue(RPCFrame{
 					JSONRPC: JSONRPCVersion,
-					Error:   &RPCError{Code: rpcCodeParseError, Message: "parse error: " + uErr.Error()},
+					Error:   &RPCError{Code: RPCCodeParseError, Message: "parse error: " + uErr.Error()},
 				})
 				continue
 			}
@@ -841,52 +818,38 @@ func (r *PluginRuntime) runSession(ctx context.Context) (registered bool, termin
 		}
 	}()
 
-	// Handshake: `plugin.register` in wire v2 mode, or `channel.register` in legacy/auto mode
-	// (with automatic fallback if a legacy host rejects `plugin.register` with -32601).
+	// Canonical ext/wire v2 handshake: plugin.register ONLY (zero legacy channel.register fallback).
 	regParams := RegisterParams{
 		PluginSlug:          r.slug,
-		Slug:                r.slug,
-		Version:             Version,
+		Version:             r.version,
 		Transport:           transportName,
 		Capabilities:        r.capabilities,
-		Adapters:            append([]string(nil), r.adapterOrder...),
+		Adapters:            []string{r.adapter.AdapterKey()},
 		AdapterCapabilities: r.adapterCaps,
 		Manifest:            r.ManifestV2(transportName),
-		Metadata:            map[string]string{"adapters": strings.Join(r.adapterOrder, ",")},
-	}
-
-	activeWireV2 := r.useWireV2
-	regMethod := MethodChannelRegister
-	if activeWireV2 {
-		regMethod = MethodPluginRegister
+		Metadata: map[string]string{
+			"driver":   r.adapter.Driver(),
+			"adapters": r.adapter.AdapterKey(),
+		},
 	}
 
 	regCtx, regCancel := context.WithTimeout(sessCtx, r.cfg.RPCTimeout)
-	_, regErr := sess.call(regCtx, regMethod, regParams)
+	_, regErr := sess.call(regCtx, MethodPluginRegister, regParams)
 	regCancel()
-	if regErr != nil && activeWireV2 && r.udsSocket == "" {
-		var rpcErr *RPCError
-		if errors.As(regErr, &rpcErr) && rpcErr.Code == rpcCodeMethodNotFound {
-			activeWireV2 = false
-			fbCtx, fbCancel := context.WithTimeout(sessCtx, r.cfg.RPCTimeout)
-			_, regErr = sess.call(fbCtx, MethodChannelRegister, regParams)
-			fbCancel()
-		}
-	}
 	if regErr != nil {
 		sessCancel()
-		sess.close(websocket.StatusInternalError, regMethod+" failed")
+		sess.close(websocket.StatusInternalError, MethodPluginRegister+" failed")
 		wg.Wait()
-		return false, false, fmt.Errorf("%s failed: %w", regMethod, regErr)
+		return false, false, fmt.Errorf("%s failed: %w", MethodPluginRegister, regErr)
 	}
 
 	registered = true
 	r.setActiveSession(sess)
 	defer r.clearActiveSession(sess)
 	r.logger.Info("channel plugin registered",
-		"slug", r.slug, "version", Version, "wire_v2", activeWireV2, "transport", transportName, "adapters", r.adapterOrder)
+		"slug", r.slug, "version", r.version, "transport", transportName, "adapter", r.adapter.AdapterKey())
 
-	// Heartbeat goroutine: `plugin.health` in wire v2 mode, `channel.ping` in legacy mode.
+	// Canonical ext/wire v2 heartbeat goroutine: plugin.health ONLY (zero legacy channel.ping).
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -900,43 +863,24 @@ func (r *PluginRuntime) runSession(ctx context.Context) (registered bool, termin
 				return
 			case <-ticker.C:
 				pctx, pcancel := context.WithTimeout(sessCtx, r.cfg.RPCTimeout)
-				if activeWireV2 {
-					healthy := true
-					resRaw, pErr := sess.call(pctx, MethodPluginHealth, PluginHealthReport{
-						PluginSlug: r.slug,
-						Healthy:    &healthy,
-						State:      "ready",
-						Details:    map[string]string{"adapters": strings.Join(r.adapterOrder, ",")},
-					})
-					pcancel()
-					if pErr != nil {
-						r.logger.Warn("plugin.health heartbeat failed; recycling session", "slug", r.slug, "err", pErr)
-						sessCancel()
-						return
-					}
-					var ack struct {
-						OK bool `json:"ok"`
-					}
-					if err := json.Unmarshal(resRaw, &ack); err != nil || !ack.OK {
-						r.logger.Warn("invalid plugin.health ack; recycling session", "slug", r.slug)
-						sessCancel()
-						return
-					}
-					r.pingCount.Add(1)
-					continue
-				}
-
-				ts := time.Now().UTC().Unix()
-				resRaw, pErr := sess.call(pctx, MethodChannelPing, PingParams{TS: ts})
+				healthy := true
+				resRaw, pErr := sess.call(pctx, MethodPluginHealth, PluginHealthReport{
+					PluginSlug: r.slug,
+					Healthy:    &healthy,
+					State:      "ready",
+					Details:    map[string]string{"adapter": r.adapter.AdapterKey(), "driver": r.adapter.Driver()},
+				})
 				pcancel()
 				if pErr != nil {
-					r.logger.Warn("channel.ping failed; recycling session", "slug", r.slug, "err", pErr)
+					r.logger.Warn("plugin.health heartbeat failed; recycling session", "slug", r.slug, "err", pErr)
 					sessCancel()
 					return
 				}
-				var pong PongResult
-				if err := json.Unmarshal(resRaw, &pong); err != nil || !pong.Pong {
-					r.logger.Warn("invalid channel.ping pong response; recycling session", "slug", r.slug)
+				var ack struct {
+					OK bool `json:"ok"`
+				}
+				if err := json.Unmarshal(resRaw, &ack); err != nil || !ack.OK {
+					r.logger.Warn("invalid plugin.health ack; recycling session", "slug", r.slug)
 					sessCancel()
 					return
 				}
@@ -970,7 +914,7 @@ func (r *PluginRuntime) runSession(ctx context.Context) (registered bool, termin
 	return registered, false, readErr
 }
 
-func (r *PluginRuntime) setActiveSession(sess *wsSession) {
+func (r *Runtime) setActiveSession(sess *wsSession) {
 	r.sessMu.Lock()
 	r.session = sess
 	r.sessMu.Unlock()
@@ -984,7 +928,7 @@ func (r *PluginRuntime) setActiveSession(sess *wsSession) {
 	r.readyMu.Unlock()
 }
 
-func (r *PluginRuntime) clearActiveSession(sess *wsSession) {
+func (r *Runtime) clearActiveSession(sess *wsSession) {
 	r.sessMu.Lock()
 	if r.session == sess {
 		r.session = nil
@@ -1000,11 +944,11 @@ func (r *PluginRuntime) clearActiveSession(sess *wsSession) {
 	r.readyMu.Unlock()
 }
 
-func (r *PluginRuntime) handleFrame(ctx context.Context, sess *wsSession, wg *sync.WaitGroup, frame RPCFrame) {
+func (r *Runtime) handleFrame(ctx context.Context, sess *wsSession, wg *sync.WaitGroup, frame RPCFrame) {
 	hasMethod := strings.TrimSpace(frame.Method) != ""
 	hasID := len(frame.ID) > 0 && strings.TrimSpace(string(frame.ID)) != "null"
 
-	// Response to plugin-initiated JSON-RPC request (register / ping / inbound).
+	// Response to plugin-initiated JSON-RPC request (register / health / inbound).
 	if !hasMethod && hasID {
 		key := canonicalRPCID(frame.ID)
 		sess.pendingMu.Lock()
@@ -1049,7 +993,7 @@ func (r *PluginRuntime) handleFrame(ctx context.Context, sess *wsSession, wg *sy
 			_ = sess.tryEnqueue(RPCFrame{
 				JSONRPC: JSONRPCVersion,
 				ID:      frame.ID,
-				Error:   &RPCError{Code: rpcCodeInternalError, Message: "too many concurrent requests"},
+				Error:   &RPCError{Code: RPCCodeInternalError, Message: "too many concurrent requests"},
 			})
 		}
 		return
@@ -1068,7 +1012,7 @@ func (r *PluginRuntime) handleFrame(ctx context.Context, sess *wsSession, wg *sy
 			_ = sess.tryEnqueue(RPCFrame{
 				JSONRPC: JSONRPCVersion,
 				ID:      frame.ID,
-				Error:   &RPCError{Code: rpcCodeInvalidRequest, Message: fmt.Sprintf("duplicate in-flight request id %s", strings.TrimSpace(string(frame.ID)))},
+				Error:   &RPCError{Code: RPCCodeInvalidRequest, Message: fmt.Sprintf("duplicate in-flight request id %s", strings.TrimSpace(string(frame.ID)))},
 			})
 			return
 		}
@@ -1078,7 +1022,6 @@ func (r *PluginRuntime) handleFrame(ctx context.Context, sess *wsSession, wg *sy
 		sess.inFlightMu.Unlock()
 	}
 
-	// Control-plane -> plugin JSON-RPC request tracked in session WaitGroup.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -1100,48 +1043,44 @@ func (r *PluginRuntime) handleFrame(ctx context.Context, sess *wsSession, wg *sy
 		var rpcErr *RPCError
 
 		if frame.JSONRPC != JSONRPCVersion {
-			rpcErr = &RPCError{Code: rpcCodeInvalidRequest, Message: fmt.Sprintf("invalid jsonrpc version %q", frame.JSONRPC)}
+			rpcErr = &RPCError{Code: RPCCodeInvalidRequest, Message: fmt.Sprintf("invalid jsonrpc version %q", frame.JSONRPC)}
 		} else {
 			switch frame.Method {
-			case MethodChannelHealth:
-				h := r.Health()
-				h.Connected = true
-				result = h
-
 			case MethodPluginHealth:
 				h := r.Health()
 				result = extsdk.HealthStatus{
 					Healthy:   h.OK,
 					State:     "ready",
-					Message:   "channel plugin ready",
+					Message:   r.slug + " sidecar ready",
 					CheckedAt: time.Now().UTC(),
 					Details: map[string]string{
-						"slug":     h.Slug,
-						"version":  h.Version,
-						"adapters": strings.Join(h.Adapters, ","),
+						"slug":    h.Slug,
+						"version": h.Version,
+						"adapter": r.adapter.AdapterKey(),
+						"driver":  r.adapter.Driver(),
 					},
 				}
 
 			case MethodChannelOutbound, MethodChannelUpdate:
 				var params OutboundParams
 				if err := json.Unmarshal(frame.Params, &params); err != nil {
-					rpcErr = &RPCError{Code: rpcCodeInvalidParams, Message: "invalid " + frame.Method + " params: " + err.Error()}
+					rpcErr = &RPCError{Code: RPCCodeInvalidParams, Message: "invalid " + frame.Method + " params: " + err.Error()}
 				} else {
 					if frame.Method == MethodChannelUpdate {
 						params.Update = true
-						if resolveUpdateMessageID(params) == "" {
-							rpcErr = &RPCError{Code: rpcCodeInvalidParams, Message: "channel.update requires update_message_id, external_message_id, or reply_to"}
+						if ResolveUpdateMessageID(params) == "" {
+							rpcErr = &RPCError{Code: RPCCodeInvalidParams, Message: "channel.update requires update_message_id, external_message_id, or reply_to"}
 							break
 						}
 					}
-					res, err := r.dispatchOutbound(reqCtx, params)
+					res, err := r.DispatchOutbound(reqCtx, params)
 					if err != nil {
-						code := rpcCodeInternalError
+						code := RPCCodeInternalError
 						switch {
-						case errors.Is(err, errInvalidOutbound):
-							code = rpcCodeInvalidParams
+						case errors.Is(err, ErrInvalidOutbound):
+							code = RPCCodeInvalidParams
 						case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-							code = rpcCodeCanceled
+							code = RPCCodeCanceled
 						}
 						rpcErr = &RPCError{Code: code, Message: err.Error()}
 					} else {
@@ -1150,7 +1089,7 @@ func (r *PluginRuntime) handleFrame(ctx context.Context, sess *wsSession, wg *sy
 				}
 
 			default:
-				rpcErr = &RPCError{Code: rpcCodeMethodNotFound, Message: fmt.Sprintf("method %q not found", frame.Method)}
+				rpcErr = &RPCError{Code: RPCCodeMethodNotFound, Message: fmt.Sprintf("method %q not found", frame.Method)}
 			}
 		}
 
@@ -1165,7 +1104,7 @@ func (r *PluginRuntime) handleFrame(ctx context.Context, sess *wsSession, wg *sy
 		if rpcErr == nil {
 			b, err := json.Marshal(result)
 			if err != nil {
-				resp.Error = &RPCError{Code: rpcCodeInternalError, Message: err.Error()}
+				resp.Error = &RPCError{Code: RPCCodeInternalError, Message: err.Error()}
 			} else {
 				resp.Result = b
 			}
@@ -1174,62 +1113,20 @@ func (r *PluginRuntime) handleFrame(ctx context.Context, sess *wsSession, wg *sy
 	}()
 }
 
-var errInvalidOutbound = errors.New("invalid outbound request")
-
-func (r *PluginRuntime) resolveAdapter(hint string) (ProviderAdapter, error) {
-	if len(r.adapters) == 1 {
-		trimmed := strings.TrimSpace(hint)
-		if trimmed == "" {
-			return r.adapters[r.adapterOrder[0]], nil
-		}
-		// In single-adapter mode, channel_id may be a control-plane DB UUID or channel slug.
-		if adp, ok := r.matchAdapterHint(trimmed); ok {
-			return adp, nil
-		}
-		return r.adapters[r.adapterOrder[0]], nil
-	}
-
-	if adp, ok := r.matchAdapterHint(hint); ok {
-		return adp, nil
-	}
-	return nil, fmt.Errorf("%w: unable to route channel_id %q among adapters [%s]",
-		errInvalidOutbound, hint, strings.Join(r.adapterOrder, ", "))
-}
-
-func (r *PluginRuntime) matchAdapterHint(hint string) (ProviderAdapter, bool) {
-	h := strings.TrimSpace(hint)
-	if h == "" {
-		return nil, false
-	}
-	if adp, ok := r.adapters[normalizeAdapterKey(h)]; ok {
-		return adp, true
-	}
-	if idx := strings.IndexAny(h, ":/"); idx > 0 {
-		if adp, ok := r.adapters[normalizeAdapterKey(h[:idx])]; ok {
-			return adp, true
-		}
-	}
-	return nil, false
-}
-
-func (r *PluginRuntime) dispatchOutbound(ctx context.Context, params OutboundParams) (*OutboundResult, error) {
+// DispatchOutbound validates params and dispatches outbound delivery to this plugin's single provider adapter.
+func (r *Runtime) DispatchOutbound(ctx context.Context, params OutboundParams) (*OutboundResult, error) {
 	if params.Card != nil {
 		if err := params.Card.Validate(); err != nil {
-			return nil, fmt.Errorf("%w: %v", errInvalidOutbound, err)
+			return nil, fmt.Errorf("%w: %v", ErrInvalidOutbound, err)
 		}
 	} else if strings.TrimSpace(params.Text) == "" {
-		return nil, fmt.Errorf("%w: either card or text is required", errInvalidOutbound)
+		return nil, fmt.Errorf("%w: either card or text is required", ErrInvalidOutbound)
 	}
-
-	adp, err := r.resolveAdapter(params.ChannelID)
-	if err != nil {
-		return nil, err
-	}
-	return adp.Send(ctx, r.httpClient, params)
+	return r.adapter.Send(ctx, r.httpClient, params)
 }
 
-// SendInbound pushes a normalized inbound message/event to control plane over Reverse WS.
-func (r *PluginRuntime) SendInbound(ctx context.Context, params InboundParams) (json.RawMessage, error) {
+// SendInbound pushes a normalized inbound message/event to control plane over ext/wire v2.
+func (r *Runtime) SendInbound(ctx context.Context, params InboundParams) (json.RawMessage, error) {
 	r.sessMu.RLock()
 	sess := r.session
 	r.sessMu.RUnlock()
@@ -1241,13 +1138,11 @@ func (r *PluginRuntime) SendInbound(ctx context.Context, params InboundParams) (
 	return sess.call(callCtx, MethodChannelInbound, params)
 }
 
-func (r *PluginRuntime) emitBackgroundInbound(ctx context.Context, params InboundParams) error {
+func (r *Runtime) emitBackgroundInbound(ctx context.Context, params InboundParams) error {
 	_, err := r.SendInbound(ctx, params)
 	if !errors.Is(err, ErrNotConnected) {
 		return err
 	}
-	// Briefly wait for Reverse WS reconnect before retrying once so Socket Mode events
-	// arriving during a transient reconnect are delivered cleanly.
 	waitCtx, cancel := context.WithTimeout(ctx, min(r.cfg.RPCTimeout, 3*time.Second))
 	defer cancel()
 	if wErr := r.WaitConnected(waitCtx); wErr != nil {
@@ -1257,7 +1152,8 @@ func (r *PluginRuntime) emitBackgroundInbound(ctx context.Context, params Inboun
 	return err
 }
 
-func (r *PluginRuntime) startWebhookServer(addr string) error {
+// WebhookHandler exposes the HTTP webhook and /healthz handler for direct testing or serving.
+func (r *Runtime) WebhookHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		h := r.Health()
@@ -1266,13 +1162,16 @@ func (r *PluginRuntime) startWebhookServer(addr string) error {
 	})
 	mux.HandleFunc("/webhook", r.handleWebhookHTTP)
 	mux.HandleFunc("/webhook/", r.handleWebhookHTTP)
+	return mux
+}
 
+func (r *Runtime) startWebhookServer(addr string) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
 	srv := &http.Server{
-		Handler:           mux,
+		Handler:           r.WebhookHandler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -1293,7 +1192,7 @@ func (r *PluginRuntime) startWebhookServer(addr string) error {
 	return nil
 }
 
-func (r *PluginRuntime) stopWebhookServer() {
+func (r *Runtime) stopWebhookServer() {
 	r.webhookMu.Lock()
 	srv := r.webhookSrv
 	r.webhookSrv = nil
@@ -1308,7 +1207,7 @@ func (r *PluginRuntime) stopWebhookServer() {
 	}
 }
 
-func (r *PluginRuntime) reserveDeliveryID(id string, now time.Time) bool {
+func (r *Runtime) reserveDeliveryID(id string, now time.Time) bool {
 	if id == "" {
 		return true
 	}
@@ -1318,7 +1217,6 @@ func (r *PluginRuntime) reserveDeliveryID(id string, now time.Time) bool {
 	if r.dedupSeen == nil {
 		r.dedupSeen = make(map[string]time.Time)
 	}
-	// Evict expired entries from the front of the insertion queue.
 	head := 0
 	for head < len(r.dedupOrder) {
 		oldest := r.dedupOrder[head]
@@ -1339,7 +1237,6 @@ func (r *PluginRuntime) reserveDeliveryID(id string, now time.Time) bool {
 	if exp, exists := r.dedupSeen[id]; exists && now.Before(exp) {
 		return false
 	}
-	// Enforce hard entry cap.
 	evicted := 0
 	for len(r.dedupSeen) >= defaultDedupMaxEntries && evicted < len(r.dedupOrder) {
 		oldest := r.dedupOrder[evicted]
@@ -1357,7 +1254,7 @@ func (r *PluginRuntime) reserveDeliveryID(id string, now time.Time) bool {
 	return true
 }
 
-func (r *PluginRuntime) releaseDeliveryID(id string) {
+func (r *Runtime) releaseDeliveryID(id string) {
 	if id == "" {
 		return
 	}
@@ -1366,33 +1263,26 @@ func (r *PluginRuntime) releaseDeliveryID(id string) {
 	r.dedupMu.Unlock()
 }
 
-func (r *PluginRuntime) maxWebhookBodyBytes() int64 {
+func (r *Runtime) maxWebhookBodyBytes() int64 {
 	if r.cfg.MaxWebhookBodyBytes > 0 {
 		return r.cfg.MaxWebhookBodyBytes
 	}
 	return defaultWebhookMaxBody
 }
 
-func (r *PluginRuntime) handleWebhookHTTP(w http.ResponseWriter, req *http.Request) {
+func (r *Runtime) handleWebhookHTTP(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	hint := strings.TrimPrefix(req.URL.Path, "/webhook")
-	hint = strings.Trim(hint, "/")
-	if hint == "" {
-		hint = req.Header.Get("X-FDBase-Adapter")
-	}
 
 	// Handle provider HTTP GET webhook verification handshakes (e.g. Meta WhatsApp Cloud hub.verify_token).
 	if req.Method == http.MethodGet {
-		if adp, err := r.resolveAdapter(hint); err == nil {
-			if ch, ok := adp.(WebhookChallengeHandler); ok {
-				if status, contentType, respBody, handled := ch.VerifyChallenge(req); handled {
-					if contentType != "" {
-						w.Header().Set("Content-Type", contentType)
-					}
-					w.WriteHeader(status)
-					_, _ = w.Write(respBody)
-					return
+		if ch, ok := r.adapter.(WebhookChallengeHandler); ok {
+			if status, contentType, respBody, handled := ch.VerifyChallenge(req); handled {
+				if contentType != "" {
+					w.Header().Set("Content-Type", contentType)
 				}
+				w.WriteHeader(status)
+				_, _ = w.Write(respBody)
+				return
 			}
 		}
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1434,16 +1324,9 @@ func (r *PluginRuntime) handleWebhookHTTP(w http.ResponseWriter, req *http.Reque
 		modeBVerified = true
 	}
 
-	adp, err := r.resolveAdapter(hint)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	// Fail closed when neither Mode B secret nor adapter-native webhook secret is configured
-	// (prevents --adapter all from accepting unauthenticated webhooks for unconfigured providers).
-	if !modeBVerified && !adp.HasWebhookSecret() && !r.cfg.AllowInsecureWebhooks {
-		http.Error(w, "unauthorized webhook: no webhook secret configured for adapter "+adp.AdapterKey(), http.StatusUnauthorized)
+	// Fail closed when neither Mode B secret nor adapter-native webhook secret is configured.
+	if !modeBVerified && !r.adapter.HasWebhookSecret() && !r.cfg.AllowInsecureWebhooks {
+		http.Error(w, "unauthorized webhook: no webhook secret configured for adapter "+r.adapter.AdapterKey(), http.StatusUnauthorized)
 		return
 	}
 
@@ -1463,17 +1346,17 @@ func (r *PluginRuntime) handleWebhookHTTP(w http.ResponseWriter, req *http.Reque
 	}
 
 	var inbounds []InboundParams
-	if bp, ok := adp.(BatchWebhookParser); ok {
+	if bp, ok := r.adapter.(BatchWebhookParser); ok {
 		inbounds, err = bp.ParseWebhookBatch(flatHeaders, body)
 	} else {
 		var single *InboundParams
-		single, err = adp.ParseWebhook(flatHeaders, body)
+		single, err = r.adapter.ParseWebhook(flatHeaders, body)
 		if err == nil && single != nil {
 			inbounds = []InboundParams{*single}
 		}
 	}
 	if err != nil {
-		var challenge *webhookChallengeError
+		var challenge *WebhookChallengeError
 		if errors.As(err, &challenge) {
 			if challenge.ContentType != "" {
 				w.Header().Set("Content-Type", challenge.ContentType)
@@ -1483,14 +1366,13 @@ func (r *PluginRuntime) handleWebhookHTTP(w http.ResponseWriter, req *http.Reque
 			return
 		}
 		status := http.StatusBadRequest
-		if errors.Is(err, errUnauthorizedWebhook) {
+		if errors.Is(err, ErrUnauthorizedWebhook) {
 			status = http.StatusUnauthorized
 		}
 		http.Error(w, "invalid webhook payload: "+err.Error(), status)
 		return
 	}
 
-	// Deduplicate verified deliveries carrying X-FDBase-Delivery-Id using a bounded TTL cache.
 	deliveryID := strings.TrimSpace(req.Header.Get(HeaderFDBaseDeliveryID))
 	if deliveryID != "" && !r.reserveDeliveryID(deliveryID, time.Now().UTC()) {
 		w.Header().Set("Content-Type", "application/json")

@@ -304,12 +304,7 @@ for target in "${TARGET_LIST[@]}"; do
     mkdir -p "${stage}/sidecar/bin"
 
     case "${slug}" in
-      channel-slack|channel-telegram|channel-dingtalk|channel-wechat-clawbot|channel-discord|channel-whatsapp-cloud|channel-teams)
-        bin_path="$(build_binary_once "./cmd/fdbase-channel-plugin" "fdbase-channel-plugin" "${os}" "${arch}" "${plugin_version}")"
-        cp "${bin_path}" "${stage}/sidecar/bin/fdbase-channel-plugin"
-        stage_manifest "${REPO_ROOT}/${slug}/fdbase-extension.json" "${stage}/fdbase-extension.json" "${plugin_version}"
-        ;;
-      channel-feishu|channel-wecom|channel-email|ext-conn-feishu-docs|ext-conn-feishu-drive|ext-conn-feishu-bitable|ext-conn-gdrive|ext-conn-notion|ext-conn-confluence|ext-conn-m365|ext-office-preview|ext-office-tools|ext-office-wopi|ext-office-wps|ext-office-yozo|ext-pm|ext-conn-github|ext-conn-linear|ext-conn-jira|ext-conn-feishu-project|ext-external-portal|ext-matrix-extractor|ext-ambient-capture|ext-atomic-handover|ext-ceo-cockpit|ext-scenario-sandbox|ext-approval-flow|ext-ai-exam-bench|ext-ai-ledger|ext-erp-sync|ext-tencent-meeting|ext-webhook-ingest|ext-slides|ext-doc|ext-whiteboard|ext-sheet)
+      channel-slack|channel-telegram|channel-dingtalk|channel-wechat-clawbot|channel-discord|channel-whatsapp-cloud|channel-teams|channel-feishu|channel-wecom|channel-email|ext-conn-feishu-docs|ext-conn-feishu-drive|ext-conn-feishu-bitable|ext-conn-gdrive|ext-conn-notion|ext-conn-confluence|ext-conn-m365|ext-office-preview|ext-office-tools|ext-office-wopi|ext-office-wps|ext-office-yozo|ext-pm|ext-conn-github|ext-conn-linear|ext-conn-jira|ext-conn-feishu-project|ext-external-portal|ext-matrix-extractor|ext-ambient-capture|ext-atomic-handover|ext-ceo-cockpit|ext-scenario-sandbox|ext-approval-flow|ext-ai-exam-bench|ext-ai-ledger|ext-erp-sync|ext-tencent-meeting|ext-webhook-ingest|ext-slides|ext-doc|ext-whiteboard|ext-sheet)
         bin_path="$(build_binary_once "./${slug}" "${slug}" "${os}" "${arch}" "${plugin_version}")"
         cp "${bin_path}" "${stage}/sidecar/bin/${slug}"
         stage_manifest "${REPO_ROOT}/${slug}/fdbase-extension.json" "${stage}/fdbase-extension.json" "${plugin_version}"

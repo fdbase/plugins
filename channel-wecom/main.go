@@ -17,7 +17,7 @@ var Version = "0.9.0"
 func main() {
 	var (
 		transport      = flag.String("transport", "reverse_ws", "wire v2 transport: reverse_ws | unix_socket | streamable_http")
-		endpoint       = flag.String("endpoint", "ws://127.0.0.1:8080/api/v1/ext/channels/channel-wecom/ws", "host Reverse WS or Streamable HTTP endpoint")
+		endpoint       = flag.String("endpoint", "ws://127.0.0.1:8080/api/v1/ext/wire/ws", "host Reverse WS or Streamable HTTP endpoint")
 		sockPath       = flag.String("socket", "", "host Unix Domain Socket path")
 		token          = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
 		webhookListen  = flag.String("webhook-listen", os.Getenv("FDBASE_WEBHOOK_LISTEN"), "optional HTTP listen address for WeCom callbacks & /healthz")

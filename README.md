@@ -94,7 +94,13 @@ Every plugin folder follows the same layout so FDBase and the website store can 
 
 - **Standalone `.fdbpkg` packages** (per OS/Arch: `linux-amd64`, `linux-arm64`, `darwin-arm64`, `<= 50 MiB`): Built by `scripts/package-tier2.sh`. Each archive includes the plugin binary, `fdbase-extension.json`, `icon.svg`, `README.md`, `README.zh-CN.md`, `LICENSE`, optional `migrations/` SQL files and compose/manifest assets, and `checksums.json`. Works without Docker.
 - **Container images (GHCR)**: Multi-arch (`linux/amd64`, `linux/arm64`) non-root (`UID 10002`) images:
-  - `ghcr.io/fdbase/channel-plugin:<version>`
+  - `ghcr.io/fdbase/channel-slack:<version>`
+  - `ghcr.io/fdbase/channel-telegram:<version>`
+  - `ghcr.io/fdbase/channel-dingtalk:<version>`
+  - `ghcr.io/fdbase/channel-wechat-clawbot:<version>`
+  - `ghcr.io/fdbase/channel-discord:<version>`
+  - `ghcr.io/fdbase/channel-whatsapp-cloud:<version>`
+  - `ghcr.io/fdbase/channel-teams:<version>`
   - `ghcr.io/fdbase/channel-feishu:<version>`
   - `ghcr.io/fdbase/channel-wecom:<version>`
   - `ghcr.io/fdbase/channel-email:<version>`
