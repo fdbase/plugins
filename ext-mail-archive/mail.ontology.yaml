@@ -1,0 +1,179 @@
+schemaVersion: fdbase.ontology/v1
+namespace: mail
+description: Unified FDBase Enterprise Mail Archive ontology powered by ext-mail-archive (wire_provider) with fail-closed single-store multi-ACL OSP/PSP policies, public-channel isolation, and HITL-governed outbound reply actions.
+
+interfaces:
+  - id: communication_record
+    displayName:
+      en: Communication Record
+      zh-CN: 统一沟通记录
+    properties:
+      - title
+      - occurred_at
+      - participants
+      - summary
+      - customer_id
+      - visibility_scope
+
+objectTypes:
+  - id: email_thread
+    displayName:
+      en: Email Thread
+      zh-CN: 邮件对话线程
+    implements:
+      - communication_record
+    interfaceMappings:
+      communication_record:
+        title: normalized_subject
+        occurred_at: last_sent_at
+        participants: participants_public
+        summary: summary_zh
+        customer_id: primary_customer_id
+        visibility_scope: visibility_scope
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-mail-archive
+      resourceType: thread
+    primaryKey: id
+    titleProperty: normalized_subject
+    properties:
+      - { key: id, displayName: { en: Thread ID, zh-CN: 线程 ID }, type: text, required: true, unique: true }
+      - { key: normalized_subject, displayName: { en: Subject, zh-CN: 业务主题 }, type: text, required: true }
+      - { key: visibility_scope, displayName: { en: Visibility Scope, zh-CN: 可见范围 }, type: single_select, enumValues: ["private_participants", "space_shared", "vault_isolated"], required: true, default: "private_participants" }
+      - { key: shared_space_id, displayName: { en: Shared Space ID, zh-CN: 共享空间 ID }, type: text, indexed: true }
+      - { key: authorized_reader_ids, displayName: { en: Authorized Reader IDs, zh-CN: 已授权读取主体列表 }, type: json }
+      - { key: participants_public, displayName: { en: Participants, zh-CN: 公开参与者 }, type: json }
+      - { key: external_domains, displayName: { en: Customer Domains, zh-CN: 客户企业域名 }, type: json }
+      - { key: first_sent_at, displayName: { en: First Activity, zh-CN: 首次往来时间 }, type: datetime, required: true }
+      - { key: last_sent_at, displayName: { en: Last Activity, zh-CN: 最近往来时间 }, type: datetime, required: true, indexed: true }
+      - { key: message_count, displayName: { en: Message Count, zh-CN: 邮件封数 }, type: integer, default: 1 }
+      - { key: open_commitment_cnt, displayName: { en: Open Commitments, zh-CN: 未闭环承诺数 }, type: integer, default: 0 }
+      - { key: has_attachments, displayName: { en: Has Attachments, zh-CN: 含附件 }, type: boolean, default: false }
+      - { key: primary_customer_id, displayName: { en: Customer ID, zh-CN: 关联客户 }, type: text, indexed: true }
+      - { key: primary_deal_id, displayName: { en: Deal ID, zh-CN: 关联商机 }, type: text, indexed: true }
+      - { key: primary_order_id, displayName: { en: Order ID, zh-CN: 关联订单 }, type: text, indexed: true }
+      - { key: intent, displayName: { en: Business Intent, zh-CN: 业务意图 }, type: text, default: "general" }
+      - { key: sentiment, displayName: { en: Sentiment, zh-CN: 客户情绪 }, type: single_select, enumValues: ["negative", "neutral", "positive"], default: "neutral" }
+      - { key: summary_zh, displayName: { en: Summary, zh-CN: 往来摘要 }, type: text }
+    policies:
+      rowFilter: "(principal.role == 'channel_public' && object.visibility_scope == 'space_shared' && object.shared_space_id == principal.attrs.public_space_id) || (principal.role != 'channel_public' && principal.user_id in object.authorized_reader_ids)"
+
+  - id: email_message
+    displayName:
+      en: Email Message
+      zh-CN: 单封归档邮件
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-mail-archive
+      resourceType: message
+    primaryKey: id
+    titleProperty: subject
+    properties:
+      - { key: id, displayName: { en: Message ID, zh-CN: 邮件 ID }, type: text, required: true, unique: true }
+      - { key: thread_id, displayName: { en: Thread ID, zh-CN: 所属线程 }, type: text, required: true, indexed: true }
+      - { key: visibility_scope, displayName: { en: Visibility Scope, zh-CN: 可见范围 }, type: single_select, enumValues: ["private_participants", "space_shared", "vault_isolated"], required: true, default: "private_participants" }
+      - { key: shared_space_id, displayName: { en: Shared Space ID, zh-CN: 共享空间 ID }, type: text, indexed: true }
+      - { key: authorized_reader_ids, displayName: { en: Authorized Reader IDs, zh-CN: 已授权读取主体列表 }, type: json }
+      - { key: sender_user_id, displayName: { en: Sender User ID, zh-CN: 内部发件人 ID }, type: text, indexed: true }
+      - { key: rfc_message_id, displayName: { en: RFC Message-ID, zh-CN: 邮件唯一编号 }, type: text, indexed: true }
+      - { key: direction, displayName: { en: Direction, zh-CN: 收发方向 }, type: single_select, enumValues: ["inbound", "outbound", "internal"], required: true, default: "inbound" }
+      - { key: from_address, displayName: { en: From, zh-CN: 发件人邮箱 }, type: text, required: true, indexed: true }
+      - { key: from_name, displayName: { en: From Name, zh-CN: 发件人名称 }, type: text }
+      - { key: to_addresses, displayName: { en: To, zh-CN: 收件人 }, type: json }
+      - { key: cc_addresses, displayName: { en: Cc, zh-CN: 抄送人 }, type: json }
+      - { key: bcc_emails, displayName: { en: Bcc, zh-CN: 密送人 }, type: json, sensitivity: restricted }
+      - { key: subject, displayName: { en: Subject, zh-CN: 主题 }, type: text, required: true }
+      - { key: clean_body_text, displayName: { en: Net Body, zh-CN: 增量净正文 }, type: text }
+      - { key: sent_at, displayName: { en: Sent At, zh-CN: 发送时间 }, type: datetime, required: true, indexed: true }
+      - { key: evidence_grade, displayName: { en: Evidence Grade, zh-CN: 存证等级 }, type: single_select, enumValues: ["sent_only", "full_dkim", "journal_wrapped"], default: "sent_only" }
+      - { key: dkim_spf_status, displayName: { en: Auth Status, zh-CN: 发件人验真状态 }, type: single_select, enumValues: ["pass", "warn", "fail", "unknown"], default: "unknown" }
+      - { key: security_state, displayName: { en: Security State, zh-CN: 安全状态 }, type: single_select, enumValues: ["clean", "auth_warning", "quarantined", "blocked"], default: "clean" }
+      - { key: has_attachments, displayName: { en: Has Attachments, zh-CN: 含附件 }, type: boolean, default: false }
+    policies:
+      rowFilter: "(principal.role == 'channel_public' && object.visibility_scope == 'space_shared' && object.shared_space_id == principal.attrs.public_space_id) || (principal.role != 'channel_public' && principal.user_id in object.authorized_reader_ids)"
+      propertyMasks:
+        - { property: bcc_emails, allowWhen: "principal.role != 'channel_public' && (object.sender_user_id == principal.user_id || principal.attrs.clearance == 'compliance_auditor')", maskValue: null }
+
+  - id: email_attachment
+    displayName:
+      en: Email Attachment
+      zh-CN: 邮件附件
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-mail-archive
+      resourceType: attachment
+    primaryKey: id
+    titleProperty: filename
+    properties:
+      - { key: id, displayName: { en: Attachment ID, zh-CN: 附件 ID }, type: text, required: true, unique: true }
+      - { key: message_id, displayName: { en: Message ID, zh-CN: 所属邮件 }, type: text, required: true, indexed: true }
+      - { key: visibility_scope, displayName: { en: Visibility Scope, zh-CN: 可见范围 }, type: single_select, enumValues: ["private_participants", "space_shared", "vault_isolated"], required: true, default: "private_participants" }
+      - { key: shared_space_id, displayName: { en: Shared Space ID, zh-CN: 共享空间 ID }, type: text, indexed: true }
+      - { key: authorized_reader_ids, displayName: { en: Authorized Reader IDs, zh-CN: 已授权读取主体列表 }, type: json }
+      - { key: filename, displayName: { en: Filename, zh-CN: 文件名 }, type: text, required: true }
+      - { key: mime_type, displayName: { en: MIME Type, zh-CN: 文件类型 }, type: text, required: true }
+      - { key: size_bytes, displayName: { en: Size Bytes, zh-CN: 文件大小 }, type: integer, required: true }
+      - { key: blob_sha256, displayName: { en: SHA-256 Digest, zh-CN: 内容摘要 }, type: text, required: true, indexed: true }
+      - { key: is_inline, displayName: { en: Inline Resource, zh-CN: 正文内联资源 }, type: boolean, default: false }
+      - { key: security_flag, displayName: { en: Security Flag, zh-CN: 安全状态 }, type: single_select, enumValues: ["clean", "blocked_executable", "macro_warning", "archive_bomb_suspected", "injection_quarantined"], default: "clean" }
+      - { key: doc_route, displayName: { en: Document Route, zh-CN: 智能分流路径 }, type: single_select, enumValues: ["inline_ignored", "ambient_capture", "living_kb", "archive_only", "security_blocked"], default: "archive_only" }
+    policies:
+      rowFilter: "(principal.role == 'channel_public' && object.visibility_scope == 'space_shared' && object.shared_space_id == principal.attrs.public_space_id) || (principal.role != 'channel_public' && principal.user_id in object.authorized_reader_ids)"
+
+  - id: mail_commitment
+    displayName:
+      en: Mail Commitment
+      zh-CN: 邮件商业承诺
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-mail-archive
+      resourceType: commitment
+    primaryKey: id
+    titleProperty: description
+    properties:
+      - { key: id, displayName: { en: Commitment ID, zh-CN: 承诺 ID }, type: text, required: true, unique: true }
+      - { key: thread_id, displayName: { en: Thread ID, zh-CN: 所属线程 }, type: text, required: true, indexed: true }
+      - { key: message_id, displayName: { en: Message ID, zh-CN: 来源邮件 }, type: text, required: true, indexed: true }
+      - { key: visibility_scope, displayName: { en: Visibility Scope, zh-CN: 可见范围 }, type: single_select, enumValues: ["private_participants", "space_shared", "vault_isolated"], required: true, default: "private_participants" }
+      - { key: shared_space_id, displayName: { en: Shared Space ID, zh-CN: 共享空间 ID }, type: text, indexed: true }
+      - { key: authorized_reader_ids, displayName: { en: Authorized Reader IDs, zh-CN: 已授权读取主体列表 }, type: json }
+      - { key: customer_id, displayName: { en: Customer ID, zh-CN: 关联客户 }, type: text, indexed: true }
+      - { key: direction, displayName: { en: Direction, zh-CN: 承诺方 }, type: single_select, enumValues: ["ours", "theirs"], required: true }
+      - { key: description, displayName: { en: Commitment, zh-CN: 承诺事项 }, type: text, required: true }
+      - { key: due_date, displayName: { en: Due Date, zh-CN: 履约截止日 }, type: date, indexed: true }
+      - { key: severity, displayName: { en: Severity, zh-CN: 重要程度 }, type: single_select, enumValues: ["critical", "high", "medium", "low"], default: "medium" }
+      - { key: status, displayName: { en: Status, zh-CN: 履约状态 }, type: single_select, enumValues: ["open", "in_progress", "fulfilled", "overdue", "cancelled"], required: true, default: "open" }
+      - { key: source_anchor, displayName: { en: Evidence Anchor, zh-CN: 原文证据锚点 }, type: uri, required: true }
+    policies:
+      rowFilter: "(principal.role == 'channel_public' && object.visibility_scope == 'space_shared' && object.shared_space_id == principal.attrs.public_space_id) || (principal.role != 'channel_public' && principal.user_id in object.authorized_reader_ids)"
+
+linkTypes:
+  - { id: thread_messages, displayName: { en: Thread Messages, zh-CN: 线程邮件 }, from: email_thread, to: email_message, cardinality: one_to_many, join: { fromProperty: id, toProperty: thread_id } }
+  - { id: message_attachments, displayName: { en: Message Attachments, zh-CN: 邮件附件 }, from: email_message, to: email_attachment, cardinality: one_to_many, join: { fromProperty: id, toProperty: message_id } }
+  - { id: thread_commitments, displayName: { en: Thread Commitments, zh-CN: 线程承诺 }, from: email_thread, to: mail_commitment, cardinality: one_to_many, join: { fromProperty: id, toProperty: thread_id } }
+
+actionTypes:
+  - id: send_governed_reply
+    displayName:
+      en: Send Governed Email Reply
+      zh-CN: 发送受控邮件回复
+    riskLevel: L2
+    parameters:
+      - { name: thread, type: object_ref, objectType: email_thread, required: true }
+      - { name: to_emails, type: json, required: true }
+      - { name: subject, type: text, required: true }
+      - { name: body_markdown, type: text, required: true }
+      - { name: in_reply_to, type: text, required: true }
+    validations:
+      - { expr: "target.thread.visibility_scope != 'vault_isolated'", message: "Cannot send automated replies from vault-isolated threads" }
+    hitl:
+      alwaysRequire: true
+      approverRoles: [member, admin, owner]
+    effects:
+      - kind: emit_event
+        type: ext.channel-email.message.sent
+        payload:
+          thread_id: "${params.thread}"
+          to_emails: "${params.to_emails}"
+          subject: "${params.subject}"
+          in_reply_to: "${params.in_reply_to}"

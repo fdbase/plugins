@@ -1,0 +1,74 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"log/slog"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/fdbase/plugins/ext-mail-archive/migrations"
+	"github.com/fdbase/plugins/internal/wireenv"
+)
+
+// Version is injected at release build time via -ldflags "-X main.Version=...".
+var Version = "0.1.0"
+
+func main() {
+	wireFlags := wireenv.RegisterFlags(flag.CommandLine, wireenv.TransportUnixSocket)
+	var (
+		token       = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
+		dbURL       = flag.String("database-url", firstNonEmpty(os.Getenv("FDBASE_PLUGIN_DATABASE_URL"), os.Getenv("FDBASE_APP_DSN")), "isolated PostgreSQL 17 app_ext_mail_archive database URL")
+		casBaseURL  = flag.String("cas-base-url", os.Getenv("FDBASE_CAS_BASE_URL"), "L2-CAS-01 host base URL (e.g. http://127.0.0.1:8080)")
+		localCASDir = flag.String("local-cas-dir", defaultLocalCASDir(), "fallback local CAS directory when cas-base-url is unset")
+		wormPolicy  = flag.String("worm-policy", firstNonEmpty(os.Getenv("FDBASE_MAIL_WORM_POLICY"), "adaptive_dkim"), "raw .eml retention policy: adaptive_dkim | full_worm | cas_stripped")
+		internalDom = flag.String("internal-domains", os.Getenv("FDBASE_MAIL_INTERNAL_DOMAINS"), "comma-separated internal corporate domains")
+		heartbeat   = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
+	)
+	flag.Parse()
+	wireCfg := wireFlags.Resolve()
+
+	var internalDomains []string
+	for _, d := range strings.Split(*internalDom, ",") {
+		if s := strings.TrimSpace(d); s != "" {
+			internalDomains = append(internalDomains, s)
+		}
+	}
+
+	plug, err := NewPlugin(Config{
+		Slug:              defaultMailArchiveSlug,
+		Version:           Version,
+		Transport:         wireCfg.Transport,
+		Endpoint:          wireCfg.Endpoint,
+		SocketPath:        wireCfg.SocketPath,
+		Token:             *token,
+		DatabaseURL:       *dbURL,
+		CASBaseURL:        *casBaseURL,
+		LocalCASDir:       *localCASDir,
+		WORMPolicy:        *wormPolicy,
+		InternalDomains:   internalDomains,
+		HeartbeatInterval: *heartbeat,
+	})
+	if err != nil {
+		slog.Error("init ext-mail-archive plugin failed", "error", scrubSecrets(err.Error(), *token, *dbURL))
+		os.Exit(1)
+	}
+	defer plug.Close()
+
+	slog.Info("ext-mail-archive sidecar initialized",
+		"schema", migrations.SchemaName,
+		"storage_mode", plug.StorageMode(),
+		"worm_policy", *wormPolicy,
+	)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := plug.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		slog.Error("ext-mail-archive plugin exited with error", "error", scrubSecrets(err.Error(), *token, *dbURL))
+		os.Exit(1)
+	}
+}

@@ -63,6 +63,7 @@ All 5/5 Wave-1 and all 5/5 Wave-2 flagship plugins ship as full FDBase L2 App Pl
 - [`ext-ai-exam-bench`](ext-ai-exam-bench/) — AI Pre-Launch Exam Bench (`app_ai_exam_bench` + `/apps/ext-ai-exam-bench`; certify AI assistants, prompts, and knowledge bases before deployment with deterministic multi-rubric exams, non-negotiable red-line vetoes, version regression diffs, and Markdown readiness reports)
 - [`ext-ai-ledger`](ext-ai-ledger/) — AI Workload & Cost Ledger (`app_ai_ledger` + `/apps/ext-ai-ledger`; exact integer micro-unit AI cost accounting, model pricing catalog, multi-dimensional attribution, human-hours ROI calculation, monthly budget guardrails with spike anomaly detection, and Excel-ready BOM CSV / Markdown cost statements)
 - [`ext-erp-sync`](ext-erp-sync/) — Kingdee, Yonyou & Database Sync (`app_erp_sync` + `/apps/ext-erp-sync`; incremental sync for customers, products, inventory, orders, receivables, and invoices from Kingdee K3Cloud, Yonyou YonSuite/U8, PostgreSQL read-only views, and CSV/structured bridges with dry-run reconciliation, conflict guardrails, and strict SSRF & secret protection)
+- [`ext-mail-archive`](ext-mail-archive/) — Enterprise Mail Archive & Memory (`app_ext_mail_archive` + `/apps/ext-mail-archive`; streaming IMAP/offline archiver over L2-CAS-01, wash-on-ingest 3-stage pipeline, fail-closed single-copy multi-principal ACL with BCC protection, Prompt Injection defense, Ontology `wire_provider`, and Tone UI timeline workbench; ADR-0014)
 
 ### Local Voice, Speech AI & Webhook Ingest (2)
 Privacy-first, pure-software speech-to-text, 192d CAM++ speaker diarization, universal inbound voice webhooks, and Tier 1 Ed25519 declarative device cards over `ext/wire` v2:
@@ -133,6 +134,7 @@ Every plugin folder follows the same layout so FDBase and the website store can 
   - `ghcr.io/fdbase/ext-erp-sync:<version>`
   - `ghcr.io/fdbase/ext-tencent-meeting:<version>`
   - `ghcr.io/fdbase/ext-webhook-ingest:<version>`
+  - `ghcr.io/fdbase/ext-mail-archive:<version>`
   - `ghcr.io/fdbase/ext-dify-runtime:<version>` *(Tier D glibc `python:3.12-slim` + `uv` container runtime)*
 - **Tier D Linux GPU container (`ext-local-asr`)**: Built from [`ext-local-asr/Dockerfile`](ext-local-asr/Dockerfile) with [`ext-local-asr/compose.local-asr-gpu.yml`](ext-local-asr/compose.local-asr-gpu.yml) (`USER 10002:10002`, `cap_drop: [ALL]`, `no-new-privileges:true`).
 - **Release tags**:
