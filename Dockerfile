@@ -7,7 +7,7 @@
 FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.8.0
+ARG VERSION=0.8.1
 ARG PLUGIN_PKG=./cmd/fdbase-channel-plugin
 ARG PLUGIN_BIN=fdbase-channel-plugin
 
