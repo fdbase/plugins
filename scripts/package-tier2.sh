@@ -250,6 +250,10 @@ EOF
           cp "${REPO_ROOT}/${slug}/Dockerfile" "${stage}/Dockerfile"
         fi
         ;;
+      ext-dify-runtime)
+        echo "ERROR: 'ext-dify-runtime' is a Tier D container runtime (Python 3.12 + uv); build its OCI image via ext-dify-runtime/Dockerfile instead of Tier 2 .fdbpkg" >&2
+        exit 2
+        ;;
       *)
         echo "ERROR: unsupported plugin slug '${slug}'" >&2
         exit 2
