@@ -179,7 +179,13 @@
       "required_role": "viewer",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "ext-sheet",
+        "route_slugs": [
+          "ext-sheet"
+        ]
+      }
     },
     {
       "id": "sheet-workspace-route",
@@ -197,6 +203,11 @@
         "space:read"
       ],
       "props": {
+        "nav_key": "ext-sheet",
+        "route_slugs": [
+          "ext-sheet"
+        ],
+        "render_tier": "l2_iframe",
         "render_mode": "iframe",
         "platforms": [
           "web",

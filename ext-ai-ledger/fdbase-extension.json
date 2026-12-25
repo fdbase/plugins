@@ -165,7 +165,13 @@
       "required_role": "viewer",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "ext-ai-ledger",
+        "route_slugs": [
+          "ext-ai-ledger"
+        ]
+      }
     },
     {
       "id": "ai-ledger-workspace",
@@ -183,6 +189,11 @@
         "space:read"
       ],
       "props": {
+        "nav_key": "ext-ai-ledger",
+        "route_slugs": [
+          "ext-ai-ledger"
+        ],
+        "render_tier": "l2_iframe",
         "render_mode": "iframe",
         "platforms": [
           "web",

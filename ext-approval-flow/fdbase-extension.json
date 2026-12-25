@@ -141,7 +141,13 @@
       "required_role": "member",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "ext-approval-flow",
+        "route_slugs": [
+          "ext-approval-flow"
+        ]
+      }
     },
     {
       "id": "approval-flow-workspace",
@@ -159,6 +165,11 @@
         "space:read"
       ],
       "props": {
+        "nav_key": "ext-approval-flow",
+        "route_slugs": [
+          "ext-approval-flow"
+        ],
+        "render_tier": "l2_iframe",
         "render_mode": "iframe",
         "platforms": [
           "web",

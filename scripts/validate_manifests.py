@@ -189,6 +189,55 @@ def validate_manifest(path: pathlib.Path) -> list[str]:
             if d_err:
                 errs.append(f"{rel}: {d_err}")
 
+    # Guard against Shell plugin-registry.ts firstSeg="apps" route collisions and
+    # missing render_tier on remote L2 iframe workbenches.
+    ui_slots = data.get("uiSlots") or []
+    if isinstance(ui_slots, list):
+        app_path_nav_keys: dict[str, set[str]] = {}
+        for idx, slot in enumerate(ui_slots):
+            if not isinstance(slot, dict):
+                continue
+            slot_kind = str(slot.get("slot", "") or "").strip()
+            slot_path = str(slot.get("path", "") or "").strip()
+            slot_entry = str(slot.get("entry", "") or "").strip()
+            slot_props = slot.get("props") if isinstance(slot.get("props"), dict) else {}
+
+            if slot_kind in ("nav.workspace", "nav.operations", "view.route") and slot_path.startswith("/apps/"):
+                nav_key = str(slot_props.get("nav_key", "") or "").strip()
+                if not nav_key or nav_key.lower() == "apps":
+                    errs.append(
+                        f"{rel}: uiSlots[{idx}] ({slot.get('id', slot_kind)}) with path {slot_path!r} "
+                        "must declare a unique non-'apps' props.nav_key"
+                    )
+                else:
+                    app_path_nav_keys.setdefault(slot_path, set()).add(nav_key)
+
+                route_slugs = slot_props.get("route_slugs")
+                if (
+                    not isinstance(route_slugs, list)
+                    or not route_slugs
+                    or not all(isinstance(s, str) and s.strip() for s in route_slugs)
+                    or route_slugs[0].strip().lower() == "apps"
+                ):
+                    errs.append(
+                        f"{rel}: uiSlots[{idx}] ({slot.get('id', slot_kind)}) with path {slot_path!r} "
+                        "must declare non-empty props.route_slugs with a non-'apps' primary slug"
+                    )
+
+            if slot_kind == "view.route" and slot_entry and slot_props.get("render_mode") == "iframe":
+                render_tier = str(slot_props.get("render_tier", "") or "").strip()
+                if render_tier not in ("l2_iframe", "l3_iframe"):
+                    errs.append(
+                        f"{rel}: uiSlots[{idx}] ({slot.get('id', slot_kind)}) iframe view.route "
+                        f"must declare props.render_tier='l2_iframe' (or 'l3_iframe'), got {render_tier!r}"
+                    )
+
+        for app_path, keys in app_path_nav_keys.items():
+            if len(keys) > 1:
+                errs.append(
+                    f"{rel}: slots sharing path {app_path!r} declare mismatched props.nav_key values: {sorted(keys)}"
+                )
+
     return errs
 
 
@@ -323,14 +372,31 @@ def main(argv: list[str] | None = None) -> int:
 
     errors: list[str] = []
     seen_slugs: set[str] = set()
+    seen_app_nav_keys: dict[str, str] = {}
     for m in manifests:
         errors.extend(validate_manifest(m))
         errors.extend(validate_extension_docs_and_icon(m.parent))
         try:
-            slug = json.loads(m.read_text(encoding="utf-8")).get("slug", "")
+            doc = json.loads(m.read_text(encoding="utf-8"))
+            slug = doc.get("slug", "")
             if slug in seen_slugs:
                 errors.append(f"duplicate plugin slug {slug!r}")
             seen_slugs.add(slug)
+            plugin_nav_keys: set[str] = set()
+            for slot in doc.get("uiSlots") or []:
+                if not isinstance(slot, dict):
+                    continue
+                if slot.get("slot") in ("nav.workspace", "nav.operations", "view.route") and str(slot.get("path", "")).startswith("/apps/"):
+                    nk = str((slot.get("props") or {}).get("nav_key", "") or "").strip()
+                    if nk:
+                        plugin_nav_keys.add(nk)
+            for nk in sorted(plugin_nav_keys):
+                if nk in seen_app_nav_keys:
+                    errors.append(
+                        f"duplicate /apps/ nav_key {nk!r} across {seen_app_nav_keys[nk]!r} and {slug!r}"
+                    )
+                else:
+                    seen_app_nav_keys[nk] = slug
         except Exception:
             pass
 

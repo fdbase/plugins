@@ -136,7 +136,13 @@
       "required_role": "viewer",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "ext-mail-archive",
+        "route_slugs": [
+          "ext-mail-archive"
+        ]
+      }
     },
     {
       "id": "mail-archive-workspace",
@@ -154,6 +160,11 @@
         "space:read"
       ],
       "props": {
+        "nav_key": "ext-mail-archive",
+        "route_slugs": [
+          "ext-mail-archive"
+        ],
+        "render_tier": "l2_iframe",
         "render_mode": "iframe",
         "platforms": [
           "web",

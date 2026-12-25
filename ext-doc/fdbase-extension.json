@@ -186,6 +186,11 @@
         "space:read"
       ],
       "props": {
+        "nav_key": "ext-doc",
+        "route_slugs": [
+          "ext-doc"
+        ],
+        "render_tier": "l2_iframe",
         "render_mode": "iframe",
         "platforms": [
           "web",
