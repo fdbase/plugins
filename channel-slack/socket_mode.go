@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/fdbase/plugins/internal/channelkit"
 )
 
 const (
@@ -35,13 +36,6 @@ var (
 	smBenchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
 	smAWSMetaV6       = netip.MustParseAddr("fd00:ec2::254")
 )
-
-// BackgroundIngressRunner is optionally implemented by channel adapters that maintain
-// a persistent inbound connection directly to the IM provider (e.g. Slack Socket Mode).
-type BackgroundIngressRunner interface {
-	HasBackgroundIngress() bool
-	RunIngress(ctx context.Context, client *http.Client, emit func(context.Context, InboundParams) error, logger *slog.Logger) error
-}
 
 type slackSocketEnvelope struct {
 	EnvelopeID             string          `json:"envelope_id"`
@@ -130,7 +124,7 @@ func (a *slackAdapter) HasBackgroundIngress() bool {
 func (a *slackAdapter) RunIngress(
 	ctx context.Context,
 	client *http.Client,
-	emit func(context.Context, InboundParams) error,
+	emit func(context.Context, channelkit.InboundParams) error,
 	logger *slog.Logger,
 ) error {
 	a.mu.RLock()
@@ -160,7 +154,7 @@ func (a *slackAdapter) RunIngress(
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 
-	safeClient := ensureSafeHTTPClient(client)
+	safeClient := channelkit.EnsureSafeHTTPClient(client)
 	dedup := newSocketModeDedup(defaultSocketModeDedupMax, defaultSocketModeDedupTTL)
 	backoff := initBackoff
 
@@ -179,8 +173,6 @@ func (a *slackAdapter) RunIngress(
 
 		var wait time.Duration
 		if fastReconnect {
-			// Slack requested graceful connection rotation (disconnect envelope);
-			// reconnect promptly with small jitter to avoid thundering herds.
 			wait = socketModeJitter(min(initBackoff/2, 200*time.Millisecond))
 			logger.Info("slack socket mode rotating connection per disconnect envelope", "wait", wait.String())
 		} else {
@@ -188,7 +180,7 @@ func (a *slackAdapter) RunIngress(
 			if err != nil {
 				logger.Warn("slack socket mode session ended; scheduling reconnect",
 					"backoff", wait.String(),
-					"err", scrubSecrets(err.Error(), appToken))
+					"err", channelkit.ScrubSecrets(err.Error(), appToken))
 			}
 			backoff *= 2
 			if backoff > maxBackoff {
@@ -213,7 +205,7 @@ func (a *slackAdapter) runSocketModeSession(
 	client *http.Client,
 	apiBase string,
 	appToken string,
-	emit func(context.Context, InboundParams) error,
+	emit func(context.Context, channelkit.InboundParams) error,
 	logger *slog.Logger,
 	dedup *socketModeDedup,
 ) (connected bool, fastReconnect bool, err error) {
@@ -247,7 +239,7 @@ func (a *slackAdapter) runSocketModeSession(
 		}
 		writeMu.Lock()
 		defer writeMu.Unlock()
-		wctx, wcancel := context.WithTimeout(sessCtx, defaultWriteTimeout)
+		wctx, wcancel := context.WithTimeout(sessCtx, channelkit.DefaultWriteTimeout)
 		defer wcancel()
 		return conn.Write(wctx, websocket.MessageText, raw)
 	}
@@ -265,7 +257,7 @@ func (a *slackAdapter) runSocketModeSession(
 			if ctx.Err() != nil {
 				return connected, false, nil
 			}
-			return connected, false, fmt.Errorf("slack socket mode read: %w", sanitizeHTTPError(rErr, appToken))
+			return connected, false, fmt.Errorf("slack socket mode read: %w", channelkit.SanitizeHTTPError(rErr, appToken))
 		}
 		if msgType != websocket.MessageText && msgType != websocket.MessageBinary {
 			continue
@@ -288,10 +280,9 @@ func (a *slackAdapter) runSocketModeSession(
 			return connected, true, nil
 		}
 
-		// Slack Socket Mode requires acknowledging every envelope with an envelope_id within 3s.
 		if env.EnvelopeID != "" {
 			if ackErr := sendAck(env.EnvelopeID); ackErr != nil {
-				return connected, false, fmt.Errorf("slack socket mode ack failed: %w", sanitizeHTTPError(ackErr, appToken))
+				return connected, false, fmt.Errorf("slack socket mode ack failed: %w", channelkit.SanitizeHTTPError(ackErr, appToken))
 			}
 			if !dedup.claim(env.EnvelopeID, time.Now().UTC()) {
 				continue
@@ -321,8 +312,6 @@ func (a *slackAdapter) runSocketModeSession(
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			// Use the runtime ctx (NOT sessCtx) so already-ACKed envelopes finish forwarding
-			// to the FDBase control plane even if Slack sends `disconnect` or drops the WS right after ACK.
 			if emitErr := emit(ctx, inCopy); emitErr != nil && ctx.Err() == nil {
 				logger.Warn("slack socket mode inbound forward failed", "type", envType, "err", emitErr)
 			}
@@ -332,7 +321,7 @@ func (a *slackAdapter) runSocketModeSession(
 
 func openSlackSocketModeURL(ctx context.Context, client *http.Client, apiBase, appToken string) (string, error) {
 	endpoint := strings.TrimRight(strings.TrimSpace(apiBase), "/") + "/api/apps.connections.open"
-	_, respBody, err := postJSONSecure(ctx, client, endpoint, bearerTokenToHeader(appToken), nil, appToken)
+	_, respBody, err := channelkit.PostJSONSecure(ctx, client, endpoint, channelkit.BearerTokenToHeader(appToken), nil, appToken)
 	if err != nil {
 		return "", fmt.Errorf("slack apps.connections.open: %w", err)
 	}
@@ -345,7 +334,7 @@ func openSlackSocketModeURL(ctx context.Context, client *http.Client, apiBase, a
 		return "", fmt.Errorf("decode slack apps.connections.open response: %w", err)
 	}
 	if !parsed.OK {
-		errMsg := truncateErrorSnippet([]byte(parsed.Error), maxErrorBodySnippetBytes, appToken)
+		errMsg := channelkit.TruncateErrorSnippet([]byte(parsed.Error), channelkit.MaxErrorBodySnippetBytes, appToken)
 		if errMsg == "" {
 			errMsg = "unknown error"
 		}
@@ -372,10 +361,7 @@ func isAllowedSlackWSHost(host string) bool {
 	if h == "" {
 		return false
 	}
-	if h == "slack.com" || strings.HasSuffix(h, ".slack.com") || strings.HasSuffix(h, ".slack-msgs.com") {
-		return true
-	}
-	return false
+	return h == "slack.com" || strings.HasSuffix(h, ".slack.com") || strings.HasSuffix(h, ".slack-msgs.com")
 }
 
 func isBlockedSocketIP(addr netip.Addr) bool {
@@ -425,9 +411,6 @@ func validateSocketModeURL(rawWSURL, apiBase string) error {
 		return nil
 	}
 
-	// Custom api_base_url (e.g. local httptest server or isolated test/proxy relay):
-	// strictly pin the Socket Mode WS host to the configured api_base_url host (anti-SSRF)
-	// and never allow TLS downgrade when api_base_url uses https.
 	baseU, bErr := url.Parse(strings.TrimSpace(apiBase))
 	if bErr != nil || baseU.Hostname() == "" {
 		return errors.New("invalid slack api_base_url")
@@ -497,7 +480,7 @@ func dialSlackSocketModeWS(ctx context.Context, wsURL, apiBase, appToken string)
 
 	dialClient := &http.Client{
 		Transport:     transport,
-		CheckRedirect: rejectOutboundRedirect,
+		CheckRedirect: channelkit.RejectOutboundRedirect,
 	}
 
 	dialCtx, cancel := context.WithTimeout(ctx, defaultSocketModeDialTimeout)
@@ -508,13 +491,13 @@ func dialSlackSocketModeWS(ctx context.Context, wsURL, apiBase, appToken string)
 	})
 	if err != nil {
 		transport.CloseIdleConnections()
-		return nil, func() {}, fmt.Errorf("dial slack socket mode %s: %w", sanitizeURLForError(wsURL), sanitizeHTTPError(err, appToken))
+		return nil, func() {}, fmt.Errorf("dial slack socket mode %s: %w", channelkit.SanitizeURLForError(wsURL), channelkit.SanitizeHTTPError(err, appToken))
 	}
-	conn.SetReadLimit(defaultReadLimitBytes)
+	conn.SetReadLimit(channelkit.DefaultReadLimitBytes)
 	return conn, transport.CloseIdleConnections, nil
 }
 
-func (a *slackAdapter) parseSlackSocketEnvelope(env slackSocketEnvelope) (*InboundParams, bool, error) {
+func (a *slackAdapter) parseSlackSocketEnvelope(env slackSocketEnvelope) (*channelkit.InboundParams, bool, error) {
 	switch env.Type {
 	case "events_api", "interactive":
 		in, err := a.parseSlackPayload(env.Payload)
@@ -528,12 +511,12 @@ func (a *slackAdapter) parseSlackSocketEnvelope(env slackSocketEnvelope) (*Inbou
 
 	case "slash_commands":
 		var cmd struct {
-			Command     string `json:"command"`
-			Text        string `json:"text"`
-			ChannelID   string `json:"channel_id"`
-			UserID      string `json:"user_id"`
-			UserName    string `json:"user_name"`
-			TriggerID   string `json:"trigger_id"`
+			Command   string `json:"command"`
+			Text      string `json:"text"`
+			ChannelID string `json:"channel_id"`
+			UserID    string `json:"user_id"`
+			UserName  string `json:"user_name"`
+			TriggerID string `json:"trigger_id"`
 		}
 		if err := json.Unmarshal(env.Payload, &cmd); err != nil {
 			return nil, false, fmt.Errorf("parse slack slash_commands payload: %w", err)
@@ -542,13 +525,13 @@ func (a *slackAdapter) parseSlackSocketEnvelope(env slackSocketEnvelope) (*Inbou
 		if fullText == "" {
 			return nil, true, nil
 		}
-		return &InboundParams{
+		return &channelkit.InboundParams{
 			ChannelID:        a.AdapterKey(),
 			ExternalThreadID: cmd.ChannelID,
 			ExternalUserID:   "slack:" + cmd.UserID,
 			SenderName:       cmd.UserName,
 			Text:             fullText,
-			RawEvent:         buildRawEventWithMsgID("inbound_message", a.AdapterKey(), "", "", "", env.EnvelopeID, cmd.TriggerID, env.Payload),
+			RawEvent:         channelkit.BuildRawEventWithMsgID("inbound_message", a.AdapterKey(), "", "", "", env.EnvelopeID, cmd.TriggerID, env.Payload),
 		}, false, nil
 
 	default:

@@ -1,12 +1,15 @@
-package main
+package channelkit
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,26 +19,20 @@ import (
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 )
 
-// Version is the semantic version of fdbase-channel-plugin; override via -ldflags "-X main.Version=0.9.0".
-var Version = "0.9.0"
-
 const (
-	// JSONRPCVersion is the wire protocol version for Reverse WebSocket communication.
+	// JSONRPCVersion is the JSON-RPC version for ext/wire v2 communication.
 	JSONRPCVersion      = "2.0"
 	WireProtocolVersion = "fdbase.wire/v2"
 
-	// Canonical ext/wire v2 methods + backward-compatible channel.* methods.
+	// Canonical ext/wire v2 lifecycle methods and channel delivery RPC methods.
 	MethodPluginRegister  = "plugin.register"
 	MethodPluginHealth    = "plugin.health"
 	MethodRPCCancel       = "rpc.cancel"
-	MethodChannelRegister = "channel.register"
 	MethodChannelInbound  = "channel.inbound"
-	MethodChannelPing     = "channel.ping"
 	MethodChannelOutbound = "channel.outbound"
 	MethodChannelUpdate   = "channel.update"
-	MethodChannelHealth   = "channel.health"
 
-	// Plugin Reverse WS auth headers accepted by GET /api/v1/ext/channels/{slug}/ws.
+	// Plugin Reverse WS auth header accepted by GET /api/v1/ext/wire/ws.
 	HeaderPluginToken = "X-FDBase-Plugin-Token"
 
 	// Mode B HMAC Webhook headers.
@@ -46,18 +43,118 @@ const (
 	DefaultReplayWindow    = 300 * time.Second
 
 	// JSON-RPC 2.0 standard error codes + wire v2 cancellation code.
-	rpcCodeParseError     = -32700
-	rpcCodeInvalidRequest = -32600
-	rpcCodeMethodNotFound = -32601
-	rpcCodeInvalidParams  = -32602
-	rpcCodeInternalError  = -32603
-	rpcCodeCanceled       = -32800
+	RPCCodeParseError     = -32700
+	RPCCodeInvalidRequest = -32600
+	RPCCodeMethodNotFound = -32601
+	RPCCodeInvalidParams  = -32602
+	RPCCodeInternalError  = -32603
+	RPCCodeCanceled       = -32800
 
 	// Card degradation tiers.
-	tierNativeCard       = "native_card"
-	tierInlineButtons    = "inline_buttons"
-	tierPlaintextCommand = "plaintext_command"
+	TierNativeCard       = "native_card"
+	TierInlineButtons    = "inline_buttons"
+	TierPlaintextCommand = "plaintext_command"
 )
+
+// ErrUnauthorizedWebhook indicates a failed provider-native webhook signature verification.
+var ErrUnauthorizedWebhook = errors.New("unauthorized provider webhook signature")
+
+// WebhookChallengeError signals a verified provider handshake response (e.g. Slack url_verification, Discord PING)
+// that handleWebhookHTTP should answer directly without forwarding as channel.inbound.
+type WebhookChallengeError struct {
+	StatusCode  int
+	ContentType string
+	Body        []byte
+}
+
+func (e *WebhookChallengeError) Error() string {
+	return "provider webhook verification challenge"
+}
+
+// WebhookChallengeHandler is optionally implemented by adapters that support HTTP GET webhook verification
+// handshakes (e.g. Meta WhatsApp Cloud hub.verify_token).
+type WebhookChallengeHandler interface {
+	VerifyChallenge(r *http.Request) (status int, contentType string, body []byte, handled bool)
+}
+
+// BatchWebhookParser is optionally implemented by adapters whose webhook payloads can carry multiple
+// inbound messages in a single delivery (e.g. Meta WhatsApp Cloud entry/changes/messages batches).
+type BatchWebhookParser interface {
+	ParseWebhookBatch(headers map[string]string, body []byte) ([]InboundParams, error)
+}
+
+// BackgroundIngressRunner is optionally implemented by channel adapters that maintain
+// a persistent inbound connection directly to the IM provider (e.g. Slack Socket Mode).
+type BackgroundIngressRunner interface {
+	HasBackgroundIngress() bool
+	RunIngress(ctx context.Context, client *http.Client, emit func(context.Context, InboundParams) error, logger *slog.Logger) error
+}
+
+// ProviderAdapter implements outbound delivery, card rendering, and inbound webhook normalization
+// for one official IM platform over ext/wire v2 JSON-RPC 2.0.
+type ProviderAdapter interface {
+	AdapterKey() string
+	Slug() string
+	Driver() string
+	Capabilities() []string
+	Init(cfg map[string]any) error
+	HasWebhookSecret() bool
+	RenderCard(card *extsdk.AbstractCardIR) (*RenderCardResult, error)
+	Send(ctx context.Context, client *http.Client, params OutboundParams) (*OutboundResult, error)
+	ParseWebhook(headers map[string]string, body []byte) (*InboundParams, error)
+}
+
+// internalModeBVerifiedKey is an internal-only map key (containing a NUL byte, impossible in
+// HTTP headers) set exclusively by handleWebhookHTTP AFTER Mode B HMAC verification succeeds.
+const internalModeBVerifiedKey = "\x00fdbase-mode-b-verified"
+
+// HeaderCI performs a case-insensitive lookup in a flat HTTP header map.
+func HeaderCI(headers map[string]string, name string) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	if v, ok := headers[name]; ok {
+		return strings.TrimSpace(v)
+	}
+	for k, v := range headers {
+		if strings.EqualFold(k, name) {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// IsModeBVerified reports whether handleWebhookHTTP cryptographically verified Mode B HMAC
+// on the request that produced headers.
+func IsModeBVerified(headers map[string]string) bool {
+	return headers != nil && headers[internalModeBVerifiedKey] == "1"
+}
+
+// ShouldVerifyProviderSig decides whether provider-native signature verification must run.
+func ShouldVerifyProviderSig(headers map[string]string, secret string, nativeHeaders ...string) bool {
+	if strings.TrimSpace(secret) == "" {
+		return false
+	}
+	for _, h := range nativeHeaders {
+		if HeaderCI(headers, h) != "" {
+			return true
+		}
+	}
+	// Only skip provider-native verification when handleWebhookHTTP cryptographically
+	// verified Mode B HMAC and explicitly stamped the unspoofable internal marker.
+	if IsModeBVerified(headers) {
+		return false
+	}
+	return true
+}
+
+// EffectiveDryRun resolves per-call dry_run override over adapter configuration.
+func EffectiveDryRun(paramDryRun *bool, cfgDryRun bool) bool {
+	if paramDryRun != nil {
+		return *paramDryRun
+	}
+	return cfgDryRun
+}
 
 // RPCError models a JSON-RPC 2.0 error object.
 type RPCError struct {
@@ -73,7 +170,7 @@ func (e *RPCError) Error() string {
 	return fmt.Sprintf("jsonrpc error %d: %s", e.Code, e.Message)
 }
 
-// RPCFrame models a bidirectional JSON-RPC 2.0 frame exchanged over Reverse WebSocket.
+// RPCFrame models a bidirectional JSON-RPC 2.0 frame exchanged over ext/wire v2.
 type RPCFrame struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id,omitempty"`
@@ -83,21 +180,19 @@ type RPCFrame struct {
 	Error   *RPCError       `json:"error,omitempty"`
 }
 
-// RegisterParams is sent by the plugin via `plugin.register` (wire v2) or `channel.register` (legacy).
+// RegisterParams is sent by the plugin via `plugin.register` on ext/wire v2.
 type RegisterParams struct {
-	PluginSlug          string              `json:"plugin_slug,omitempty"`
-	Slug                string              `json:"slug"`
+	PluginSlug          string              `json:"plugin_slug"`
 	Version             string              `json:"version"`
 	Transport           string              `json:"transport,omitempty"`
 	Capabilities        []string            `json:"capabilities"`
 	Adapters            []string            `json:"adapters"`
 	AdapterCapabilities map[string][]string `json:"adapter_capabilities,omitempty"`
 	Manifest            *extsdk.ManifestV2  `json:"manifest,omitempty"`
-	LegacyManifest      *extsdk.Manifest    `json:"legacy_manifest,omitempty"`
 	Metadata            map[string]string   `json:"metadata,omitempty"`
 }
 
-// PluginHealthReport is sent by the plugin for `plugin.health` heartbeats on wire v2.
+// PluginHealthReport is sent by the plugin for `plugin.health` heartbeats on ext/wire v2.
 type PluginHealthReport struct {
 	PluginSlug string            `json:"plugin_slug,omitempty"`
 	Healthy    *bool             `json:"healthy,omitempty"`
@@ -132,17 +227,6 @@ type InboundParams struct {
 	RawEvent         json.RawMessage     `json:"raw_event,omitempty"`
 }
 
-// PingParams is sent by the plugin to control plane via `channel.ping`.
-type PingParams struct {
-	TS int64 `json:"ts"`
-}
-
-// PongResult is returned by control plane for `channel.ping`.
-type PongResult struct {
-	Pong bool  `json:"pong"`
-	TS   int64 `json:"ts"`
-}
-
 // OutboundParams is dispatched by control plane to the plugin via `channel.outbound` or `channel.update`.
 type OutboundParams struct {
 	DeliveryID        string                 `json:"delivery_id,omitempty"`
@@ -157,9 +241,9 @@ type OutboundParams struct {
 	DryRun            *bool                  `json:"dry_run,omitempty"`
 }
 
-// resolveUpdateMessageID returns the target platform message ID when params requests
+// ResolveUpdateMessageID returns the target platform message ID when params requests
 // an in-place message/card update, or "" for a normal new message / threaded reply.
-func resolveUpdateMessageID(params OutboundParams) string {
+func ResolveUpdateMessageID(params OutboundParams) string {
 	if id := strings.TrimSpace(params.UpdateMessageID); id != "" {
 		return id
 	}
@@ -184,7 +268,7 @@ type OutboundResult struct {
 	Rendered          *RenderCardResult `json:"rendered,omitempty"`
 }
 
-// HealthResult is returned by the plugin for `channel.health` and `/healthz`.
+// HealthResult is returned by `/healthz` and used to synthesize `plugin.health`.
 type HealthResult struct {
 	OK        bool     `json:"ok"`
 	Slug      string   `json:"slug"`
@@ -217,9 +301,9 @@ func SignModeBWebhook(secret, timestamp string, body []byte) string {
 	return ModeBSignaturePrefix + hex.EncodeToString(mac.Sum(nil))
 }
 
-// withinReplayWindow checks |nowVal - tsVal| <= maxDelta using unsigned modular
+// WithinReplayWindow checks |nowVal - tsVal| <= maxDelta using unsigned modular
 // arithmetic so extreme int64 values (e.g. math.MinInt64) can never overflow or lose precision.
-func withinReplayWindow(nowVal, tsVal, maxDelta int64) bool {
+func WithinReplayWindow(nowVal, tsVal, maxDelta int64) bool {
 	if maxDelta < 0 {
 		return false
 	}
@@ -251,7 +335,7 @@ func VerifyModeBWebhook(secret, timestampHeader, sigHeader string, body []byte, 
 	if window <= 0 {
 		window = DefaultReplayWindow
 	}
-	if !withinReplayWindow(now.UTC().Unix(), tsUnix, int64(window/time.Second)) {
+	if !WithinReplayWindow(now.UTC().Unix(), tsUnix, int64(window/time.Second)) {
 		return errors.New("X-FDBase-Timestamp outside allowed replay window")
 	}
 	sig := strings.TrimSpace(sigHeader)
@@ -268,15 +352,16 @@ func VerifyModeBWebhook(secret, timestampHeader, sigHeader string, body []byte, 
 	return nil
 }
 
-// validateCallbackToken enforces the extsdk <=32B callback_token invariant on inbound callbacks.
-func validateCallbackToken(token string) error {
+// ValidateCallbackToken enforces the extsdk <=32B callback_token invariant on inbound callbacks.
+func ValidateCallbackToken(token string) error {
 	if len(token) == 0 || len(token) > extsdk.MaxCallbackTokenBytes {
 		return fmt.Errorf("callback_token length %d must be between 1 and %d bytes", len(token), extsdk.MaxCallbackTokenBytes)
 	}
 	return nil
 }
 
-func resolveFallbackURL(card *extsdk.AbstractCardIR, pwaBaseURL string) string {
+// ResolveFallbackURL resolves a card's fallback URL against pwaBaseURL.
+func ResolveFallbackURL(card *extsdk.AbstractCardIR, pwaBaseURL string) string {
 	raw := strings.TrimSpace(card.FallbackURL)
 	base := strings.TrimRight(strings.TrimSpace(pwaBaseURL), "/")
 	if raw == "" && base != "" && strings.TrimSpace(card.CardID) != "" {
@@ -288,7 +373,8 @@ func resolveFallbackURL(card *extsdk.AbstractCardIR, pwaBaseURL string) string {
 	return raw
 }
 
-func sortedKeys(m map[string]string) []string {
+// SortedKeys returns sorted map keys for deterministic rendering.
+func SortedKeys(m map[string]string) []string {
 	n := len(m)
 	if n == 0 {
 		return nil
@@ -303,7 +389,8 @@ func sortedKeys(m map[string]string) []string {
 	return keys
 }
 
-func stringFromConfig(cfg map[string]any, keys ...string) string {
+// StringFromConfig returns the first non-empty trimmed string value found under keys.
+func StringFromConfig(cfg map[string]any, keys ...string) string {
 	for _, k := range keys {
 		if v, ok := cfg[k]; ok {
 			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
@@ -314,7 +401,8 @@ func stringFromConfig(cfg map[string]any, keys ...string) string {
 	return ""
 }
 
-func boolFromConfig(cfg map[string]any, key string) bool {
+// BoolFromConfig returns the boolean value for key or false.
+func BoolFromConfig(cfg map[string]any, key string) bool {
 	if v, ok := cfg[key]; ok {
 		if b, ok := v.(bool); ok {
 			return b
@@ -323,12 +411,39 @@ func boolFromConfig(cfg map[string]any, key string) bool {
 	return false
 }
 
-func truncateRunes(s string, maxRunes int) string {
+// DurationMSFromConfig parses a positive millisecond duration from cfg[key].
+func DurationMSFromConfig(cfg map[string]any, key string) time.Duration {
+	v, ok := cfg[key]
+	if !ok {
+		return 0
+	}
+	switch n := v.(type) {
+	case int:
+		if n > 0 {
+			return time.Duration(n) * time.Millisecond
+		}
+	case int64:
+		if n > 0 {
+			return time.Duration(n) * time.Millisecond
+		}
+	case float64:
+		if n > 0 {
+			return time.Duration(int64(n)) * time.Millisecond
+		}
+	case string:
+		if parsed, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64); err == nil && parsed > 0 {
+			return time.Duration(parsed) * time.Millisecond
+		}
+	}
+	return 0
+}
+
+// TruncateRunes truncates s to at most maxRunes UTF-8 runes, appending an ellipsis if shortened.
+func TruncateRunes(s string, maxRunes int) string {
 	s = strings.TrimSpace(s)
 	if maxRunes <= 0 {
 		return ""
 	}
-	// Fast path: every UTF-8 rune is at least 1 byte, so len(s) <= maxRunes guarantees <= maxRunes runes.
 	if len(s) <= maxRunes || utf8.RuneCountInString(s) <= maxRunes {
 		return s
 	}
@@ -346,7 +461,8 @@ func truncateRunes(s string, maxRunes int) string {
 	return s
 }
 
-func stripTeamsAtMentions(s string) string {
+// StripTeamsAtMentions strips Teams <at>...</at> XML tags from message text.
+func StripTeamsAtMentions(s string) string {
 	for {
 		start := strings.Index(s, "<at>")
 		if start < 0 {
@@ -372,11 +488,13 @@ type rawEventEnvelope struct {
 	Payload           json.RawMessage `json:"payload,omitempty"`
 }
 
-func buildRawEvent(eventType, adapter, callbackToken, cardID, actionID, deliveryID string, original []byte) json.RawMessage {
-	return buildRawEventWithMsgID(eventType, adapter, callbackToken, cardID, actionID, deliveryID, "", original)
+// BuildRawEvent builds a normalized raw_event JSON envelope.
+func BuildRawEvent(eventType, adapter, callbackToken, cardID, actionID, deliveryID string, original []byte) json.RawMessage {
+	return BuildRawEventWithMsgID(eventType, adapter, callbackToken, cardID, actionID, deliveryID, "", original)
 }
 
-func buildRawEventWithMsgID(eventType, adapter, callbackToken, cardID, actionID, deliveryID, externalMsgID string, original []byte) json.RawMessage {
+// BuildRawEventWithMsgID builds a normalized raw_event JSON envelope carrying an external message ID.
+func BuildRawEventWithMsgID(eventType, adapter, callbackToken, cardID, actionID, deliveryID, externalMsgID string, original []byte) json.RawMessage {
 	env := rawEventEnvelope{
 		EventType:         eventType,
 		Adapter:           adapter,
