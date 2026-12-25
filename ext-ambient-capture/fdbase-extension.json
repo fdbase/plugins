@@ -14,9 +14,13 @@
   "license": "Apache-2.0",
   "runtime": {
     "tier": "sidecar",
-    "transport": "reverse_ws",
-    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "transport": "unix_socket",
     "healthcheck": "/healthz"
+  },
+  "storage": {
+    "pgIsolation": "app_schema",
+    "schemaName": "app_ambient_capture",
+    "migrationsDir": "./migrations"
   },
   "configSchema": {
     "type": "object",
@@ -59,7 +63,7 @@
         "type": "string",
         "default": "",
         "title": "Local JSON Store Path",
-        "description": "Optional file path for atomic JSON persistence of drafts and confirmed orders. Leave empty for pure in-memory mode."
+        "description": "Optional file path for atomic JSON persistence of drafts and confirmed orders. Leave empty for pure in-memory mode when PostgreSQL is not configured."
       },
       "max_input_bytes": {
         "type": "integer",
@@ -73,6 +77,9 @@
   },
   "provides": [
     "cap.capture.autofill/v1",
+    "http.invoke",
+    "http.assets",
+    "fdb.tool.provider",
     "tool.capture.ingest",
     "tool.capture.list_drafts",
     "tool.capture.confirm_draft",
@@ -153,5 +160,48 @@
       "space:write"
     ],
     "egressDomains": []
-  }
+  },
+  "uiSlots": [
+    {
+      "id": "ambient-capture-nav",
+      "slot": "nav.workspace",
+      "title": {
+        "en": "Instant Capture",
+        "zh-CN": "拍照语音录单"
+      },
+      "icon": "scan-line",
+      "path": "/apps/ext-ambient-capture",
+      "order": 44,
+      "required_role": "member",
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "id": "ambient-capture-workspace",
+      "slot": "view.route",
+      "title": {
+        "en": "Instant Capture & Auto-Fill",
+        "zh-CN": "拍照语音录单工作台"
+      },
+      "icon": "scan-line",
+      "path": "/apps/ext-ambient-capture",
+      "entry": "/apps/ext-ambient-capture/index.html",
+      "order": 44,
+      "required_role": "member",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "summary_card",
+        "api_base": "/api/v1/ext/routes/ext-ambient-capture",
+        "static_base": "/apps/ext-ambient-capture"
+      }
+    }
+  ]
 }

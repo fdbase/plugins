@@ -2,22 +2,17 @@ package main
 
 import (
 	"context"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
-	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
 )
-
-//go:embed fdbase-extension.json
-var embeddedManifest []byte
 
 const (
 	defaultCaptureSlug      = "ext-ambient-capture"
@@ -39,10 +34,11 @@ const (
 type Config struct {
 	Slug              string
 	Version           string
-	Transport         string // "reverse_ws" | "unix_socket" | "streamable_http"
+	Transport         string // "unix_socket" | "reverse_ws" | "streamable_http"
 	Endpoint          string
 	SocketPath        string
 	Token             string
+	DatabaseURL       string
 	HeartbeatInterval time.Duration
 	CompanyName       string
 	CompanyNameZH     string
@@ -52,18 +48,21 @@ type Config struct {
 	StorePath         string
 	MaxInputBytes     int
 	Now               func() time.Time
+	Store             DraftStorage
+	Dialer            func(ctx context.Context) (wireclient.Transport, error)
 }
 
-// Plugin serves the 6 capture/draft/quote/report tools and HTTP routes over FDBase ext/wire v2.
+// Plugin serves the 6 capture/draft/quote/report tools, REST API, and embedded Tone UI over FDBase ext/wire v2.
 type Plugin struct {
-	cfg      Config
-	manifest *extsdk.ManifestV2
-	client   *wireclient.Client
-	store    *DraftStore
-	now      func() time.Time
+	cfg       Config
+	manifest  *extsdk.ManifestV2
+	client    *wireclient.Client
+	store     DraftStorage
+	now       func() time.Time
+	closeOnce sync.Once
 }
 
-// NewPlugin validates the embedded manifest and initializes the plugin and draft store.
+// NewPlugin validates the embedded manifest and initializes the plugin and dual-mode draft storage.
 func NewPlugin(cfg Config) (*Plugin, error) {
 	m, err := extsdk.ParseManifestV2(embeddedManifest)
 	if err != nil {
@@ -80,7 +79,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		cfg.Version = m.Version
 	}
 	if strings.TrimSpace(cfg.Transport) == "" {
-		cfg.Transport = string(extsdk.TransportReverseWS)
+		cfg.Transport = string(extsdk.TransportUnixSocket)
 	}
 	if cfg.HeartbeatInterval == 0 {
 		cfg.HeartbeatInterval = 15 * time.Second
@@ -105,31 +104,51 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		cfg.Now = time.Now
 	}
 
-	store, err := NewDraftStore(StoreConfig{
+	storeCfg := StoreConfig{
 		StorePath:       cfg.StorePath,
 		CompanyName:     cfg.CompanyName,
 		CompanyNameZH:   cfg.CompanyNameZH,
 		DefaultCurrency: cfg.DefaultCurrency,
 		MinMarginPct:    cfg.MinMarginPct,
 		Now:             cfg.Now,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("init draft store: %w", err)
+	}
+
+	store := cfg.Store
+	if store == nil {
+		if strings.TrimSpace(cfg.DatabaseURL) != "" {
+			initCtx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+			pgStore, pgErr := NewPGStore(initCtx, cfg.DatabaseURL, storeCfg)
+			cancel()
+			if pgErr != nil {
+				return nil, fmt.Errorf("init app_ambient_capture pg17 store: %w", pgErr)
+			}
+			store = pgStore
+		} else {
+			memStore, memErr := NewDraftStore(storeCfg)
+			if memErr != nil {
+				return nil, fmt.Errorf("init draft store: %w", memErr)
+			}
+			store = memStore
+		}
 	}
 
 	mCopy := *m
 	mCopy.Slug = cfg.Slug
 	mCopy.Version = cfg.Version
-	if cfg.Endpoint != "" {
-		mCopy.Runtime.Endpoint = cfg.Endpoint
-	}
 	switch cfg.Transport {
 	case string(extsdk.TransportUnixSocket):
 		mCopy.Runtime.Transport = extsdk.TransportUnixSocket
+		mCopy.Runtime.Endpoint = ""
 	case string(extsdk.TransportStreamableHTTP):
 		mCopy.Runtime.Transport = extsdk.TransportStreamableHTTP
+		if cfg.Endpoint != "" {
+			mCopy.Runtime.Endpoint = cfg.Endpoint
+		}
 	default:
 		mCopy.Runtime.Transport = extsdk.TransportReverseWS
+		if cfg.Endpoint != "" {
+			mCopy.Runtime.Endpoint = cfg.Endpoint
+		}
 	}
 
 	p := &Plugin{
@@ -150,11 +169,15 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			"cap.capture.autofill/v1",
+			"http.assets",
 			wireclient.MethodToolList,
 			wireclient.MethodToolInvoke,
 			wireclient.MethodHTTPInvoke,
 			wireclient.MethodPluginHealth,
+			wireclient.MethodRPCCancel,
 		},
+		Reconnect: cfg.Dialer == nil,
+		Dialer:    p.wrapDialer(cfg),
 	})
 
 	p.client.HandleHealth(func(_ context.Context) extsdk.HealthStatus {
@@ -164,6 +187,12 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 			State:     "ready",
 			Message:   fmt.Sprintf("拍照语音自动录单引擎就绪 (草稿 %d / 已确认 %d / 已驳回 %d / 总计 %d)", pending, confirmed, rejected, total),
 			CheckedAt: p.now().UTC(),
+			Details: map[string]string{
+				"slug":         p.cfg.Slug,
+				"version":      p.cfg.Version,
+				"schema":       AppCaptureSchemaName,
+				"storage_mode": p.store.Mode(),
+			},
 		}
 	}).HandleTools(CaptureToolSpecs(cfg.Slug), p.executeTool).
 		HandleHTTP(p.handleWireHTTP)
@@ -312,14 +341,34 @@ func (p *Plugin) Run(ctx context.Context) error {
 	return err
 }
 
-// Close releases plugin resources (no-op for local store, kept for lifecycle parity).
-func (p *Plugin) Close() {}
+// Close releases the wire client and backing storage pool cleanly (safe to call multiple times).
+func (p *Plugin) Close() {
+	if p == nil {
+		return
+	}
+	p.closeOnce.Do(func() {
+		if p.client != nil {
+			_ = p.client.Close()
+		}
+		if p.store != nil {
+			p.store.Close()
+		}
+	})
+}
 
 // Ready returns a channel closed once plugin.register succeeds.
 func (p *Plugin) Ready() <-chan struct{} { return p.client.Ready() }
 
 // ManifestV2 returns the validated embedded ManifestV2.
 func (p *Plugin) ManifestV2() *extsdk.ManifestV2 { return p.manifest }
+
+// StorageMode reports the active persistence backend ("pg17" or "memory").
+func (p *Plugin) StorageMode() string {
+	if p == nil || p.store == nil {
+		return StorageModeMemory
+	}
+	return p.store.Mode()
+}
 
 // Dispatch exposes direct ext/wire v2 JSON-RPC dispatch for deterministic unit tests.
 func (p *Plugin) Dispatch(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *wireclient.RPCError) {
@@ -331,7 +380,7 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 	case ToolCaptureIngest:
 		var in IngestInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
 		if len(in.RawText) > p.cfg.MaxInputBytes {
 			return &extsdk.ToolResult{
@@ -341,7 +390,7 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		}
 		out, err := p.store.Ingest(in)
 		if err != nil {
-			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
 		data, _ := json.Marshal(out)
 		summary := fmt.Sprintf("已生成待确认草稿 %s（客户：%s，明细 %d 项，合计 %s，提醒 %d 条）。",
@@ -352,7 +401,7 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		var in ListDraftsInput
 		if len(inv.Arguments) > 0 {
 			if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-				return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+				return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 			}
 		}
 		out := p.store.List(in)
@@ -364,11 +413,11 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 	case ToolCaptureConfirmDraft:
 		var in ConfirmDraftInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
 		out, err := p.store.Confirm(in)
 		if err != nil {
-			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
 		data, _ := json.Marshal(out)
 		summary := fmt.Sprintf("单据 %s（%s）已确认入库，金额 %s；已自动生成报价确认单、待对账明细与本周工作周报。",
@@ -378,11 +427,11 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 	case ToolCaptureRejectDraft:
 		var in RejectDraftInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
 		out, err := p.store.Reject(in)
 		if err != nil {
-			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
 		data, _ := json.Marshal(out)
 		summary := fmt.Sprintf("草稿 %s 已驳回（原因：%s）。", out.Draft.ID, out.Draft.RejectReason)
@@ -391,11 +440,11 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 	case ToolCaptureRenderQuote:
 		var in RenderQuoteInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
 		out, err := p.store.RenderQuote(in)
 		if err != nil {
-			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
 		data, _ := json.Marshal(out)
 		summary := fmt.Sprintf("已生成报价单 %s（语言：%s，有效期至 %s）。", out.QuoteNo, out.Language, out.ValidUntil)
@@ -405,12 +454,12 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		var in WeeklyReportInput
 		if len(inv.Arguments) > 0 {
 			if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-				return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+				return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 			}
 		}
 		out, err := p.store.WeeklyReport(in)
 		if err != nil {
-			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
 		data, _ := json.Marshal(out)
 		summary := fmt.Sprintf("已生成 %s 工作周报（已确认 %d 单，待确认 %d 单）。", out.Week, out.ConfirmedCount, out.PendingCount)
@@ -422,176 +471,6 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 			Message: fmt.Sprintf("unknown capture tool %q", inv.ToolName),
 		}
 	}
-}
-
-func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
-	cleanPath := "/" + strings.TrimLeft(strings.TrimSpace(req.Path), "/")
-	cleanPath = strings.TrimRight(cleanPath, "/")
-	if cleanPath == "" {
-		cleanPath = "/"
-	}
-	method := strings.ToUpper(strings.TrimSpace(req.Method))
-	q, _ := url.ParseQuery(req.Query)
-
-	switch {
-	case cleanPath == "/healthz" && method == http.MethodGet:
-		total, pending, confirmed, rejected := p.store.Stats()
-		return wireclient.JSONResponse(http.StatusOK, map[string]any{
-			"healthy":   true,
-			"state":     "ready",
-			"plugin":    p.cfg.Slug,
-			"version":   p.cfg.Version,
-			"total":     total,
-			"pending":   pending,
-			"confirmed": confirmed,
-			"rejected":  rejected,
-		}), nil
-
-	case cleanPath == "/ingest" && method == http.MethodPost:
-		var in IngestInput
-		if err := json.Unmarshal(req.Body, &in); err != nil {
-			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid ingest payload"}), nil
-		}
-		if len(in.RawText) > p.cfg.MaxInputBytes {
-			return wireclient.JSONResponse(http.StatusRequestEntityTooLarge, map[string]string{
-				"error": fmt.Sprintf("raw_text exceeds max_input_bytes (%d)", p.cfg.MaxInputBytes),
-			}), nil
-		}
-		if strings.TrimSpace(in.Owner) == "" && strings.TrimSpace(req.Principal.UserID) != "" {
-			in.Owner = req.Principal.UserID
-		}
-		out, err := p.store.Ingest(in)
-		if err != nil {
-			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": scrubSecrets(err.Error(), p.cfg.Token)}), nil
-		}
-		status := http.StatusCreated
-		if out.Idempotent {
-			status = http.StatusOK
-		}
-		return wireclient.JSONResponse(status, out), nil
-
-	case cleanPath == "/drafts" && method == http.MethodGet:
-		limit, _ := strconv.Atoi(q.Get("limit"))
-		offset, _ := strconv.Atoi(q.Get("offset"))
-		out := p.store.List(ListDraftsInput{
-			Status:     q.Get("status"),
-			Owner:      q.Get("owner"),
-			SourceType: q.Get("source_type"),
-			Customer:   q.Get("customer"),
-			Limit:      limit,
-			Offset:     offset,
-		})
-		return wireclient.JSONResponse(http.StatusOK, out), nil
-
-	case cleanPath == "/reports/weekly" && (method == http.MethodGet || method == http.MethodPost):
-		var in WeeklyReportInput
-		if method == http.MethodPost && len(req.Body) > 0 {
-			if err := json.Unmarshal(req.Body, &in); err != nil {
-				return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid weekly report payload"}), nil
-			}
-		}
-		if in.Week == "" {
-			in.Week = q.Get("week")
-		}
-		if in.Date == "" {
-			in.Date = q.Get("date")
-		}
-		if in.Owner == "" {
-			in.Owner = q.Get("owner")
-		}
-		rep, err := p.store.WeeklyReport(in)
-		if err != nil {
-			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": scrubSecrets(err.Error(), p.cfg.Token)}), nil
-		}
-		return wireclient.JSONResponse(http.StatusOK, rep), nil
-
-	case strings.HasPrefix(cleanPath, "/drafts/"):
-		rest := strings.TrimPrefix(cleanPath, "/drafts/")
-		parts := strings.Split(rest, "/")
-		draftID := strings.TrimSpace(parts[0])
-		if draftID == "" || strings.Contains(draftID, "..") {
-			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid draft_id"}), nil
-		}
-
-		// GET /drafts/{id}
-		if len(parts) == 1 && method == http.MethodGet {
-			d, err := p.store.Get(draftID)
-			if err != nil {
-				return httpErrorResponse(err, p.cfg.Token), nil
-			}
-			return wireclient.JSONResponse(http.StatusOK, d), nil
-		}
-
-		// POST /drafts/{id}/confirm
-		if len(parts) == 2 && parts[1] == "confirm" && method == http.MethodPost {
-			var in ConfirmDraftInput
-			if len(req.Body) > 0 {
-				if err := json.Unmarshal(req.Body, &in); err != nil {
-					return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid confirm payload"}), nil
-				}
-			}
-			in.DraftID = draftID
-			if strings.TrimSpace(in.ConfirmedBy) == "" && strings.TrimSpace(req.Principal.UserID) != "" {
-				in.ConfirmedBy = req.Principal.UserID
-			}
-			out, err := p.store.Confirm(in)
-			if err != nil {
-				return httpErrorResponse(err, p.cfg.Token), nil
-			}
-			return wireclient.JSONResponse(http.StatusOK, out), nil
-		}
-
-		// POST /drafts/{id}/reject
-		if len(parts) == 2 && parts[1] == "reject" && method == http.MethodPost {
-			var in RejectDraftInput
-			if len(req.Body) > 0 {
-				if err := json.Unmarshal(req.Body, &in); err != nil {
-					return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid reject payload"}), nil
-				}
-			}
-			in.DraftID = draftID
-			if strings.TrimSpace(in.RejectedBy) == "" && strings.TrimSpace(req.Principal.UserID) != "" {
-				in.RejectedBy = req.Principal.UserID
-			}
-			out, err := p.store.Reject(in)
-			if err != nil {
-				return httpErrorResponse(err, p.cfg.Token), nil
-			}
-			return wireclient.JSONResponse(http.StatusOK, out), nil
-		}
-
-		// GET or POST /drafts/{id}/quote
-		if len(parts) == 2 && parts[1] == "quote" && (method == http.MethodGet || method == http.MethodPost) {
-			var in RenderQuoteInput
-			if method == http.MethodPost && len(req.Body) > 0 {
-				if err := json.Unmarshal(req.Body, &in); err != nil {
-					return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid quote payload"}), nil
-				}
-			}
-			in.DraftID = draftID
-			if in.Language == "" {
-				in.Language = q.Get("lang")
-			}
-			if in.CompanyName == "" {
-				in.CompanyName = q.Get("company_name")
-			}
-			if in.CompanyNameZH == "" {
-				in.CompanyNameZH = q.Get("company_name_zh")
-			}
-			if in.ValidDays == 0 {
-				if vd, err := strconv.Atoi(q.Get("valid_days")); err == nil && vd > 0 {
-					in.ValidDays = vd
-				}
-			}
-			out, err := p.store.RenderQuote(in)
-			if err != nil {
-				return httpErrorResponse(err, p.cfg.Token), nil
-			}
-			return wireclient.JSONResponse(http.StatusOK, out), nil
-		}
-	}
-
-	return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "route not found"}), nil
 }
 
 func httpErrorResponse(err error, secrets ...string) wireclient.HTTPInvokeResult {
@@ -612,7 +491,7 @@ func httpErrorResponse(err error, secrets ...string) wireclient.HTTPInvokeResult
 func scrubSecrets(msg string, secrets ...string) string {
 	out := msg
 	for _, s := range secrets {
-		if len(s) >= 4 {
+		if len(strings.TrimSpace(s)) >= 4 {
 			out = strings.ReplaceAll(out, s, "[REDACTED]")
 		}
 	}

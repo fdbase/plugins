@@ -37,6 +37,7 @@ const (
 
 var (
 	ErrPortalNotFound    = errors.New("portal link not found")
+	ErrDisputeNotFound   = errors.New("portal dispute not found")
 	ErrPortalRevoked     = errors.New("portal link has been revoked")
 	ErrPortalLocked      = errors.New("portal document is locked after e-signoff")
 	ErrPortalUnsigned    = errors.New("portal document has not been signed yet")
@@ -47,7 +48,20 @@ var (
 	ErrWeakSigningSecret = errors.New("signing_secret must be at least 16 bytes")
 	ErrInvalidInput      = errors.New("invalid input")
 	ErrInvalidDataDir    = errors.New("invalid data_dir path")
+	ErrUnauthorized      = errors.New("authentication required for internal portal workbench")
+	ErrForbidden         = errors.New("insufficient permissions for internal portal action")
 )
+
+// PortalSummary provides aggregate status counters for the internal management workbench.
+type PortalSummary struct {
+	Total        int `json:"total"`
+	Active       int `json:"active"`
+	Disputed     int `json:"disputed"`
+	Signed       int `json:"signed"`
+	Revoked      int `json:"revoked"`
+	Expired      int `json:"expired"`
+	OpenDisputes int `json:"open_disputes"`
+}
 
 // PortalTokenClaims holds signed, non-confidential metadata embedded inside an HMAC-SHA256 portal token.
 type PortalTokenClaims struct {

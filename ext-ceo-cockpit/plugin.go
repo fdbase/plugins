@@ -30,29 +30,33 @@ const (
 	ToolMorningBrief      = "cockpit.morning_brief"
 )
 
-// Config configures the ext-ceo-cockpit plugin.
+// Config configures the ext-ceo-cockpit L2 plugin.
 type Config struct {
 	Slug              string
 	Version           string
-	Transport         string // "reverse_ws" | "unix_socket" | "streamable_http"
+	Transport         string // "unix_socket" | "reverse_ws" | "streamable_http"
 	Endpoint          string
 	SocketPath        string
 	Token             string
+	DatabaseURL       string
 	HeartbeatInterval time.Duration
 	Thresholds        CockpitThresholds
+	Store             CockpitStorage
 	Now               func() time.Time
+	Dialer            func(ctx context.Context) (wireclient.Transport, error)
 }
 
-// Plugin serves the 5 Executive Profit Cockpit tools and HTTP endpoints over FDBase ext/wire v2.
+// Plugin serves the 5 Executive Profit Cockpit tools, REST API, and embedded Tone UI SPA over FDBase ext/wire v2.
 type Plugin struct {
 	cfg      Config
 	manifest *extsdk.ManifestV2
 	client   *wireclient.Client
-	store    *CockpitStore
+	store    CockpitStorage
 	now      func() time.Time
 }
 
-// NewPlugin validates the embedded ManifestV2 and builds the ext-ceo-cockpit plugin.
+// NewPlugin validates the embedded ManifestV2 and builds the ext-ceo-cockpit L2 plugin.
+// When Store is nil and DatabaseURL is empty, it falls back automatically to an in-memory store.
 func NewPlugin(cfg Config) (*Plugin, error) {
 	m, err := extsdk.ParseManifestV2(embeddedManifest)
 	if err != nil {
@@ -69,7 +73,10 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		cfg.Version = m.Version
 	}
 	if strings.TrimSpace(cfg.Transport) == "" {
-		cfg.Transport = string(extsdk.TransportReverseWS)
+		cfg.Transport = string(m.Runtime.Transport)
+		if cfg.Transport == "" {
+			cfg.Transport = string(extsdk.TransportUnixSocket)
+		}
 	}
 	if cfg.HeartbeatInterval == 0 {
 		cfg.HeartbeatInterval = 15 * time.Second
@@ -81,22 +88,41 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 	mCopy := *m
 	mCopy.Slug = cfg.Slug
 	mCopy.Version = cfg.Version
-	if cfg.Endpoint != "" {
-		mCopy.Runtime.Endpoint = cfg.Endpoint
-	}
 	switch cfg.Transport {
 	case string(extsdk.TransportUnixSocket):
 		mCopy.Runtime.Transport = extsdk.TransportUnixSocket
+		mCopy.Runtime.Endpoint = ""
 	case string(extsdk.TransportStreamableHTTP):
 		mCopy.Runtime.Transport = extsdk.TransportStreamableHTTP
+		if cfg.Endpoint != "" {
+			mCopy.Runtime.Endpoint = cfg.Endpoint
+		}
 	default:
 		mCopy.Runtime.Transport = extsdk.TransportReverseWS
+		if cfg.Endpoint != "" {
+			mCopy.Runtime.Endpoint = cfg.Endpoint
+		}
+	}
+
+	store := cfg.Store
+	if store == nil {
+		if dsn := strings.TrimSpace(cfg.DatabaseURL); dsn != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			pgStore, pgErr := NewPGStore(ctx, dsn, cfg.Thresholds, cfg.Now)
+			cancel()
+			if pgErr != nil {
+				return nil, fmt.Errorf("init pg17 store: %s", scrubSecrets(pgErr.Error(), dsn, cfg.Token))
+			}
+			store = pgStore
+		} else {
+			store = NewCockpitStore(cfg.Thresholds, cfg.Now)
+		}
 	}
 
 	p := &Plugin{
 		cfg:      cfg,
 		manifest: &mCopy,
-		store:    NewCockpitStore(cfg.Thresholds, cfg.Now),
+		store:    store,
 		now:      cfg.Now,
 	}
 
@@ -111,24 +137,37 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			"cap.ceo.cockpit/v1",
+			"http.assets",
+			wireclient.MethodPluginHealth,
+			wireclient.MethodRPCCancel,
+			wireclient.MethodHTTPInvoke,
 			wireclient.MethodToolList,
 			wireclient.MethodToolInvoke,
-			wireclient.MethodHTTPInvoke,
-			wireclient.MethodPluginHealth,
 		},
+		Reconnect: cfg.Dialer == nil,
+		Dialer:    p.wrapDialer(cfg),
 	})
 
-	p.client.HandleHealth(func(_ context.Context) extsdk.HealthStatus {
-		return extsdk.HealthStatus{
-			Healthy:   true,
-			State:     "ready",
-			Message:   "ext-ceo-cockpit profit & risk radar ready",
-			CheckedAt: p.now().UTC(),
-		}
-	}).HandleTools(CockpitToolSpecs(cfg.Slug), p.executeTool).
+	p.client.HandleHealth(p.handleHealth).
+		HandleTools(CockpitToolSpecs(cfg.Slug), p.executeTool).
 		HandleHTTP(p.handleWireHTTP)
 
 	return p, nil
+}
+
+func (p *Plugin) handleHealth(_ context.Context) extsdk.HealthStatus {
+	return extsdk.HealthStatus{
+		Healthy:   true,
+		State:     "ready",
+		Message:   "ext-ceo-cockpit profit & risk radar ready",
+		CheckedAt: p.now().UTC(),
+		Details: map[string]string{
+			"slug":         p.cfg.Slug,
+			"version":      p.cfg.Version,
+			"schema":       AppCockpitSchemaName,
+			"storage_mode": p.store.StorageMode(),
+		},
+	}
 }
 
 // CockpitToolSpecs returns the 5 standardized ToolSpecs registered by ext-ceo-cockpit.
@@ -201,14 +240,14 @@ func CockpitToolSpecs(pluginSlug string) []extsdk.ToolSpec {
 							"type":     "object",
 							"required": []string{"invoice_id", "due_date"},
 							"properties": map[string]any{
-								"invoice_id":        map[string]any{"type": "string"},
-								"order_id":          map[string]any{"type": "string"},
-								"customer_id":       map[string]any{"type": "string"},
-								"customer_name":     map[string]any{"type": "string"},
-								"due_date":          map[string]any{"type": "string"},
+								"invoice_id":         map[string]any{"type": "string"},
+								"order_id":           map[string]any{"type": "string"},
+								"customer_id":        map[string]any{"type": "string"},
+								"customer_name":      map[string]any{"type": "string"},
+								"due_date":           map[string]any{"type": "string"},
 								"total_amount_cents": map[string]any{"type": "integer"},
-								"paid_amount_cents": map[string]any{"type": "integer"},
-								"outstanding_cents": map[string]any{"type": "integer"},
+								"paid_amount_cents":  map[string]any{"type": "integer"},
+								"outstanding_cents":  map[string]any{"type": "integer"},
 							},
 						},
 					},
@@ -295,8 +334,17 @@ func (p *Plugin) Run(ctx context.Context) error {
 	return err
 }
 
-// Close satisfies lifecycle symmetry.
-func (p *Plugin) Close() {}
+// Close shuts down the wire client and backing storage cleanly.
+func (p *Plugin) Close() error {
+	var err error
+	if p.client != nil {
+		err = p.client.Close()
+	}
+	if p.store != nil {
+		p.store.Close()
+	}
+	return err
+}
 
 // Ready returns a channel closed once plugin.register succeeds.
 func (p *Plugin) Ready() <-chan struct{} { return p.client.Ready() }
@@ -338,11 +386,11 @@ func decodeStrictJSON(raw []byte, dst any) error {
 func (p *Plugin) handleProfitBreakdown(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in ProfitBreakdownRequest
 	if err := decodeStrictJSON(rawArgs, &in); err != nil {
-		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 	}
 	res, err := AnalyzeProfitBreakdown(in, p.store.Thresholds())
 	if err != nil {
-		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
 	summary := fmt.Sprintf("真实毛利核算完成：共 %d 单，净收入 %s，真实净毛利 %s（%s），亏损红灯 %d 单。",
 		res.Summary.OrderCount, res.Summary.NetRevenueDisplay, res.Summary.TrueNetProfitDisplay, res.Summary.TrueMarginPct, res.Summary.LossOrderCount)
@@ -360,11 +408,11 @@ func (p *Plugin) handleProfitBreakdown(rawArgs json.RawMessage) (*extsdk.ToolRes
 func (p *Plugin) handleReceivablesAging(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in ReceivablesAgingRequest
 	if err := decodeStrictJSON(rawArgs, &in); err != nil {
-		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 	}
 	res, err := AnalyzeReceivablesAging(in, p.store.Thresholds(), p.now)
 	if err != nil {
-		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
 	summary := fmt.Sprintf("应收账龄分析完成（基准日 %s）：未收总额 %s，逾期 %s（%s），高危逾期 %s，涉及 %d 家逾期客户。",
 		res.AsOfDate, res.TotalReceivablesDisplay, res.TotalOverdueDisplay, res.OverdueRatePct, res.HighRiskOverdueDisplay, len(res.TopRiskCustomers))
@@ -382,11 +430,11 @@ func (p *Plugin) handleReceivablesAging(rawArgs json.RawMessage) (*extsdk.ToolRe
 func (p *Plugin) handleStagnantInventory(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in StagnantInventoryRequest
 	if err := decodeStrictJSON(rawArgs, &in); err != nil {
-		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 	}
 	res, err := AnalyzeStagnantInventory(in, p.store.Thresholds(), p.now)
 	if err != nil {
-		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
 	summary := fmt.Sprintf("库存与交付扫描完成（基准日 %s）：呆滞 SKU %d 个占款 %s；已延期订单 %d 单，临期高风险 %d 单。",
 		res.AsOfDate, res.InventorySummary.StagnantSKUCount, res.InventorySummary.StagnantValueDisplay, res.DeliverySummary.DelayedCount, res.DeliverySummary.AtRiskCount)
@@ -404,11 +452,11 @@ func (p *Plugin) handleStagnantInventory(rawArgs json.RawMessage) (*extsdk.ToolR
 func (p *Plugin) handleAnomalyAlerts(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in AnomalyAlertsRequest
 	if err := decodeStrictJSON(rawArgs, &in); err != nil {
-		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 	}
 	res, err := AnalyzeAnomalyAlerts(in, p.store.Thresholds(), p.now)
 	if err != nil {
-		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
 	summary := fmt.Sprintf("风控扫描完成：共发现 %d 条告警（红灯高危 %d 条，橙灯预警 %d 条，黄灯关注 %d 条），影响 %d 笔订单。",
 		res.Summary.TotalAlerts, res.Summary.CriticalCount, res.Summary.HighCount, res.Summary.MediumCount, res.Summary.AffectedOrderCount)
@@ -426,11 +474,11 @@ func (p *Plugin) handleAnomalyAlerts(rawArgs json.RawMessage) (*extsdk.ToolResul
 func (p *Plugin) handleMorningBrief(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in MorningBriefRequest
 	if err := decodeStrictJSON(rawArgs, &in); err != nil {
-		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 	}
 	res, err := GenerateMorningBrief(in, p.store.Thresholds(), p.now)
 	if err != nil {
-		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
 	p.store.SaveLatestBrief(res)
 	p.store.RecordAnalysis(ToolMorningBrief, res.AsOfDate, res.HealthSignal, res.Headline)
@@ -439,20 +487,56 @@ func (p *Plugin) handleMorningBrief(rawArgs json.RawMessage) (*extsdk.ToolResult
 }
 
 func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
-	cleanPath := "/" + strings.TrimLeft(strings.TrimSpace(req.Path), "/")
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
+	rawPath := strings.TrimSpace(req.Path)
+	if rawPath == "" {
+		rawPath = "/"
+	}
+
+	// 1. Static embedded Tone UI SPA served at /apps/ext-ceo-cockpit/*
+	if rawPath == "/apps/ext-ceo-cockpit" || strings.HasPrefix(rawPath, "/apps/ext-ceo-cockpit/") {
+		if method != http.MethodGet && method != http.MethodHead {
+			return wireclient.JSONResponse(http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}), nil
+		}
+		data, ct, ok := ReadEmbeddedWebAsset(rawPath)
+		if !ok {
+			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "asset not found"}), nil
+		}
+		cc := "public, max-age=300"
+		if strings.HasPrefix(ct, "text/html") {
+			cc = "no-cache"
+		}
+		if strings.HasPrefix(ct, "text/") || ct == "image/svg+xml" || ct == "application/json" {
+			return transparentTextResponse(http.StatusOK, ct, string(data), map[string]string{"Cache-Control": cc}), nil
+		}
+		return transparentBytesResponse(http.StatusOK, ct, data, map[string]string{"Cache-Control": cc}), nil
+	}
+
+	// 2. Normalize REST API path (accept both host-stripped and full /api/v1/ext/routes/ext-ceo-cockpit/* paths).
+	cleanPath := strings.TrimPrefix(rawPath, "/api/v1/ext/routes/ext-ceo-cockpit")
+	if cleanPath == "" {
+		cleanPath = "/"
+	}
+	if !strings.HasPrefix(cleanPath, "/") {
+		cleanPath = "/" + cleanPath
+	}
+	if cleanPath != "/" {
+		cleanPath = strings.TrimSuffix(cleanPath, "/")
+	}
 
 	switch {
 	case cleanPath == "/healthz" && method == http.MethodGet:
 		histCount, hasBrief := p.store.Stats()
 		return wireclient.JSONResponse(http.StatusOK, map[string]any{
-			"healthy":           true,
-			"state":             "ready",
-			"plugin":            p.cfg.Slug,
-			"version":           p.cfg.Version,
-			"history_count":     histCount,
-			"has_latest_brief":  hasBrief,
-			"checked_at":        p.now().UTC(),
+			"healthy":          true,
+			"state":            "ready",
+			"plugin":           p.cfg.Slug,
+			"version":          p.cfg.Version,
+			"schema":           AppCockpitSchemaName,
+			"storage_mode":     p.store.StorageMode(),
+			"history_count":    histCount,
+			"has_latest_brief": hasBrief,
+			"checked_at":       p.now().UTC(),
 		}), nil
 
 	case cleanPath == "/config" && method == http.MethodGet:
@@ -470,14 +554,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		return wireclient.JSONResponse(http.StatusOK, updated), nil
 
 	case cleanPath == "/history" && method == http.MethodGet:
-		limit := 50
-		if q, err := url.ParseQuery(req.Query); err == nil {
-			if rawLim := strings.TrimSpace(q.Get("limit")); rawLim != "" {
-				if parsed, err := strconv.Atoi(rawLim); err == nil && parsed > 0 {
-					limit = parsed
-				}
-			}
-		}
+		limit := parseLimitQuery(req.Query, 50)
 		records := p.store.History(limit)
 		return wireclient.JSONResponse(http.StatusOK, map[string]any{
 			"count":   len(records),
@@ -488,6 +565,25 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		brief, ok := p.store.LatestBrief()
 		if !ok {
 			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "no morning brief generated yet"}), nil
+		}
+		return wireclient.JSONResponse(http.StatusOK, brief), nil
+
+	case cleanPath == "/briefs" && method == http.MethodGet:
+		limit := parseLimitQuery(req.Query, 20)
+		briefs := p.store.ListBriefs(limit)
+		return wireclient.JSONResponse(http.StatusOK, map[string]any{
+			"count":  len(briefs),
+			"briefs": briefs,
+		}), nil
+
+	case strings.HasPrefix(cleanPath, "/briefs/") && method == http.MethodGet:
+		id := strings.TrimPrefix(cleanPath, "/briefs/")
+		if strings.Contains(id, "/") || strings.TrimSpace(id) == "" {
+			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "brief not found"}), nil
+		}
+		brief, ok := p.store.GetBrief(id)
+		if !ok {
+			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "brief not found"}), nil
 		}
 		return wireclient.JSONResponse(http.StatusOK, brief), nil
 
@@ -509,6 +605,18 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 	default:
 		return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "route not found"}), nil
 	}
+}
+
+func parseLimitQuery(rawQuery string, fallback int) int {
+	limit := fallback
+	if q, err := url.ParseQuery(rawQuery); err == nil {
+		if rawLim := strings.TrimSpace(q.Get("limit")); rawLim != "" {
+			if parsed, err := strconv.Atoi(rawLim); err == nil && parsed > 0 {
+				limit = parsed
+			}
+		}
+	}
+	return limit
 }
 
 func (p *Plugin) httpRunTool(fn func(json.RawMessage) (*extsdk.ToolResult, error), body json.RawMessage) wireclient.HTTPInvokeResult {

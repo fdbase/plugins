@@ -24,6 +24,15 @@ func envOrDefault(key, fallback string) string {
 	return fallback
 }
 
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
 func envIntOrDefault(key string, fallback int) int {
 	raw := strings.TrimSpace(os.Getenv(key))
 	if raw == "" {
@@ -52,15 +61,16 @@ func splitCSV(raw string) []string {
 
 func main() {
 	var (
-		transport        = flag.String("transport", envOrDefault("FDBASE_WIRE_TRANSPORT", "reverse_ws"), "wire v2 transport: reverse_ws | unix_socket | streamable_http")
-		endpoint         = flag.String("endpoint", envOrDefault("FDBASE_WIRE_ENDPOINT", "ws://127.0.0.1:8080/api/v1/ext/wire/ws"), "host Reverse WS or Streamable HTTP endpoint")
-		sockPath         = flag.String("socket", envOrDefault("FDBASE_WIRE_SOCKET", ""), "host Unix Domain Socket path")
+		transport        = flag.String("transport", envOrDefault("FDBASE_WIRE_TRANSPORT", "unix_socket"), "wire v2 transport: unix_socket | reverse_ws | streamable_http")
+		sockPath         = flag.String("socket", os.Getenv("FDBASE_WIRE_SOCKET"), "host Unix Domain Socket path")
+		endpoint         = flag.String("endpoint", firstNonEmpty(os.Getenv("FDBASE_WIRE_URL"), os.Getenv("FDBASE_WIRE_ENDPOINT"), "ws://127.0.0.1:8080/api/v1/ext/wire/ws"), "host Reverse WS or Streamable HTTP endpoint")
 		token            = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
+		dbURL            = flag.String("database-url", firstNonEmpty(os.Getenv("FDBASE_PLUGIN_DATABASE_URL"), os.Getenv("FDBASE_APP_DSN")), "isolated PostgreSQL 17 app_external_portal database URL (memory/file fallback when empty)")
 		heartbeat        = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
 		signingSecret    = flag.String("signing-secret", os.Getenv("PORTAL_SIGNING_SECRET"), "HMAC-SHA256 signing secret (>= 16 bytes; random ephemeral key if omitted)")
 		publicBaseURL    = flag.String("public-base-url", envOrDefault("PORTAL_PUBLIC_BASE_URL", defaultPublicBaseURL), "Base URL used to build shareable partner reconciliation links")
 		defaultTTL       = flag.Int("default-ttl-hours", envIntOrDefault("PORTAL_DEFAULT_TTL_HOURS", defaultTTLHours), "Default link validity in hours")
-		dataDir          = flag.String("data-dir", envOrDefault("PORTAL_DATA_DIR", ""), "Optional local directory for atomic JSON state persistence")
+		dataDir          = flag.String("data-dir", envOrDefault("PORTAL_DATA_DIR", ""), "Optional local directory for atomic JSON state persistence when database-url is empty")
 		extraStripFields = flag.String("extra-strip-fields", envOrDefault("PORTAL_EXTRA_STRIP_FIELDS", ""), "Optional comma-separated extra confidential fields to strip")
 		listenAddr       = flag.String("listen", envOrDefault("PORTAL_LISTEN_ADDR", ""), "Optional standalone HTTP listen address for direct guest portal access")
 	)
@@ -73,6 +83,7 @@ func main() {
 		Endpoint:          *endpoint,
 		SocketPath:        *sockPath,
 		Token:             *token,
+		DatabaseURL:       *dbURL,
 		HeartbeatInterval: *heartbeat,
 		SigningSecret:     *signingSecret,
 		PublicBaseURL:     *publicBaseURL,
@@ -81,10 +92,16 @@ func main() {
 		ExtraStripFields:  splitCSV(*extraStripFields),
 	})
 	if err != nil {
-		slog.Error("init ext-external-portal failed", "error", scrubSecrets(err.Error(), *token, *signingSecret))
+		slog.Error("init ext-external-portal failed", "error", scrubSecrets(err.Error(), *token, *signingSecret, *dbURL))
 		os.Exit(1)
 	}
 	defer plug.Close()
+
+	if plug.StorageMode() == "pg17" {
+		slog.Info("ext-external-portal connected to isolated PostgreSQL 17 schema", "schema", AppExternalPortalSchemaName)
+	} else {
+		slog.Warn("FDBASE_PLUGIN_DATABASE_URL not set; running ext-external-portal with fallback store", "mode", plug.StorageMode())
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -104,13 +121,13 @@ func main() {
 		go func() {
 			slog.Info("ext-external-portal standalone HTTP listening", "addr", addr)
 			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				slog.Error("standalone HTTP server error", "error", scrubSecrets(err.Error(), *token, *signingSecret))
+				slog.Error("standalone HTTP server error", "error", scrubSecrets(err.Error(), *token, *signingSecret, *dbURL))
 			}
 		}()
 	}
 
 	if err := plug.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-		slog.Error("ext-external-portal exited with error", "error", scrubSecrets(err.Error(), *token, *signingSecret))
+		slog.Error("ext-external-portal exited with error", "error", scrubSecrets(err.Error(), *token, *signingSecret, *dbURL))
 		os.Exit(1)
 	}
 }

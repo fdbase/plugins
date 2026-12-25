@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>拍照语音录单 · FDBase</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="cap-shell">
+    <header class="cap-header">
+      <div class="cap-header-left">
+        <h1 class="cap-title">拍照语音录单</h1>
+        <span id="storage-pill" class="cap-badge">就绪</span>
+      </div>
+      <nav class="cap-tabs" role="tablist" aria-label="录单工作台视图">
+        <button class="cap-tab is-active" role="tab" data-view="pending" aria-selected="true">待确认草稿</button>
+        <button class="cap-tab" role="tab" data-view="confirmed" aria-selected="false">已确认单据</button>
+        <button class="cap-tab" role="tab" data-view="weekly" aria-selected="false">工作周报</button>
+      </nav>
+      <div class="cap-header-right">
+        <button id="btn-refresh" class="cap-btn" type="button">刷新</button>
+        <button id="btn-open-ingest" class="cap-btn cap-btn-primary" type="button">快速录单</button>
+      </div>
+    </header>
+
+    <div id="status-banner" class="cap-banner is-hidden" role="status" aria-live="polite"></div>
+
+    <main id="view-root" class="cap-main" tabindex="-1"></main>
+
+    <!-- L0 <= 4 fields Quick Capture Modal (Tone UI Progressive Disclosure) -->
+    <dialog id="modal-ingest" class="cap-dialog" aria-labelledby="modal-ingest-title">
+      <form id="form-ingest" method="dialog" class="cap-form">
+        <div class="cap-dialog-head">
+          <h2 id="modal-ingest-title">快速录单</h2>
+          <button type="button" class="cap-icon-btn" data-close-dialog="modal-ingest" aria-label="关闭">×</button>
+        </div>
+        <div class="cap-sample-bar">
+          <span class="cap-muted">把邮件、语音转文字、拍照识别文字或聊天转发粘进来，系统自动拆单并检查错漏</span>
+          <button type="button" id="btn-fill-sample" class="cap-btn cap-btn-sm">填入示例</button>
+        </div>
+        <div class="cap-l0-fields">
+          <label class="cap-field">
+            <span>来源类型</span>
+            <select name="source_type" required>
+              <option value="voice_transcript" selected>口述语音转文字</option>
+              <option value="email">询盘/订单邮件</option>
+              <option value="ocr_text">单据拍照识别</option>
+              <option value="chat_forward">聊天记录转发</option>
+            </select>
+          </label>
+          <label class="cap-field">
+            <span>原始文字内容</span>
+            <textarea name="raw_text" rows="5" required placeholder="直接粘贴客户发来的文字、语音转写或送货单识别内容"></textarea>
+          </label>
+          <div class="cap-field-row">
+            <label class="cap-field">
+              <span>跟单人</span>
+              <input name="owner" type="text" placeholder="例如：李明">
+            </label>
+            <label class="cap-field">
+              <span>默认币种</span>
+              <select name="default_currency">
+                <option value="CNY" selected>人民币 (CNY)</option>
+                <option value="USD">美元 (USD)</option>
+                <option value="EUR">欧元 (EUR)</option>
+                <option value="GBP">英镑 (GBP)</option>
+                <option value="HKD">港币 (HKD)</option>
+                <option value="JPY">日元 (JPY)</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <details class="l2-disclosure">
+          <summary>更多设置（成本参考、底线毛利、来源编号与备注）</summary>
+          <div class="cap-l2-body">
+            <div class="cap-field-row">
+              <label class="cap-field">
+                <span>底线毛利 (%)</span>
+                <input name="min_margin_pct" type="number" min="0" max="95" step="0.5" placeholder="留空按默认 15%">
+              </label>
+              <label class="cap-field">
+                <span>来源编号</span>
+                <input name="source_ref" type="text" placeholder="可选：邮件号或文件编号">
+              </label>
+            </div>
+            <label class="cap-field">
+              <span>参考成本价（每行一条：品名或型号=单价，例如 智能台灯=95）</span>
+              <textarea name="cost_catalog_text" rows="2" placeholder="BT-200=12.5&#10;智能台灯=95"></textarea>
+            </label>
+            <label class="cap-field">
+              <span>补充备注</span>
+              <input name="notes" type="text" placeholder="可选：付款方式、包装要求等">
+            </label>
+          </div>
+        </details>
+        <div class="cap-dialog-foot">
+          <button type="button" class="cap-btn" data-close-dialog="modal-ingest">取消</button>
+          <button type="submit" class="cap-btn cap-btn-primary">识别并生成草稿</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Reject Draft Modal -->
+    <dialog id="modal-reject" class="cap-dialog" aria-labelledby="modal-reject-title">
+      <form id="form-reject" method="dialog" class="cap-form">
+        <div class="cap-dialog-head">
+          <h2 id="modal-reject-title">驳回订单草稿</h2>
+          <button type="button" class="cap-icon-btn" data-close-dialog="modal-reject" aria-label="关闭">×</button>
+        </div>
+        <input type="hidden" name="draft_id" value="">
+        <p id="reject-target-label" class="cap-muted"></p>
+        <label class="cap-field">
+          <span>驳回原因</span>
+          <input name="reason" type="text" required placeholder="例如：客户取消询盘、重复转发、价格待重新核对">
+        </label>
+        <div class="cap-dialog-foot">
+          <button type="button" class="cap-btn" data-close-dialog="modal-reject">取消</button>
+          <button type="submit" class="cap-btn cap-btn-danger">确认驳回</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Edit Draft Modal -->
+    <dialog id="modal-edit" class="cap-dialog cap-dialog-wide" aria-labelledby="modal-edit-title">
+      <form id="form-edit" method="dialog" class="cap-form">
+        <div class="cap-dialog-head">
+          <h2 id="modal-edit-title">修改草稿并重新检查</h2>
+          <button type="button" class="cap-icon-btn" data-close-dialog="modal-edit" aria-label="关闭">×</button>
+        </div>
+        <input type="hidden" name="draft_id" value="">
+        <div class="cap-field-row">
+          <label class="cap-field">
+            <span>客户名称</span>
+            <input name="customer_name" type="text" required placeholder="填写客户或公司名称">
+          </label>
+          <label class="cap-field">
+            <span>交货日期</span>
+            <input name="delivery_date" type="date">
+          </label>
+        </div>
+        <div class="cap-field-row">
+          <label class="cap-field">
+            <span>联系人</span>
+            <input name="contact_name" type="text" placeholder="联系人姓名">
+          </label>
+          <label class="cap-field">
+            <span>联系电话</span>
+            <input name="contact_phone" type="text" placeholder="手机号或座机">
+          </label>
+          <label class="cap-field">
+            <span>邮箱</span>
+            <input name="contact_email" type="email" placeholder="客户邮箱">
+          </label>
+        </div>
+        <div class="cap-field-row">
+          <label class="cap-field">
+            <span>币种</span>
+            <select name="currency">
+              <option value="CNY">CNY</option>
+              <option value="USD">USD</option>
+              <option value="EUR">EUR</option>
+              <option value="GBP">GBP</option>
+              <option value="HKD">HKD</option>
+              <option value="JPY">JPY</option>
+            </select>
+          </label>
+          <label class="cap-field">
+            <span>跟单人</span>
+            <input name="owner" type="text">
+          </label>
+        </div>
+        <div class="cap-edit-items-head">
+          <span class="cap-label-strong">商品明细</span>
+          <button type="button" id="btn-add-edit-item" class="cap-btn cap-btn-sm">加一行商品</button>
+        </div>
+        <div id="edit-items-list" class="cap-edit-items"></div>
+        <label class="cap-field">
+          <span>备注</span>
+          <input name="notes" type="text" placeholder="补充备注">
+        </label>
+        <div class="cap-dialog-foot">
+          <button type="button" class="cap-btn" data-close-dialog="modal-edit">取消</button>
+          <button type="submit" class="cap-btn cap-btn-primary">保存修改并复检</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Document Preview Modal (Quote / Reconciliation) -->
+    <dialog id="modal-doc" class="cap-dialog cap-dialog-wide" aria-labelledby="modal-doc-title">
+      <div class="cap-form">
+        <div class="cap-dialog-head">
+          <h2 id="modal-doc-title">单据预览</h2>
+          <button type="button" class="cap-icon-btn" data-close-dialog="modal-doc" aria-label="关闭">×</button>
+        </div>
+        <div id="doc-toolbar" class="cap-doc-toolbar"></div>
+        <div id="doc-body" class="cap-doc-body"></div>
+        <div class="cap-dialog-foot">
+          <button type="button" id="btn-copy-doc" class="cap-btn cap-btn-primary">一键复制内容</button>
+          <button type="button" class="cap-btn" data-close-dialog="modal-doc">关闭</button>
+        </div>
+      </div>
+    </dialog>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

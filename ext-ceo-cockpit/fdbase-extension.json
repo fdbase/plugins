@@ -14,9 +14,13 @@
   "license": "Apache-2.0",
   "runtime": {
     "tier": "sidecar",
-    "transport": "reverse_ws",
-    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "transport": "unix_socket",
     "healthcheck": "/healthz"
+  },
+  "storage": {
+    "pgIsolation": "app_schema",
+    "schemaName": "app_ceo_cockpit",
+    "migrationsDir": "./migrations"
   },
   "configSchema": {
     "type": "object",
@@ -65,12 +69,15 @@
         "minimum": 10,
         "maximum": 5000,
         "title": "分析历史保留条数",
-        "description": "内存中保留的近期核算与晨报记录上限，默认 200 条。"
+        "description": "保留的近期核算与晨报记录上限，默认 200 条。"
       }
     }
   },
   "provides": [
     "cap.ceo.cockpit/v1",
+    "http.invoke",
+    "http.assets",
+    "fdb.tool.provider",
     "tool.cockpit.profit_breakdown",
     "tool.cockpit.receivables_aging",
     "tool.cockpit.stagnant_inventory",
@@ -138,5 +145,48 @@
       "space:read"
     ],
     "egressDomains": []
-  }
+  },
+  "uiSlots": [
+    {
+      "id": "ceo-cockpit-nav",
+      "slot": "nav.workspace",
+      "title": {
+        "en": "Profit Cockpit",
+        "zh-CN": "老板毛利驾驶舱"
+      },
+      "icon": "trending-up",
+      "path": "/apps/ext-ceo-cockpit",
+      "order": 40,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "id": "ceo-cockpit-workspace",
+      "slot": "view.route",
+      "title": {
+        "en": "Executive Profit Cockpit",
+        "zh-CN": "老板真实毛利驾驶舱"
+      },
+      "icon": "trending-up",
+      "path": "/apps/ext-ceo-cockpit",
+      "entry": "/apps/ext-ceo-cockpit/index.html",
+      "order": 40,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "summary_card",
+        "api_base": "/api/v1/ext/routes/ext-ceo-cockpit",
+        "static_base": "/apps/ext-ceo-cockpit"
+      }
+    }
+  ]
 }

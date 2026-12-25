@@ -28,8 +28,9 @@ var (
 		"bottom_price",
 	}
 
-	reSecretQueryParam = regexp.MustCompile(`(?i)([?&](?:access_token|token|secret|signature|sig|auth)=)[^&\s"'<>]+`)
+	reSecretQueryParam = regexp.MustCompile(`(?i)([?&](?:access_token|token|secret|signature|sig|auth|password)=)[^&\s"'<>]+`)
 	reBearerHeader     = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*)?(bearer|basic)\s+[A-Za-z0-9._~+/=-]+`)
+	reURLCredentials   = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@`)
 )
 
 // PortalTokenSigner mints and verifies HMAC-SHA256 guest portal tokens and signoff proof signatures.
@@ -379,6 +380,7 @@ func writeFileAtomic(targetPath string, data []byte) error {
 func scrubSecrets(msg string, literals ...string) string {
 	out := reSecretQueryParam.ReplaceAllString(msg, "${1}[REDACTED]")
 	out = reBearerHeader.ReplaceAllString(out, "${1}${2} [REDACTED]")
+	out = reURLCredentials.ReplaceAllString(out, "${1}[REDACTED]@")
 	for _, lit := range literals {
 		lit = strings.TrimSpace(lit)
 		if len(lit) >= 6 {

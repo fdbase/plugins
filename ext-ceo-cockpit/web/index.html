@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>老板真实毛利驾驶舱 · FDBase</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="ck-shell">
+    <header class="ck-header">
+      <div class="ck-header-left">
+        <h1 class="ck-title">老板真实毛利驾驶舱</h1>
+        <label class="sr-only" for="brief-select">选择历史晨报</label>
+        <select id="brief-select" class="ck-select" aria-label="选择历史晨报">
+          <option value="">暂无历史晨报</option>
+        </select>
+      </div>
+      <nav class="ck-tabs" role="tablist" aria-label="驾驶舱视图">
+        <button class="ck-tab is-active" role="tab" data-view="brief" aria-selected="true">今日晨报</button>
+        <button class="ck-tab" role="tab" data-view="profit" aria-selected="false">毛利与风控</button>
+        <button class="ck-tab" role="tab" data-view="ar-inv" aria-selected="false">应收与库存</button>
+        <button class="ck-tab" role="tab" data-view="settings" aria-selected="false">警戒线设置</button>
+      </nav>
+      <div class="ck-header-right">
+        <button id="btn-demo-brief" class="ck-btn" type="button">体验示例账本</button>
+        <button id="btn-quick-run" class="ck-btn ck-btn-primary" type="button">快速录单核算</button>
+      </div>
+    </header>
+
+    <div id="status-banner" class="ck-banner is-hidden" role="status" aria-live="polite"></div>
+
+    <main id="view-root" class="ck-main" tabindex="-1"></main>
+
+    <!-- L0 <= 4 fields Quick Entry & Profit Calculation Modal (Progressive Disclosure) -->
+    <dialog id="modal-quick-run" class="ck-dialog" aria-labelledby="modal-quick-run-title">
+      <form id="form-quick-run" method="dialog" class="ck-form">
+        <div class="ck-dialog-head">
+          <h2 id="modal-quick-run-title">快速录单核算真实毛利</h2>
+          <button type="button" class="ck-icon-btn" data-close-dialog="modal-quick-run" aria-label="关闭">×</button>
+        </div>
+        <div class="ck-l0-fields">
+          <div class="ck-field-row">
+            <label class="ck-field">
+              <span>公司或账套名称</span>
+              <input name="company_name" type="text" required value="本公司" placeholder="例如：华东工贸有限公司" autocomplete="off">
+            </label>
+            <label class="ck-field">
+              <span>客户名称</span>
+              <input name="customer_name" type="text" required placeholder="例如：阿尔法外贸" autocomplete="off">
+            </label>
+          </div>
+          <div class="ck-field-row">
+            <label class="ck-field">
+              <span>订单收款金额（元）</span>
+              <input name="gross_revenue" type="text" inputmode="decimal" required placeholder="例如：100000.00" autocomplete="off">
+            </label>
+            <label class="ck-field">
+              <span>采购与制造成本（元）</span>
+              <input name="procurement_cost" type="text" inputmode="decimal" required placeholder="例如：68000.00" autocomplete="off">
+            </label>
+          </div>
+        </div>
+
+        <details class="l2-disclosure">
+          <summary>展开填写隐性费用、应收账款与库存明细（选填）</summary>
+          <div class="ck-l2-body">
+            <div class="ck-field-row">
+              <label class="ck-field">
+                <span>订单号</span>
+                <input name="order_id" type="text" placeholder="留空自动生成">
+              </label>
+              <label class="ck-field">
+                <span>产品名称</span>
+                <input name="product_name" type="text" placeholder="例如：400W 无刷电机">
+              </label>
+              <label class="ck-field">
+                <span>业务员</span>
+                <input name="salesperson_name" type="text" placeholder="例如：林伟">
+              </label>
+            </div>
+            <div class="ck-field-row">
+              <label class="ck-field">
+                <span>海运与物流费（元）</span>
+                <input name="freight_cost" type="text" inputmode="decimal" placeholder="0.00">
+              </label>
+              <label class="ck-field">
+                <span>退货退款（元）</span>
+                <input name="return_refund" type="text" inputmode="decimal" placeholder="0.00">
+              </label>
+              <label class="ck-field">
+                <span>客户返点（元）</span>
+                <input name="customer_rebate" type="text" inputmode="decimal" placeholder="0.00">
+              </label>
+            </div>
+            <div class="ck-field-row">
+              <label class="ck-field">
+                <span>汇率损益（元，汇盈填负数）</span>
+                <input name="fx_loss" type="text" inputmode="decimal" placeholder="0.00">
+              </label>
+              <label class="ck-field">
+                <span>委外与包材杂费（元）</span>
+                <input name="misc_cost" type="text" inputmode="decimal" placeholder="0.00">
+              </label>
+            </div>
+            <div class="ck-field-row">
+              <label class="ck-field">
+                <span>未收账款金额（元，选填）</span>
+                <input name="invoice_outstanding" type="text" inputmode="decimal" placeholder="0.00">
+              </label>
+              <label class="ck-field">
+                <span>应收账款到期日</span>
+                <input name="invoice_due_date" type="date">
+              </label>
+            </div>
+            <div class="ck-field-row">
+              <label class="ck-field">
+                <span>滞销物料品名（选填）</span>
+                <input name="stock_product" type="text" placeholder="例如：老款控制板">
+              </label>
+              <label class="ck-field">
+                <span>库存占用资金（元）</span>
+                <input name="stock_value" type="text" inputmode="decimal" placeholder="0.00">
+              </label>
+              <label class="ck-field">
+                <span>未动销天数</span>
+                <input name="stock_days_idle" type="number" min="0" max="3650" placeholder="120">
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <div class="ck-dialog-foot">
+          <button type="button" class="ck-btn" data-close-dialog="modal-quick-run">取消</button>
+          <button type="submit" class="ck-btn ck-btn-primary">立即核算并生成晨报</button>
+        </div>
+      </form>
+    </dialog>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
