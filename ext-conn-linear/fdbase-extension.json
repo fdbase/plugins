@@ -1,0 +1,90 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-conn-linear",
+  "slug": "ext-conn-linear",
+  "version": "0.9.0",
+  "name": {
+    "en": "Linear",
+    "zh-CN": "Linear"
+  },
+  "description": {
+    "en": "Two-way sync for Linear issues, cycles, and comments with FDBase.",
+    "zh-CN": "双向同步 Linear 议题、迭代周期与评论。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "linear_api_key"
+    ],
+    "properties": {
+      "linear_api_key": {
+        "type": "string",
+        "title": "Linear API Key or OAuth Token",
+        "description": "Linear Personal API Key or OAuth 2.0 Bearer token stored exclusively in the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "webhook_secret": {
+        "type": "string",
+        "title": "Webhook Signing Secret",
+        "description": "Linear webhook signing secret used to verify Linear-Signature HMAC-SHA256 headers.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "team_id": {
+        "type": "string",
+        "title": "Team ID",
+        "description": "Optional Linear team UUID used to scope synchronized issues."
+      },
+      "team_key": {
+        "type": "string",
+        "title": "Team Key",
+        "description": "Optional Linear team key (e.g. ENG) used to filter issues when team_id is not set."
+      },
+      "board_ref": {
+        "type": "string",
+        "title": "Target Board Reference",
+        "description": "Optional FDBase project board identifier attached to projected work items."
+      },
+      "context_project_uri": {
+        "type": "string",
+        "title": "Context Project URI",
+        "description": "Optional fdb:// project context URI linked to synchronized Linear issues."
+      },
+      "webhook_max_skew_seconds": {
+        "type": "integer",
+        "default": 300,
+        "title": "Webhook Replay Window (Seconds)",
+        "description": "Maximum allowed clock skew for Linear webhookTimestamp replay protection."
+      }
+    }
+  },
+  "provides": [
+    "cap.data.connector/v1"
+  ],
+  "events": {
+    "emits": [
+      "ext.connectors.projection.synced",
+      "ext.connectors.writeback.completed"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": [
+      "api.linear.app"
+    ]
+  }
+}

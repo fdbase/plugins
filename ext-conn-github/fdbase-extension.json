@@ -1,0 +1,97 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-conn-github",
+  "slug": "ext-conn-github",
+  "version": "0.9.0",
+  "name": {
+    "en": "GitHub Issues & Projects",
+    "zh-CN": "GitHub Issues 与项目"
+  },
+  "description": {
+    "en": "Two-way sync for GitHub Issues and Projects v2 with FDBase work items.",
+    "zh-CN": "双向同步 GitHub Issues 与 Projects v2 工作项。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "github_token",
+      "owner",
+      "repo"
+    ],
+    "properties": {
+      "github_token": {
+        "type": "string",
+        "title": "GitHub Token",
+        "description": "Fine-grained PAT or GitHub App installation token stored exclusively in the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "webhook_secret": {
+        "type": "string",
+        "title": "Webhook Secret",
+        "description": "Shared HMAC-SHA256 secret used to verify X-Hub-Signature-256 webhook deliveries.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "owner": {
+        "type": "string",
+        "title": "Repository Owner",
+        "description": "GitHub organization or user owning the target repository."
+      },
+      "repo": {
+        "type": "string",
+        "title": "Repository Name",
+        "description": "GitHub repository name to synchronize issues from."
+      },
+      "include_pull_requests": {
+        "type": "boolean",
+        "default": false,
+        "title": "Include Pull Requests",
+        "description": "When true, pull requests returned by the Issues API are projected and tagged with is_pull_request."
+      },
+      "ghe_base_url": {
+        "type": "string",
+        "title": "GitHub Enterprise API Base URL",
+        "description": "Optional HTTPS API base URL for GitHub Enterprise Server (requires explicit host allowlist in deployment)."
+      },
+      "board_ref": {
+        "type": "string",
+        "title": "Target Board Reference",
+        "description": "Optional FDBase project board identifier attached to projected work items."
+      },
+      "context_project_uri": {
+        "type": "string",
+        "title": "Context Project URI",
+        "description": "Optional fdb:// project context URI linked to synchronized issues."
+      }
+    }
+  },
+  "provides": [
+    "cap.data.connector/v1"
+  ],
+  "events": {
+    "emits": [
+      "ext.connectors.projection.synced",
+      "ext.connectors.writeback.completed"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": [
+      "api.github.com"
+    ]
+  }
+}
