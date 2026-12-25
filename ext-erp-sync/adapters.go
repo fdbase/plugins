@@ -217,7 +217,8 @@ func (a *KingdeeK3CloudAdapter) FetchBatch(ctx context.Context, conn *ERPConnect
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return AdapterBatch{}, fmt.Errorf("kingdee query failed: %s", ScrubSecrets(err.Error(), creds.RawSecretValues()...))
+		secrets := append(creds.RawSecretValues(), sessionID)
+		return AdapterBatch{}, fmt.Errorf("kingdee query failed: %s", ScrubSecrets(err.Error(), secrets...))
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxAdapterResponseBytes))
@@ -329,7 +330,8 @@ func (a *YonyouYonSuiteAdapter) getAccessToken(ctx context.Context, client *http
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return "", fmt.Errorf("request yonyou token: %s", ScrubSecrets(err.Error(), creds.RawSecretValues()...))
+		secrets := append(creds.RawSecretValues(), signature, url.QueryEscape(signature))
+		return "", fmt.Errorf("request yonyou token: %s", ScrubSecrets(err.Error(), secrets...))
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxAdapterResponseBytes))
@@ -393,7 +395,8 @@ func (a *YonyouYonSuiteAdapter) FetchBatch(ctx context.Context, conn *ERPConnect
 	httpReq.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return AdapterBatch{}, fmt.Errorf("yonyou query failed: %s", ScrubSecrets(err.Error(), creds.RawSecretValues()...))
+		secrets := append(creds.RawSecretValues(), token, url.QueryEscape(token))
+		return AdapterBatch{}, fmt.Errorf("yonyou query failed: %s", ScrubSecrets(err.Error(), secrets...))
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxAdapterResponseBytes))
@@ -413,7 +416,8 @@ func (a *YonyouYonSuiteAdapter) FetchBatch(ctx context.Context, conn *ERPConnect
 		return AdapterBatch{}, fmt.Errorf("decode yonyou response: %w", err)
 	}
 	if payload.Code != "" && payload.Code != "200" && payload.Code != "00000" {
-		return AdapterBatch{}, fmt.Errorf("yonyou query rejected (%s): %s", payload.Code, ScrubSecrets(payload.Message, creds.RawSecretValues()...))
+		secrets := append(creds.RawSecretValues(), token, url.QueryEscape(token))
+		return AdapterBatch{}, fmt.Errorf("yonyou query rejected (%s): %s", payload.Code, ScrubSecrets(payload.Message, secrets...))
 	}
 	rows := payload.Data.RecordList
 	if len(rows) == 0 {

@@ -504,7 +504,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 
 	// 4. All business REST endpoints require authenticated internal principal (zero channel_public).
 	if err := checkAuth(req.Principal, isWriteMethod(method, apiPath)); err != nil {
-		return errorHTTPResult(err), nil
+		return p.errorHTTPResult(err), nil
 	}
 
 	queryVals, _ := url.ParseQuery(req.Query)
@@ -520,7 +520,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 	case len(segs) == 1 && segs[0] == "connections" && method == http.MethodGet:
 		conns, err := p.store.ListConnections(ctx)
 		if err != nil {
-			return errorHTTPResult(err), nil
+			return p.errorHTTPResult(err), nil
 		}
 		sum, _ := p.store.Summary(ctx)
 		return jsonHTTPResult(http.StatusOK, map[string]any{
@@ -532,25 +532,25 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 	case len(segs) == 1 && segs[0] == "connections" && method == http.MethodPost:
 		var in UpsertConnectionInput
 		if err := decodeHTTPJSON(req.Body, &in); err != nil {
-			return errorHTTPResult(err), nil
+			return p.errorHTTPResult(err), nil
 		}
 		in.CreatedBy = actor
 		conn, err := p.engine.UpsertConnection(ctx, in)
 		if err != nil {
-			return errorHTTPResult(err), nil
+			return p.errorHTTPResult(err), nil
 		}
 		return jsonHTTPResult(http.StatusCreated, conn), nil
 
 	case len(segs) == 2 && segs[0] == "connections" && method == http.MethodGet:
 		conn, _, err := p.store.GetConnection(ctx, segs[1])
 		if err != nil {
-			return errorHTTPResult(err), nil
+			return p.errorHTTPResult(err), nil
 		}
 		return jsonHTTPResult(http.StatusOK, conn), nil
 
 	case len(segs) == 2 && segs[0] == "connections" && method == http.MethodDelete:
 		if err := p.store.DeleteConnection(ctx, segs[1]); err != nil {
-			return errorHTTPResult(err), nil
+			return p.errorHTTPResult(err), nil
 		}
 		return jsonHTTPResult(http.StatusOK, map[string]any{"deleted": true, "connection_id": segs[1]}), nil
 
@@ -560,19 +560,19 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 			if res.ConnectionID != "" {
 				return jsonHTTPResult(http.StatusOK, res), nil
 			}
-			return errorHTTPResult(err), nil
+			return p.errorHTTPResult(err), nil
 		}
 		return jsonHTTPResult(http.StatusOK, res), nil
 
 	case len(segs) == 2 && segs[0] == "sync" && segs[1] == "run" && method == http.MethodPost:
 		var in SyncRunInput
 		if err := decodeHTTPJSON(req.Body, &in); err != nil {
-			return errorHTTPResult(err), nil
+			return p.errorHTTPResult(err), nil
 		}
 		in.TriggeredBy = actor
 		report, err := p.engine.RunSync(ctx, in)
 		if err != nil {
-			return errorHTTPResult(err), nil
+			return p.errorHTTPResult(err), nil
 		}
 		return jsonHTTPResult(http.StatusOK, report), nil
 
@@ -580,7 +580,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 		limit, _ := strconv.Atoi(queryVals.Get("limit"))
 		runs, err := p.store.ListSyncRuns(ctx, strings.TrimSpace(queryVals.Get("connection_id")), limit)
 		if err != nil {
-			return errorHTTPResult(err), nil
+			return p.errorHTTPResult(err), nil
 		}
 		return jsonHTTPResult(http.StatusOK, map[string]any{
 			"runs":  runs,
@@ -590,7 +590,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 	case len(segs) == 2 && segs[0] == "runs" && method == http.MethodGet:
 		run, err := p.store.GetSyncRun(ctx, segs[1])
 		if err != nil {
-			return errorHTTPResult(err), nil
+			return p.errorHTTPResult(err), nil
 		}
 		return jsonHTTPResult(http.StatusOK, run), nil
 
@@ -604,7 +604,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 			Limit:         limit,
 		})
 		if err != nil {
-			return errorHTTPResult(err), nil
+			return p.errorHTTPResult(err), nil
 		}
 		sum, _ := p.store.Summary(ctx)
 		return jsonHTTPResult(http.StatusOK, map[string]any{
@@ -619,7 +619,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 			Note       string `json:"note"`
 		}
 		if err := decodeHTTPJSON(req.Body, &body); err != nil {
-			return errorHTTPResult(err), nil
+			return p.errorHTTPResult(err), nil
 		}
 		rec, err := p.engine.ResolveConflict(ctx, ResolveConflictInput{
 			RecordID:   segs[1],
@@ -628,7 +628,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 			ResolvedBy: actor,
 		})
 		if err != nil {
-			return errorHTTPResult(err), nil
+			return p.errorHTTPResult(err), nil
 		}
 		return jsonHTTPResult(http.StatusOK, rec), nil
 
@@ -720,7 +720,7 @@ func jsonHTTPResult(status int, payload any) wireclient.HTTPInvokeResult {
 	}
 }
 
-func errorHTTPResult(err error) wireclient.HTTPInvokeResult {
+func (p *Plugin) errorHTTPResult(err error) wireclient.HTTPInvokeResult {
 	status := http.StatusInternalServerError
 	code := "INTERNAL_ERROR"
 	switch {
@@ -749,7 +749,7 @@ func errorHTTPResult(err error) wireclient.HTTPInvokeResult {
 	return jsonHTTPResult(status, map[string]any{
 		"error": map[string]any{
 			"code":    code,
-			"message": ScrubSecrets(err.Error()),
+			"message": p.scrub(err.Error()),
 		},
 	})
 }
@@ -785,7 +785,7 @@ func (p *Plugin) Handler() http.Handler {
 			Body:      rawBody,
 		})
 		if err != nil {
-			res = errorHTTPResult(err)
+			res = p.errorHTTPResult(err)
 		}
 		mode := res.Headers[internalTransparentHeader]
 		for k, v := range res.Headers {

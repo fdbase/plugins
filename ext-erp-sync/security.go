@@ -10,15 +10,18 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 var (
 	sqlIdentRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_.]*$`)
 	sqlSegRe   = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
-	// Redact URI embedded credentials (e.g. postgres://user:pass@host) and key=value secrets.
+	// Redact URI embedded credentials (e.g. postgres://user:pass@host) and key=value secrets
+	// including prefixed keys like access_token, refresh_token, client_secret, app_secret, sessionid.
 	uriCredsRe   = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)([^@\s]+)(@)`)
-	kvSecretRe   = regexp.MustCompile(`(?i)\b(password|passwd|app_secret|secret|token|api_key|apikey|dsn|authorization)\s*[:=]\s*([^\s,;'"&]+)`)
+	kvSecretRe   = regexp.MustCompile(`(?i)\b([a-z0-9_-]*(?:password|passwd|secret|token|api_key|apikey|dsn|authorization|sessionid))\s*[:=]\s*([^\s,;'"&]+)`)
 	bearerAuthRe = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
 )
 
@@ -135,26 +138,117 @@ func ValidateEndpointURL(adapterKind, rawURL string, opts URLSecurityOptions) er
 	return nil
 }
 
-// ValidatePostgresDSN validates a read-only PostgreSQL DSN against SSRF/metadata hosts and scheme abuse.
+// ValidatePostgresDSN validates a read-only PostgreSQL DSN against SSRF/metadata hosts,
+// localhost/loopback bypasses, multi-host lists, and libpq ?host=/?hostaddr= overrides.
+// Uses pgx.ParseConfig directly so there is zero parser differential with pgx.ConnectConfig.
 func ValidatePostgresDSN(dsn string, opts URLSecurityOptions) error {
 	trimmed := strings.TrimSpace(dsn)
 	if trimmed == "" {
 		return fmt.Errorf("%w: postgres_readonly requires a DSN", ErrInvalidInput)
 	}
-	u, err := url.Parse(trimmed)
+	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "postgres://") && !strings.HasPrefix(lower, "postgresql://") {
+		return fmt.Errorf("%w: postgres DSN must use postgres:// or postgresql:// scheme", ErrSecurityBlocked)
+	}
+
+	// Inspect raw query string parameters directly (even when authority contains multi-host IPv6).
+	if qIdx := strings.IndexByte(trimmed, '?'); qIdx >= 0 {
+		rawQuery := trimmed[qIdx+1:]
+		if fragIdx := strings.IndexByte(rawQuery, '#'); fragIdx >= 0 {
+			rawQuery = rawQuery[:fragIdx]
+		}
+		q, err := url.ParseQuery(rawQuery)
+		if err != nil {
+			return fmt.Errorf("%w: malformed postgres DSN query", ErrInvalidInput)
+		}
+		for k, vals := range q {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if lk == "host" || lk == "hostaddr" {
+				for _, rawVal := range vals {
+					for _, part := range strings.Split(rawVal, ",") {
+						if err := validatePostgresHostEntry(part, opts); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			// Prevent local filesystem probing via libpq file parameters.
+			if lk == "passfile" || lk == "service" || lk == "servicefile" || lk == "sslkey" || lk == "sslcert" || lk == "sslrootcert" {
+				return fmt.Errorf("%w: postgres DSN parameter %q is blocked", ErrSecurityBlocked, k)
+			}
+		}
+	}
+
+	// Inspect raw authority host list before pgx.ParseConfig (handles comma-separated multi-host & IPv6 literals).
+	if schemeIdx := strings.Index(trimmed, "://"); schemeIdx >= 0 {
+		rest := trimmed[schemeIdx+3:]
+		if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+			rest = rest[:end]
+		}
+		if at := strings.LastIndexByte(rest, '@'); at >= 0 {
+			rest = rest[at+1:]
+		}
+		if strings.TrimSpace(rest) != "" {
+			for _, entry := range strings.Split(rest, ",") {
+				if err := validatePostgresHostEntry(entry, opts); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	// Parse with pgx.ParseConfig (the exact parser used by pgx.ConnectConfig) to catch all
+	// libpq multi-host, bracketed IPv6, and fallback hosts with zero parser differential.
+	cfg, err := pgx.ParseConfig(trimmed)
 	if err != nil {
 		return fmt.Errorf("%w: malformed postgres DSN", ErrInvalidInput)
 	}
-	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
-	if scheme != "postgres" && scheme != "postgresql" {
-		return fmt.Errorf("%w: postgres DSN must use postgres:// or postgresql:// scheme", ErrSecurityBlocked)
+	if err := validatePostgresHostEntry(cfg.Host, opts); err != nil {
+		return err
 	}
-	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	for _, fb := range cfg.Fallbacks {
+		if fb != nil && strings.TrimSpace(fb.Host) != "" {
+			if err := validatePostgresHostEntry(fb.Host, opts); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validatePostgresHostEntry(entry string, opts URLSecurityOptions) error {
+	raw := strings.TrimSpace(entry)
+	if raw == "" {
+		return fmt.Errorf("%w: postgres DSN contains empty host", ErrInvalidInput)
+	}
+	// Block Unix domain socket paths (e.g. ?host=/var/run/postgresql or /tmp).
+	if strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "@") {
+		return fmt.Errorf("%w: postgres DSN unix socket host %q is blocked", ErrSecurityBlocked, raw)
+	}
+	host := raw
+	if strings.HasPrefix(raw, "[") {
+		// Bracketed IPv6 literal with optional :port.
+		if end := strings.IndexByte(raw, ']'); end > 0 {
+			host = raw[1:end]
+		}
+	} else if h, _, err := net.SplitHostPort(raw); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if host == "" {
 		return fmt.Errorf("%w: postgres DSN missing host", ErrInvalidInput)
 	}
 	if blockedMetadataHosts[host] {
 		return fmt.Errorf("%w: postgres DSN targets blocked metadata host %q", ErrSecurityBlocked, host)
+	}
+	if strings.HasSuffix(host, ".internal") && strings.Contains(host, "metadata") {
+		return fmt.Errorf("%w: postgres DSN targets blocked metadata host %q", ErrSecurityBlocked, host)
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		if !opts.AllowTestLoopback {
+			return fmt.Errorf("%w: postgres DSN targeting localhost is blocked", ErrSecurityBlocked)
+		}
+		return nil
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
 		if isMetadataOrLinkLocalAddr(addr) {
@@ -164,7 +258,6 @@ func ValidatePostgresDSN(dsn string, opts URLSecurityOptions) error {
 			return fmt.Errorf("%w: postgres DSN targets unspecified IP", ErrSecurityBlocked)
 		}
 		if addr.IsLoopback() && !opts.AllowTestLoopback {
-			// Allow private intranet DBs (10.x/172.16.x/192.168.x), block loopback by default unless allowed.
 			return fmt.Errorf("%w: postgres DSN targeting loopback is blocked by default", ErrSecurityBlocked)
 		}
 	}

@@ -482,11 +482,21 @@ func TestSecurityRedlines_SSRF_SQLInjection_AndSecretScrubbing(t *testing.T) {
 		})
 	}
 
-	// 2. PostgreSQL DSN SSRF blocker
+	// 2. PostgreSQL DSN SSRF blocker (including localhost, *.localhost, multi-host, and libpq ?host=/?hostaddr= overrides)
 	for _, badDSN := range []string{
 		"postgres://ro:secret@169.254.169.254:5432/erp",
 		"postgresql://ro:secret@metadata.google.internal:5432/erp",
 		"postgres://ro:secret@127.0.0.1:5432/erp",
+		"postgres://ro:secret@localhost:5432/erp",
+		"postgres://ro:secret@db.localhost:5432/erp",
+		"postgres://ro:secret@safe.corp.example:5432/erp?host=169.254.169.254",
+		"postgres://ro:secret@safe.corp.example:5432/erp?host=/var/run/postgresql",
+		"postgres://ro:secret@safe.corp.example:5432/erp?host=localhost",
+		"postgres://ro:secret@safe.corp.example:5432/erp?hostaddr=169.254.169.254",
+		"postgres://ro:secret@safe.corp.example:5432/erp?hostaddr=127.0.0.1",
+		"postgres://ro:secret@safe.corp.example:5432,169.254.169.254:5432/erp",
+		"postgres://ro:secret@safe.corp.example:5432,[fd00:ec2::254]:5432/erp",
+		"postgres://ro:secret@safe.corp.example:5432/erp?sslkey=/etc/shadow",
 		"file:///var/lib/postgresql",
 	} {
 		if _, err := plug.Engine().UpsertConnection(ctx, UpsertConnectionInput{
@@ -542,13 +552,66 @@ func TestSecurityRedlines_SSRF_SQLInjection_AndSecretScrubbing(t *testing.T) {
 		t.Fatalf("SECRET LEAK: DSN leaked into connection JSON: %s", string(b))
 	}
 
-	// 4. ScrubSecrets & record payload secret stripping proof
-	leakedErr := "connect failed: postgres://admin:TopSecret99@db.internal:5432/app token=tok_live_12345 Bearer eyJhbGciOiJIUzI1NiJ9"
+	// 4. ScrubSecrets & prefixed secret keys (access_token, refresh_token, client_secret, kdservice-sessionid)
+	leakedErr := "Post \"https://open.yonyoucloud.com/list?access_token=yy_live_tok_98765&refresh_token=ref_abc_555\": connect failed: postgres://admin:TopSecret99@db.internal:5432/app client_secret=cli_sec_444 kdservice-sessionid=sess_kd_999 token=tok_live_12345 Bearer eyJhbGciOiJIUzI1NiJ9"
 	scrubbed := ScrubSecrets(leakedErr, "TopSecret99")
-	for _, forbidden := range []string{"TopSecret99", "tok_live_12345", "eyJhbGciOiJIUzI1NiJ9"} {
+	for _, forbidden := range []string{"TopSecret99", "yy_live_tok_98765", "ref_abc_555", "cli_sec_444", "sess_kd_999", "tok_live_12345", "eyJhbGciOiJIUzI1NiJ9"} {
 		if strings.Contains(scrubbed, forbidden) {
 			t.Fatalf("ScrubSecrets failed to redact %q: %s", forbidden, scrubbed)
 		}
+	}
+
+	// 5. End-to-end proof: live Yonyou access_token NEVER leaks when FetchBatch hits a transport error
+	const liveTok = "yy_dynamic_live_secret_token_XYZ999"
+	abortSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "getAccessToken") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": "00000",
+				"data": map[string]any{"access_token": liveTok},
+			})
+			return
+		}
+		// Force transport-level error so net/http returns *url.Error embedding full request URL with ?access_token=...
+		hj, ok := w.(http.Hijacker)
+		if ok {
+			if c, _, err := hj.Hijack(); err == nil {
+				_ = c.Close()
+				return
+			}
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer abortSrv.Close()
+
+	plugLoopback, err := NewPlugin(Config{
+		SecurityOptions: URLSecurityOptions{AllowTestLoopback: true},
+	})
+	if err != nil {
+		t.Fatalf("NewPlugin loopback: %v", err)
+	}
+	defer plugLoopback.Close()
+
+	yyConn, err := plugLoopback.Engine().UpsertConnection(ctx, UpsertConnectionInput{
+		Name:          "用友失败脱敏回归",
+		AdapterKind:   AdapterYonyouYonSuite,
+		EndpointURL:   abortSrv.URL,
+		AppKey:        "yy_key",
+		AppSecret:     "yy_secret_xyz",
+		DefaultEntity: EntityOrders,
+	})
+	if err != nil {
+		t.Fatalf("UpsertConnection yonyou: %v", err)
+	}
+	_, syncErr := plugLoopback.Engine().RunSync(ctx, SyncRunInput{
+		ConnectionID: yyConn.ConnectionID,
+		EntityType:   EntityOrders,
+		DryRun:       true,
+	})
+	if syncErr == nil {
+		t.Fatalf("expected transport error on hijacked Yonyou list endpoint")
+	}
+	if strings.Contains(syncErr.Error(), liveTok) || strings.Contains(syncErr.Error(), "yy_secret_xyz") {
+		t.Fatalf("SECRET LEAK: dynamic Yonyou access_token leaked in sync error: %s", syncErr.Error())
 	}
 }
 
@@ -696,6 +759,12 @@ func TestAllSixWireToolsAndHealthDispatch(t *testing.T) {
 	})
 	if resOut["conflict_state"] != ConflictNone || resOut["resolution"] != ResolutionSkip {
 		t.Fatalf("unexpected resolve_conflict tool output: %+v", resOut)
+	}
+	if _, hasPayload := resOut["conflict_payload"]; hasPayload {
+		t.Fatalf("expected conflict_payload cleared on ResolutionSkip: %+v", resOut)
+	}
+	if _, hasSHA := resOut["conflict_sha256"]; hasSHA {
+		t.Fatalf("expected conflict_sha256 cleared on ResolutionSkip: %+v", resOut)
 	}
 }
 

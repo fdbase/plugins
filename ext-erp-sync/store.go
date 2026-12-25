@@ -177,6 +177,9 @@ func applyConflictResolutionToRecord(rec *SyncedRecord, resolution, resolvedBy, 
 		rec.Version++
 	case ResolutionSkip:
 		rec.ConflictState = ConflictNone
+		rec.ConflictPayload = nil
+		rec.ConflictAmountCents = 0
+		rec.ConflictSHA256 = ""
 		if note != "" {
 			rec.ConflictReason = "skipped: " + note
 		} else {
