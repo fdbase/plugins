@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>批量合同对照表 · FDBase</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="mx-shell">
+    <header class="mx-header">
+      <div class="mx-header-left">
+        <h1 class="mx-title">批量合同对照表</h1>
+        <label class="sr-only" for="matrix-select">选择对照表</label>
+        <select id="matrix-select" class="mx-select" aria-label="选择对照表">
+          <option value="">暂无对照表</option>
+        </select>
+      </div>
+      <nav class="mx-tabs" role="tablist" aria-label="工作台视图">
+        <button class="mx-tab is-active" role="tab" data-view="matrix" aria-selected="true">对照矩阵</button>
+        <button class="mx-tab" role="tab" data-view="audit" aria-selected="false">风险与比价</button>
+        <button class="mx-tab" role="tab" data-view="list" aria-selected="false">历史对照表</button>
+      </nav>
+      <div class="mx-header-right">
+        <button id="btn-demo" class="mx-btn" type="button">体验示例合同</button>
+        <button id="btn-new-matrix" class="mx-btn mx-btn-primary" type="button">新建批量抽取</button>
+      </div>
+    </header>
+
+    <div id="status-banner" class="mx-banner is-hidden" role="status" aria-live="polite"></div>
+
+    <main id="view-root" class="mx-main" tabindex="-1"></main>
+
+    <!-- 新建批量抽取弹窗（L0 严格 <= 4 项，高级抽取字段与红线规则置于折叠区） -->
+    <dialog id="modal-new-matrix" class="mx-dialog" aria-labelledby="modal-new-title">
+      <form id="form-new-matrix" method="dialog" class="mx-form">
+        <div class="mx-dialog-head">
+          <h2 id="modal-new-title">新建批量合同与单据对照表</h2>
+          <button type="button" class="mx-icon-btn" data-close-dialog="modal-new-matrix" aria-label="关闭">×</button>
+        </div>
+
+        <div class="mx-l0-fields">
+          <div class="mx-field-row">
+            <label class="mx-field">
+              <span>对照表名称</span>
+              <input name="name" type="text" required placeholder="例如：Q4 供应商报价与合同核对" autocomplete="off">
+            </label>
+            <label class="mx-field">
+              <span>业务场景模板</span>
+              <select name="preset">
+                <option value="procurement">采购报价比价（供应商、总价、税率、账期、违约上限）</option>
+                <option value="legal">法务合同审查（甲方、乙方、总价、签订日期、账期、违约上限）</option>
+                <option value="customs">报关与发票核对（卖方、申报金额、税率、开票日期、贸易条款）</option>
+              </select>
+            </label>
+          </div>
+          <label class="mx-field">
+            <span>粘贴多份合同或单据内容（用 === 文件名.pdf === 分隔不同文档）</span>
+            <textarea name="documents_text" rows="8" required placeholder="=== 星海制造报价单.pdf ===&#10;乙方：星海精密制造有限公司&#10;含税总价：¥120,000.00&#10;增值税税率：13%&#10;付款周期：月结45天&#10;违约责任：违约金上限为合同总额的10%。&#10;&#10;=== 宏远机电报价单.pdf ===&#10;乙方：宏远机电设备有限公司&#10;含税总价：¥185,000.00&#10;增值税税率：13%&#10;付款周期：月结90天&#10;违约责任：本合同无违约上限。"></textarea>
+          </label>
+          <label class="mx-checkbox">
+            <input name="auto_audit" type="checkbox" checked>
+            <span>抽取完成后立即执行跨文档比价与红线风险扫描</span>
+          </label>
+        </div>
+
+        <details class="l2-disclosure">
+          <summary>展开配置额外抽取字段与自定义红线规则（选填）</summary>
+          <div class="mx-l2-body">
+            <div class="mx-field-row">
+              <label class="mx-field">
+                <span>补充字段名称</span>
+                <input name="extra_col_title" type="text" placeholder="例如：起运港 或 交货地点" autocomplete="off">
+              </label>
+              <label class="mx-field">
+                <span>字段类型</span>
+                <select name="extra_col_type">
+                  <option value="keyword">关键词文本</option>
+                  <option value="amount">金额与币种</option>
+                  <option value="tax_rate">税率百分比</option>
+                  <option value="date">日期</option>
+                  <option value="payment_term">付款账期</option>
+                  <option value="penalty">违约与赔偿条款</option>
+                </select>
+              </label>
+              <label class="mx-field">
+                <span>锚点关键词（逗号分隔）</span>
+                <input name="extra_col_keywords" type="text" placeholder="例如：起运港,装运港" autocomplete="off">
+              </label>
+            </div>
+            <div class="mx-field-row">
+              <label class="mx-field">
+                <span>账期红线上限（天）</span>
+                <input name="rule_max_days" type="number" min="1" max="365" placeholder="默认 60 天">
+              </label>
+              <label class="mx-field">
+                <span>总价预算红线（元）</span>
+                <input name="rule_max_amount" type="number" min="0" step="any" placeholder="留空不限制">
+              </label>
+              <label class="mx-field">
+                <span>并发处理路数</span>
+                <input name="workers" type="number" min="1" max="16" value="4">
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <div class="mx-dialog-foot">
+          <button type="button" class="mx-btn" data-close-dialog="modal-new-matrix">取消</button>
+          <button type="submit" class="mx-btn mx-btn-primary">开始批量抽取</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- 单元格原文溯源与行内修订弹窗 -->
+    <dialog id="modal-cell-detail" class="mx-dialog" aria-labelledby="modal-cell-title">
+      <form id="form-cell-edit" method="dialog" class="mx-form">
+        <div class="mx-dialog-head">
+          <h2 id="modal-cell-title">原文溯源与单元格修订</h2>
+          <button type="button" class="mx-icon-btn" data-close-dialog="modal-cell-detail" aria-label="关闭">×</button>
+        </div>
+        <div id="cell-provenance-box" class="mx-provenance"></div>
+        <div class="mx-field-row">
+          <label class="mx-field">
+            <span>修订后的字段内容</span>
+            <input name="value" type="text" required autocomplete="off">
+          </label>
+          <label class="mx-field">
+            <span>换算数值（选填，用于比价与统计）</span>
+            <input name="normalized_number" type="text" inputmode="decimal" placeholder="例如：125000.5" autocomplete="off">
+          </label>
+        </div>
+        <div class="mx-field-row">
+          <label class="mx-field">
+            <span>复核修改说明</span>
+            <input name="edit_note" type="text" placeholder="例如：按补充协议第2条确认" autocomplete="off">
+          </label>
+          <label class="mx-field">
+            <span>复核人</span>
+            <input name="edited_by" type="text" placeholder="例如：法务复核" autocomplete="off">
+          </label>
+        </div>
+        <div class="mx-dialog-foot">
+          <button type="button" class="mx-btn" data-close-dialog="modal-cell-detail">关闭</button>
+          <button type="submit" class="mx-btn mx-btn-primary">保存修订并刷新核查</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- 审阅清单预览弹窗 -->
+    <dialog id="modal-export-preview" class="mx-dialog mx-dialog-wide" aria-labelledby="modal-export-title">
+      <div class="mx-form">
+        <div class="mx-dialog-head">
+          <h2 id="modal-export-title">审阅清单预览</h2>
+          <button type="button" class="mx-icon-btn" data-close-dialog="modal-export-preview" aria-label="关闭">×</button>
+        </div>
+        <pre id="export-preview-body" class="mx-preview-pre"></pre>
+        <div class="mx-dialog-foot">
+          <button type="button" class="mx-btn" id="btn-copy-export">复制全文</button>
+          <button type="button" class="mx-btn mx-btn-primary" id="btn-download-export">下载文件</button>
+        </div>
+      </div>
+    </dialog>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
