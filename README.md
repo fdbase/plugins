@@ -44,13 +44,17 @@ python3 scripts/validate_manifests.py
 bash scripts/package-tier2.sh --plugins all --targets linux/amd64,linux/arm64,darwin/arm64 --version 0.8.0
 ```
 
-## Related Repositories
+## FDBase Open-Source Ecosystem (7-Repo Topology)
 
-- Core Server & SDK: [`github.com/fdbase/fdbase`](https://github.com/fdbase/fdbase)
-- Cross-Platform Desktop & Rust Edge Daemon: [`github.com/fdbase/desktop`](https://github.com/fdbase/desktop)
-- Official Native Mobile Clients (Android & iOS): [`github.com/fdbase/mobile`](https://github.com/fdbase/mobile)
-- Official Zero-Code Templates & Themes: [`github.com/fdbase/templates`](https://github.com/fdbase/templates)
-- Official Signed Registry Index: [`github.com/fdbase/registry`](https://github.com/fdbase/registry)
+| Repository | Role |
+| :--- | :--- |
+| [`fdbase/fdbase`](https://github.com/fdbase/fdbase) | Core Go control plane, L1/L2 open protocols, 19 built-in L3 modules, Web Studio, `extsdk` & `fdbase-conformance` |
+| [`fdbase/desktop`](https://github.com/fdbase/desktop) | Cross-platform Electron thin shell (`< 3,000 LOC`) + native Rust `edge/` daemon (zero embedded PG17/Docker) |
+| [`fdbase/mobile`](https://github.com/fdbase/mobile) | Pure-native Android (Kotlin 2 + Compose) & iOS (Swift 6 + SwiftUI) clients with native 14+9 L1 Tone IR |
+| **`fdbase/plugins`** *(this repo)* | Official Gold-certified cloud code plugins (7 IM channels & 3 enterprise KB connectors) |
+| [`fdbase/templates`](https://github.com/fdbase/templates) | Official zero-code industry templates & pure-JSON OKLCH Tone UI v1.3 themes |
+| [`fdbase/registry`](https://github.com/fdbase/registry) | Ed25519-signed ecosystem catalog (`https://fdbase.com/registry/index.json`) |
+| [`fdbase/site`](https://github.com/fdbase/site) | Official website (`https://fdbase.com`) & Cloudflare R2 edge gateway (`/releases/*` & `/registry/*`) |
 
 ## License
 
