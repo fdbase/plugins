@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FDBase Block Document Studio</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="doc-shell" id="app-shell">
+    <header class="doc-header">
+      <div class="doc-header-left">
+        <span class="doc-badge">ext-doc</span>
+        <input id="doc-title-input" class="doc-title-input" type="text" aria-label="Document Title" placeholder="Untitled Document">
+        <span id="doc-version-pill" class="doc-meta-pill">v1</span>
+        <span id="doc-sync-status" class="doc-status">Offline Preview</span>
+      </div>
+      <div class="doc-header-right">
+        <div class="doc-tabs" role="tablist" aria-label="Editor View">
+          <button type="button" class="doc-tab active" data-view="visual" role="tab" aria-selected="true">Visual</button>
+          <button type="button" class="doc-tab" data-view="split" role="tab" aria-selected="false">Split</button>
+          <button type="button" class="doc-tab" data-view="source" role="tab" aria-selected="false">.fdbdoc.md</button>
+        </div>
+        <button type="button" id="btn-insert-block" class="doc-btn">+ Block</button>
+        <button type="button" id="btn-export-md" class="doc-btn">Export .md</button>
+        <button type="button" id="btn-save-doc" class="doc-btn doc-btn-primary">Save</button>
+      </div>
+    </header>
+
+    <div id="conflict-banner" class="doc-conflict-banner hidden" role="alert">
+      <div class="doc-conflict-head">
+        <strong id="conflict-summary">Block merge conflicts detected</strong>
+        <button type="button" id="btn-dismiss-conflicts" class="doc-btn doc-btn-sm">Close</button>
+      </div>
+      <div id="conflict-list" class="doc-conflict-list"></div>
+    </div>
+
+    <main class="doc-workspace" id="doc-workspace" data-view="visual">
+      <section class="doc-visual-pane" id="visual-pane" aria-label="Rich Block Canvas">
+        <div class="doc-canvas" id="doc-canvas"></div>
+        <div class="doc-canvas-footer">
+          <button type="button" id="btn-append-para" class="doc-btn doc-btn-ghost">+ Add Paragraph or press / for commands</button>
+        </div>
+      </section>
+
+      <section class="doc-source-pane hidden" id="source-pane" aria-label="Markdown Source">
+        <div class="doc-pane-bar">
+          <span>.fdbdoc.md (GFM + Directives)</span>
+          <span id="source-error" class="doc-error-text"></span>
+        </div>
+        <textarea id="source-editor" class="doc-source-editor" spellcheck="false" aria-label="FDBase Document Markdown Source"></textarea>
+      </section>
+
+      <aside class="doc-toc-pane" id="toc-pane" aria-label="Document Outline">
+        <div class="doc-toc-header">
+          <span class="doc-toc-title">Outline</span>
+          <span id="doc-stats" class="doc-toc-stats">0 blocks</span>
+        </div>
+        <nav id="toc-list" class="doc-toc-list"></nav>
+        <div class="doc-collab-card" id="collab-card">
+          <div class="doc-collab-title">Block Anchor / Comment</div>
+          <div id="collab-info" class="doc-collab-info">Select any text or click Comment on a block to open mod-collab drawer.</div>
+        </div>
+      </aside>
+    </main>
+
+    <div id="slash-menu" class="doc-slash-menu hidden" role="listbox" aria-label="Insert Block Menu">
+      <input id="slash-filter" class="doc-slash-input" type="text" placeholder="Filter blocks (e.g. heading, callout, columns, toggle, table, embed)..." aria-label="Filter slash commands">
+      <div id="slash-items" class="doc-slash-items"></div>
+    </div>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

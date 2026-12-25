@@ -1,0 +1,187 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-doc",
+  "slug": "ext-doc",
+  "version": "0.1.0",
+  "name": {
+    "en": "Rich Block Document",
+    "zh-CN": "富块文档工作台"
+  },
+  "description": {
+    "en": "Feishu/Notion-grade pure Apache-2.0 rich block document plugin with flat Block Map, Base62 Fractional Indexing, lossless .fdbdoc.md sync, block-level three-way merge, and zero-WebView mobile Tone IR.",
+    "zh-CN": "纯 Apache-2.0 飞书/Notion 级富块文档插件：支持扁平 Block Map、Base62 Fractional Indexing、.fdbdoc.md 双向无损同步、块级乐观锁三方合并与移动端零 WebView Tone IR 渲染。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "unix_socket",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "default_view": {
+        "type": "string",
+        "enum": [
+          "visual",
+          "split",
+          "source"
+        ],
+        "default": "visual",
+        "title": "Default Editor View",
+        "description": "Default document editing view mode when opening .fdbdoc.md or .md files."
+      },
+      "enable_auto_merge": {
+        "type": "boolean",
+        "default": true,
+        "title": "Enable Block Three-Way Auto-Merge",
+        "description": "Automatically merge non-overlapping block edits when optimistic lock versions diverge."
+      },
+      "max_blocks": {
+        "type": "integer",
+        "default": 2000,
+        "minimum": 50,
+        "maximum": 10000,
+        "title": "Max Blocks Per Document",
+        "description": "Upper limit on blocks allowed in a single rich block document."
+      }
+    }
+  },
+  "provides": [
+    "cap.doc.blocks/v1",
+    "fdb.tool.provider",
+    "http.invoke",
+    "http.assets"
+  ],
+  "tools": [
+    {
+      "name": "doc.read_blocks",
+      "title": "Read Document Blocks",
+      "description": "Read a .fdbdoc.md or stored document as flat Block Map, block-anchored Markdown, or fdb.docir/v2 Envelope with optional block_ids slicing and canonical fdb:// block anchor URIs.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "doc.patch_blocks",
+      "title": "Patch Document Blocks",
+      "description": "Apply atomic block-level patch operations (replace_block, insert_after, insert_before, insert_child, move_block, delete_block, update_props, set_meta) with optimistic version checks and optional three-way merge.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "doc.convert_markdown",
+      "title": "Convert Document Markdown",
+      "description": "Losslessly convert between .fdbdoc.md (GFM + CommonMark Directives) and canonical fdb.docir/v2 DocumentPayload / Block Map representation.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "doc.get_outline",
+      "title": "Get Document Outline",
+      "description": "Extract hierarchical heading TOC outline, block anchor URIs, and structural block statistics from a document.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "doc.render_tone_ir",
+      "title": "Render Mobile Tone IR",
+      "description": "Compile a rich block document into XSS-sanitized FDBase L1 Tone IR (tone.blocks/v1) declarative blocks for zero-WebView native mobile reading.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    }
+  ],
+  "declaredScopes": [
+    "space:read",
+    "space:write"
+  ],
+  "permissions": {
+    "requiredRole": "viewer",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": []
+  },
+  "uiSlots": [
+    {
+      "id": "doc-preview-tab",
+      "slot": "space.previewTab",
+      "title": {
+        "en": "Block Document",
+        "zh-CN": "富块文档"
+      },
+      "icon": "file-text",
+      "uri_pattern": "fdb://*/vfs/file/*",
+      "entry": "/apps/ext-doc/index.html",
+      "order": 15,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "file_match": {
+          "extensions": [
+            ".fdbdoc.md",
+            ".md"
+          ],
+          "max_bytes": 4194304
+        },
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "tone_ir",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-doc/mobile-view",
+        "api_base": "/api/v1/ext/routes/ext-doc",
+        "static_base": "/apps/ext-doc",
+        "modes": [
+          "view",
+          "edit"
+        ]
+      }
+    },
+    {
+      "id": "doc-workspace-route",
+      "slot": "view.route",
+      "title": {
+        "en": "Block Document",
+        "zh-CN": "富块文档工作台"
+      },
+      "icon": "file-text",
+      "path": "/apps/ext-doc",
+      "entry": "/apps/ext-doc/index.html",
+      "order": 35,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "tone_ir",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-doc/mobile-view",
+        "api_base": "/api/v1/ext/routes/ext-doc",
+        "static_base": "/apps/ext-doc"
+      }
+    }
+  ]
+}
