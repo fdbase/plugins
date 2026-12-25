@@ -32,7 +32,8 @@ Usage: $(basename "$0") [options]
                         ext-scenario-sandbox, ext-approval-flow, ext-ai-exam-bench,
                         ext-ai-ledger, ext-erp-sync,
                         ext-tencent-meeting, ext-local-asr, ext-webhook-ingest,
-                        ext-slides, ext-doc, ext-whiteboard, ext-sheet
+                        ext-slides, ext-doc, ext-whiteboard, ext-sheet,
+                        ext-mail-archive
   --targets <csv>       OS/Arch targets (default: linux/amd64,linux/arm64,darwin/arm64)
   --version <semver>    Override package version without leading v (default: read per-plugin .version from fdbase-extension.json)
   --out-dir <path>      Output directory (default: ./dist)
@@ -352,7 +353,7 @@ EOF
     if [[ -f "${REPO_ROOT}/${slug}/README.zh-CN.md" ]]; then
       cp "${REPO_ROOT}/${slug}/README.zh-CN.md" "${stage}/README.zh-CN.md"
     fi
-    for opt_asset in "${REPO_ROOT}/${slug}"/compose*.yml "${REPO_ROOT}/${slug}"/compose*.yaml "${REPO_ROOT}/${slug}"/*-manifest.json "${REPO_ROOT}/${slug}/ontology.yaml"; do
+    for opt_asset in "${REPO_ROOT}/${slug}"/compose*.yml "${REPO_ROOT}/${slug}"/compose*.yaml "${REPO_ROOT}/${slug}"/*-manifest.json "${REPO_ROOT}/${slug}/ontology.yaml" "${REPO_ROOT}/${slug}"/*.ontology.yaml; do
       if [[ -f "${opt_asset}" ]]; then
         cp "${opt_asset}" "${stage}/$(basename "${opt_asset}")"
       fi

@@ -318,6 +318,12 @@ jobs:
                   "bin": "ext-sheet",
                   "target": "ext-sheet",
               },
+              "ext-mail-archive": {
+                  "image": "ext-mail-archive",
+                  "pkg": "./ext-mail-archive",
+                  "bin": "ext-mail-archive",
+                  "target": "ext-mail-archive",
+              },
           }
           for entry in all_oci.values():
               entry.setdefault("context", ".")
