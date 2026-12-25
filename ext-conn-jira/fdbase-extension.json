@@ -1,0 +1,110 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-conn-jira",
+  "slug": "ext-conn-jira",
+  "version": "0.9.0",
+  "name": {
+    "en": "Jira",
+    "zh-CN": "Jira 项目管理"
+  },
+  "description": {
+    "en": "Two-way sync for Jira Cloud, Data Center, and JSM issues with safe workflow writeback.",
+    "zh-CN": "双向同步 Jira 工单与状态流转，支持审批受控写回。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "base_url",
+      "api_token"
+    ],
+    "properties": {
+      "base_url": {
+        "type": "string",
+        "title": "Jira Base URL",
+        "description": "Jira Cloud (https://your-site.atlassian.net) or Data Center HTTPS URL. Private Data Center hosts require exact host registration in FDBASE_NETSEC_ALLOW_PRIVATE_HOSTS with HTTPS TLS."
+      },
+      "deployment_mode": {
+        "type": "string",
+        "default": "cloud",
+        "enum": [
+          "cloud",
+          "datacenter"
+        ],
+        "title": "Deployment Mode",
+        "description": "cloud (REST API v3 with Basic email:api_token or OAuth Bearer) or datacenter (REST API v2 with Bearer PAT)."
+      },
+      "auth_email": {
+        "type": "string",
+        "title": "Atlassian Account Email",
+        "description": "Required for Jira Cloud Basic authentication; leave blank for OAuth 3LO or Data Center PAT."
+      },
+      "api_token": {
+        "type": "string",
+        "title": "Jira API Token / PAT",
+        "description": "Jira Cloud API Token, OAuth access token, or Data Center PAT managed exclusively by the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "webhook_secret": {
+        "type": "string",
+        "title": "Webhook Signing Secret",
+        "description": "Shared HMAC-SHA256 secret used to verify inbound Jira X-Hub-Signature webhooks.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "project_keys": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "title": "Project Keys",
+        "description": "Optional list of Jira project keys (e.g. ENG, OPS) to scope incremental JQL sync."
+      },
+      "jql_filter": {
+        "type": "string",
+        "title": "Additional JQL Filter",
+        "description": "Optional extra JQL predicate appended to incremental sync queries."
+      },
+      "status_mappings": {
+        "type": "object",
+        "title": "Custom Status Mappings",
+        "description": "Optional map of Jira status names to canonical FDBase status categories (backlog, todo, in_progress, in_review, blocked, done, cancelled)."
+      },
+      "identity_map": {
+        "type": "object",
+        "title": "User Identity Map",
+        "description": "Optional map from Atlassian accountId or verified email address to FDBase user ID."
+      }
+    }
+  },
+  "provides": [
+    "cap.data.connector/v1"
+  ],
+  "events": {
+    "emits": [
+      "ext.connectors.projection.synced",
+      "ext.connectors.writeback.completed",
+      "ext.connectors.writeback.failed"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": [
+      "*.atlassian.net",
+      "api.atlassian.com"
+    ]
+  }
+}
