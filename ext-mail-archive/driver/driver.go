@@ -15,10 +15,14 @@ import (
 // TransientCreds holds short-lived credentials injected strictly in memory from L1 Vault.
 // Must NEVER be persisted to disk or logged.
 type TransientCreds struct {
-	Username    string
-	Password    string
-	AccessToken string
-	AuthMode    string // "password" | "xoauth2"
+	Username     string
+	Password     string
+	AccessToken  string
+	RefreshToken string
+	ClientID     string
+	ClientSecret string
+	TenantID     string
+	AuthMode     string // "password" | "xoauth2" | "oauth2_client_credentials" | "oauth2_refresh_token"
 }
 
 // ProbeResult describes a mailbox server's negotiated capabilities and health.

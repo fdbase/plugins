@@ -29,6 +29,7 @@ import (
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
 	"github.com/fdbase/plugins/ext-mail-archive/cas"
+	"github.com/fdbase/plugins/ext-mail-archive/driver"
 	"github.com/fdbase/plugins/ext-mail-archive/migrations"
 	mailmime "github.com/fdbase/plugins/ext-mail-archive/mime"
 	"github.com/fdbase/plugins/ext-mail-archive/pipeline"
@@ -79,9 +80,15 @@ type Config struct {
 	Now               func() time.Time
 	Store             storage.Store
 	CAS               cas.Store
-	AuditSink         security.AuditSink
-	ProxyHTTPClient   *http.Client // Optional override for deterministic SSRF/proxy testing
-	Dialer            func(ctx context.Context) (wireclient.Transport, error)
+	AuditSink              security.AuditSink
+	ProxyHTTPClient        *http.Client // Optional override for deterministic SSRF/proxy testing
+	Dialer                 func(ctx context.Context) (wireclient.Transport, error)
+	M365WebhookClientState string
+	GmailWebhookToken      string
+	M365DriverOpts         *driver.M365GraphOptions
+	GmailDriverOpts        *driver.GmailAPIOptions
+	IMAPDialerOpts         driver.DialerOptions
+	OfflineImportRoot      string
 }
 
 // MemoryAuditSink records immutable cross-person access audits in memory (for tests / standalone mode).
@@ -599,15 +606,95 @@ func (p *Plugin) AddCommitment(c mailCommitmentRecord) {
 
 // IngestRawEML runs the complete streaming MIME -> CAS -> Security -> Pipeline -> Storage flow.
 type IngestEMLOptions struct {
-	OrgID            string
-	OriginSpaceID    string
-	SharedSpaceID    string
-	VisibilityScope  string // default "private_participants"; set "space_shared" for shared space mailbox
-	AccountID        string
-	FolderID         string
-	SourceFolderRole string // inbox|sent|journal
-	RemoteMsgID      string
-	MailboxOwnerID   string
+	OrgID              string
+	OriginSpaceID      string
+	SharedSpaceID      string
+	VisibilityScope    string // default "private_participants"; set "space_shared" for shared space mailbox
+	AccountID          string
+	FolderID           string
+	SourceFolderRole   string // inbox|sent|journal
+	RemoteMsgID        string
+	RemoteUID          int64
+	MailboxOwnerID     string
+	InternalDate       time.Time
+	EnvelopeSender     string
+	EnvelopeRecipients []string
+	IsJournalWrapper   bool
+}
+
+// NewDriverForAccount instantiates the matching MailSourceDriver for an enterprise mail account.
+func (p *Plugin) NewDriverForAccount(acc storage.MailAccount) (driver.MailSourceDriver, error) {
+	switch strings.ToLower(strings.TrimSpace(acc.DriverType)) {
+	case "", "imap":
+		return driver.NewIMAPDriver(p.cfg.IMAPDialerOpts, nil), nil
+	case "m365_graph":
+		var opts driver.M365GraphOptions
+		if p.cfg.M365DriverOpts != nil {
+			opts = *p.cfg.M365DriverOpts
+		}
+		if opts.Now == nil {
+			opts.Now = p.now
+		}
+		return driver.NewM365GraphDriver(opts), nil
+	case "gmail_api":
+		var opts driver.GmailAPIOptions
+		if p.cfg.GmailDriverOpts != nil {
+			opts = *p.cfg.GmailDriverOpts
+		}
+		if opts.Now == nil {
+			opts.Now = p.now
+		}
+		return driver.NewGmailAPIDriver(opts), nil
+	case "smtp_journal":
+		innerType := ""
+		if acc.Config != nil {
+			innerType, _ = acc.Config["journal_inner_driver"].(string)
+		}
+		var inner driver.MailSourceDriver
+		if strings.EqualFold(strings.TrimSpace(innerType), "m365_graph") {
+			var opts driver.M365GraphOptions
+			if p.cfg.M365DriverOpts != nil {
+				opts = *p.cfg.M365DriverOpts
+			}
+			inner = driver.NewM365GraphDriver(opts)
+		} else {
+			inner = driver.NewIMAPDriver(p.cfg.IMAPDialerOpts, nil)
+		}
+		return driver.NewJournalMailboxDriver(inner), nil
+	case "offline_import":
+		return driver.NewOfflineImportDriver(driver.OfflineOptions{
+			AllowedImportRoot: p.cfg.OfflineImportRoot,
+		}), nil
+	default:
+		return nil, fmt.Errorf("unsupported mail driver_type %q", acc.DriverType)
+	}
+}
+
+// IngestFromDriverEnvelope streams a MailSourceDriver envelope (including SMTP Journal BCC recipients)
+// directly into the full MIME -> CAS -> Security -> Pipeline -> Storage ingestion flow.
+func (p *Plugin) IngestFromDriverEnvelope(
+	ctx context.Context,
+	orgID, originSpaceID, accountID, folderID, folderRole string,
+	env driver.RawMessageEnvelope,
+	rawStream io.Reader,
+) (*storage.IngestResult, error) {
+	role := strings.TrimSpace(folderRole)
+	if env.IsJournalWrapper && (role == "" || role == "inbox") {
+		role = "journal"
+	}
+	return p.IngestRawEML(ctx, rawStream, IngestEMLOptions{
+		OrgID:              orgID,
+		OriginSpaceID:      originSpaceID,
+		AccountID:          accountID,
+		FolderID:           folderID,
+		SourceFolderRole:   role,
+		RemoteMsgID:        env.RemoteMsgID,
+		RemoteUID:          int64(env.RemoteUID),
+		InternalDate:       env.InternalDate,
+		EnvelopeSender:     env.EnvelopeSender,
+		EnvelopeRecipients: env.EnvelopeRecipients,
+		IsJournalWrapper:   env.IsJournalWrapper,
+	})
 }
 
 func (p *Plugin) IngestRawEML(ctx context.Context, rawStream io.Reader, opts IngestEMLOptions) (*storage.IngestResult, error) {
@@ -619,7 +706,11 @@ func (p *Plugin) IngestRawEML(ctx context.Context, rawStream io.Reader, opts Ing
 		opts.VisibilityScope = "private_participants"
 	}
 	if opts.SourceFolderRole == "" {
-		opts.SourceFolderRole = "inbox"
+		if opts.IsJournalWrapper {
+			opts.SourceFolderRole = "journal"
+		} else {
+			opts.SourceFolderRole = "inbox"
+		}
 	}
 
 	// 0. Pre-CAS header exclusion precheck: guarantee true 0-byte CAS persistence when drop_before_ingest matches.
@@ -628,11 +719,17 @@ func (p *Plugin) IngestRawEML(ctx context.Context, rawStream io.Reader, opts Ing
 		return &storage.IngestResult{Deduplicated: true}, nil
 	}
 
+	internalDate := opts.InternalDate
+	if internalDate.IsZero() {
+		internalDate = p.now().UTC()
+	}
 	parsed, err := p.parser.ParseStream(ctx, replayStream, mailmime.ParseOptions{
-		OrgID:            orgID,
-		OriginSpaceID:    opts.OriginSpaceID,
-		SourceFolderRole: opts.SourceFolderRole,
-		InternalDate:     p.now().UTC(),
+		OrgID:              orgID,
+		OriginSpaceID:      opts.OriginSpaceID,
+		SourceFolderRole:   opts.SourceFolderRole,
+		InternalDate:       internalDate,
+		EnvelopeSender:     opts.EnvelopeSender,
+		EnvelopeRecipients: opts.EnvelopeRecipients,
 	})
 	if err != nil {
 		return nil, err
@@ -792,6 +889,7 @@ func (p *Plugin) IngestRawEML(ctx context.Context, rawStream io.Reader, opts Ing
 			OrgID:       orgID,
 			AccountID:   firstNonEmpty(opts.AccountID, "acct-ingest"),
 			FolderID:    firstNonEmpty(opts.FolderID, "fld-ingest"),
+			RemoteUID:   opts.RemoteUID,
 			RemoteMsgID: refID,
 		},
 		Attachments:      parsed.Attachments,
@@ -1085,6 +1183,12 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 			"storage_mode": p.storageMode,
 		}), nil
 
+	case cleanPath == "/webhooks/m365" && (method == http.MethodPost || (method == http.MethodGet && q.Get("validationToken") != "")):
+		return p.handleHTTPM365Webhook(ctx, principal, orgID, q, req.Body), nil
+
+	case cleanPath == "/webhooks/gmail" && method == http.MethodPost:
+		return p.handleHTTPGmailWebhook(ctx, principal, orgID, q, req.Headers, req.Body), nil
+
 	case cleanPath == "/mailboxes" && method == http.MethodPost:
 		return p.handleHTTPCreateMailbox(ctx, principal, orgID, req.Body), nil
 
@@ -1134,6 +1238,87 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 	default:
 		return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"code": "NOT_FOUND", "error": "route not found"}), nil
 	}
+}
+
+func (p *Plugin) handleHTTPM365Webhook(ctx context.Context, principal extsdk.Principal, orgID string, q url.Values, body json.RawMessage) wireclient.HTTPInvokeResult {
+	res, err := driver.ValidateM365Webhook(q.Get("validationToken"), p.cfg.M365WebhookClientState, []byte(body))
+	if err != nil {
+		switch {
+		case errors.Is(err, driver.ErrM365WebhookTooLarge):
+			return wireclient.JSONResponse(http.StatusRequestEntityTooLarge, map[string]string{"code": "WEBHOOK_TOO_LARGE", "error": err.Error()})
+		case errors.Is(err, driver.ErrM365WebhookAuthFailed):
+			return wireclient.JSONResponse(http.StatusUnauthorized, map[string]string{"code": "WEBHOOK_UNAUTHORIZED", "error": err.Error()})
+		default:
+			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"code": "INVALID_WEBHOOK", "error": err.Error()})
+		}
+	}
+	if res.IsHandshake {
+		return transparentTextResponse(http.StatusOK, "text/plain; charset=utf-8", res.ValidationToken, map[string]string{
+			"X-Content-Type-Options": "nosniff",
+			"Cache-Control":          "no-store",
+		})
+	}
+	targetOrg := orgID
+	if strings.TrimSpace(principal.OrgID) == "" && strings.TrimSpace(q.Get("org_id")) != "" {
+		targetOrg = strings.TrimSpace(q.Get("org_id"))
+	}
+	accountID := firstNonEmpty(strings.TrimSpace(q.Get("account_id")), "acct-m365-webhook")
+	folderID := strings.TrimSpace(q.Get("folder_id"))
+	jobs := driver.BuildM365SyncJobs(targetOrg, accountID, folderID, res.Events, p.now())
+	enqueued := make([]*storage.MailSyncJob, 0, len(jobs))
+	for _, j := range jobs {
+		saved, _, jErr := p.store.EnqueueJob(ctx, j)
+		if jErr != nil {
+			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"code": "ENQUEUE_FAILED", "error": jErr.Error()})
+		}
+		if saved != nil {
+			enqueued = append(enqueued, saved)
+		}
+	}
+	return wireclient.JSONResponse(http.StatusAccepted, map[string]any{
+		"provider": "m365_graph",
+		"enqueued": len(enqueued),
+		"jobs":     enqueued,
+	})
+}
+
+func (p *Plugin) handleHTTPGmailWebhook(ctx context.Context, principal extsdk.Principal, orgID string, q url.Values, headers map[string]string, body json.RawMessage) wireclient.HTTPInvokeResult {
+	token := strings.TrimSpace(q.Get("token"))
+	for k, v := range headers {
+		if strings.EqualFold(k, "authorization") && strings.TrimSpace(v) != "" {
+			token = strings.TrimSpace(v)
+			break
+		}
+	}
+	notif, err := driver.ParseGmailPubSubPush(token, p.cfg.GmailWebhookToken, []byte(body))
+	if err != nil {
+		switch {
+		case errors.Is(err, driver.ErrGmailWebhookTooLarge):
+			return wireclient.JSONResponse(http.StatusRequestEntityTooLarge, map[string]string{"code": "WEBHOOK_TOO_LARGE", "error": err.Error()})
+		case errors.Is(err, driver.ErrGmailWebhookAuthFailed):
+			return wireclient.JSONResponse(http.StatusUnauthorized, map[string]string{"code": "WEBHOOK_UNAUTHORIZED", "error": err.Error()})
+		default:
+			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"code": "INVALID_WEBHOOK", "error": err.Error()})
+		}
+	}
+	targetOrg := orgID
+	if strings.TrimSpace(principal.OrgID) == "" && strings.TrimSpace(q.Get("org_id")) != "" {
+		targetOrg = strings.TrimSpace(q.Get("org_id"))
+	}
+	accountID := firstNonEmpty(strings.TrimSpace(q.Get("account_id")), notif.EmailAddress)
+	folderID := strings.TrimSpace(q.Get("folder_id"))
+	job := driver.BuildGmailSyncJob(targetOrg, accountID, folderID, notif, p.now())
+	saved, created, jErr := p.store.EnqueueJob(ctx, job)
+	if jErr != nil {
+		return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"code": "ENQUEUE_FAILED", "error": jErr.Error()})
+	}
+	return wireclient.JSONResponse(http.StatusAccepted, map[string]any{
+		"provider":      "gmail_api",
+		"email_address": notif.EmailAddress,
+		"history_id":    notif.HistoryID,
+		"created":       created,
+		"job":           saved,
+	})
 }
 
 func (p *Plugin) handleHTTPCreateMailbox(ctx context.Context, principal extsdk.Principal, orgID string, body json.RawMessage) wireclient.HTTPInvokeResult {
