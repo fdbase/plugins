@@ -1,0 +1,114 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-dify-runtime",
+  "slug": "ext-dify-runtime",
+  "version": "0.1.0",
+  "name": {
+    "en": "Dify Plugin Runtime",
+    "zh-CN": "Dify 插件运行时"
+  },
+  "description": {
+    "en": "Isolated Tier D Python 3.12 runtime for executing .difypkg tool, trigger, and datasource packages over FDBase ext/wire v2 with UID 10002 isolation, LRU idle hibernation, and netsec egress enforcement.",
+    "zh-CN": "隔离的 Tier D Python 3.12 插件运行时，通过 FDBase ext/wire v2 合法运行 .difypkg 工具、触发器与数据源包，内置 UID 10002 隔离、LRU 空闲休眠与 netsec 出站代理防护。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "container",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "data_dir": {
+        "type": "string",
+        "default": "/var/lib/fdbase-dify",
+        "title": "Runtime Data Directory",
+        "description": "Writable UID 10002 directory for unpacked .difypkg bundles, isolated .venv environments, and uv cache."
+      },
+      "wheelhouse_dir": {
+        "type": "string",
+        "default": "/var/cache/fdbase-wheels",
+        "title": "Offline Wheelhouse Directory",
+        "description": "Optional air-gapped local wheel directory passed to uv sync --offline --find-links."
+      },
+      "netsec_http_proxy": {
+        "type": "string",
+        "title": "Netsec HTTP Proxy URL",
+        "description": "Mandatory outbound HTTP proxy URL pointing to FDBase netsec SSRF guard."
+      },
+      "netsec_https_proxy": {
+        "type": "string",
+        "title": "Netsec HTTPS Proxy URL",
+        "description": "Mandatory outbound HTTPS proxy URL pointing to FDBase netsec SSRF guard."
+      },
+      "netsec_no_proxy": {
+        "type": "string",
+        "default": "",
+        "title": "No Proxy List",
+        "description": "Optional comma-separated NO_PROXY exclusions applied to plugin subprocesses (empty by default to prevent loopback netsec bypass)."
+      },
+      "max_warm_plugins": {
+        "type": "integer",
+        "default": 8,
+        "minimum": 1,
+        "maximum": 64,
+        "title": "Max Warm Python Processes",
+        "description": "Maximum number of warm resident Python plugin processes retained in the LRU pool."
+      },
+      "idle_timeout_seconds": {
+        "type": "integer",
+        "default": 180,
+        "minimum": 15,
+        "maximum": 3600,
+        "title": "Idle Hibernation TTL (Seconds)",
+        "description": "Idle duration after which a resident Python plugin process is automatically hibernated."
+      },
+      "max_concurrency": {
+        "type": "integer",
+        "default": 16,
+        "minimum": 1,
+        "maximum": 128,
+        "title": "Max Concurrent Invocations",
+        "description": "Global cap on concurrent plugin tool/trigger/datasource executions."
+      },
+      "allow_unsigned_packages": {
+        "type": "boolean",
+        "default": false,
+        "title": "Allow Unsigned .difypkg Packages",
+        "description": "When false, .difypkg bundles require a verified RSA signature against configured public keys."
+      },
+      "plugin_auth_token": {
+        "type": "string",
+        "title": "Host Wire Auth Token",
+        "description": "Optional bearer token for ext/wire v2 authentication, managed exclusively by FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      }
+    }
+  },
+  "provides": [
+    "fdb.tool.provider",
+    "cap.dify.runtime/v1",
+    "cap.dify.trigger/v1",
+    "cap.dify.datasource/v1"
+  ],
+  "events": {
+    "emits": [
+      "ext.ext-dify-runtime.trigger.fired",
+      "ext.ext-dify-runtime.datasource.synced",
+      "ext.ext-dify-runtime.plugin.loaded"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read",
+      "workflow:execute",
+      "model:llm"
+    ],
+    "egressDomains": []
+  }
+}

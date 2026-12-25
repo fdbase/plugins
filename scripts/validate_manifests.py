@@ -135,8 +135,8 @@ def validate_manifest(path: pathlib.Path) -> list[str]:
         egress = (data.get("permissions") or {}).get("egressDomains") or []
         if egress:
             errs.append(f"{rel}: trusted_esm frontend plugin must not declare extraneous permissions.egressDomains")
-    elif not isinstance(runtime, dict) or tier != "sidecar":
-        errs.append(f"{rel}: runtime.tier must be 'sidecar' (or 'declarative' for Tier 1.5 trusted_esm)")
+    elif not isinstance(runtime, dict) or tier not in ("sidecar", "container"):
+        errs.append(f"{rel}: runtime.tier must be 'sidecar', 'container', or 'declarative' (for Tier 1.5 trusted_esm)")
 
     props = (data.get("configSchema") or {}).get("properties") or {}
     if isinstance(props, dict):
@@ -180,8 +180,8 @@ def scan_hygiene() -> list[str]:
 
 def main() -> int:
     manifests = sorted(REPO_ROOT.glob("*/fdbase-extension.json"))
-    if len(manifests) < 39:
-        print(f"ERROR: expected >= 39 plugin manifests, found {len(manifests)}", file=sys.stderr)
+    if len(manifests) < 40:
+        print(f"ERROR: expected >= 40 plugin manifests, found {len(manifests)}", file=sys.stderr)
         return 1
 
     errors: list[str] = []

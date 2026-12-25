@@ -1,8 +1,8 @@
 # FDBase Official Plugins (`github.com/fdbase/plugins`)
 
-Official plugins for [FDBase](https://github.com/fdbase/fdbase) — 39 standalone plugins covering IM chat channels, enterprise knowledge base, cloud drive & data connectors, Office document suites, official Project Management, bidirectional external PM connectors, Wave-1 & Wave-2 L2 business operations & AI governance flagship plugins, local voice/ASR & speaker diarization, and official Tier 1.5 Trusted ESM workbenches. Each plugin lives in its own folder with a manifest, an `icon.svg`, and user-facing docs (`README.md` / `README.zh-CN.md`), following the [FDBase Extension Standard](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md).
+Official plugins for [FDBase](https://github.com/fdbase/fdbase) — 40 standalone plugins covering IM chat channels, enterprise knowledge base, cloud drive & data connectors, Office document suites, official Project Management, bidirectional external PM connectors, Wave-1 & Wave-2 L2 business operations & AI governance flagship plugins, local voice/ASR & speaker diarization, isolated Tier D ecosystem runtimes, and official Tier 1.5 Trusted ESM workbenches. Each plugin lives in its own folder with a manifest, an `icon.svg`, and user-facing docs (`README.md` / `README.zh-CN.md`), following the [FDBase Extension Standard](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md).
 
-## Included Plugins (39)
+## Included Plugins (40)
 
 ### IM Channels (10)
 Connect your team's daily chat tool or enterprise mailbox so members can ask AI questions and approve actions right inside chat:
@@ -68,6 +68,10 @@ All 5/5 Wave-1 and all 5/5 Wave-2 flagship plugins ship as full FDBase L2 App Pl
 Privacy-first, zero-egress speech-to-text, 192d CAM++ speaker diarization, 0.1s zero-GPU reprocessing, and vocabulary evolution over `ext/wire` v2:
 - [`ext-local-asr`](ext-local-asr/) — Local ASR & Speaker Diarization (dual-form Python sidecar: Mac Tier C zero-resident-VRAM MLX/ANE + Linux GPU Tier D OCI container)
 
+### Ecosystem Runtimes (Tier D Container, 1)
+Isolated container runtimes bridging third-party plugin ecosystems safely over FDBase `ext/wire` v2:
+- [`ext-dify-runtime`](ext-dify-runtime/) — Dify Plugin Runtime (isolated glibc Python 3.12 + `uv` container runtime for `.difypkg` tools, triggers, and datasources with UID `10002`, LRU idle hibernation, Host-RPC KV/File/LLM/OAuth2 refresh, and `netsec` proxy binding)
+
 ### Official Frontend Workbenches (Tier 1.5 Trusted ESM) (1)
 Ed25519-signed first-party frontend workbenches hosted same-origin by `fdbased` with zero main-shell bundle bloat and zero CSP relaxation:
 - [`plugin-tables-pro`](plugin-tables-pro/) — Tables Pro Workbench (VisActor VTable 60fps canvas grid, 7 views, Tone UI v1.3 overlay editors, and 4 in-table extension slots)
@@ -121,17 +125,19 @@ Every plugin folder follows the same layout so FDBase and the website store can 
   - `ghcr.io/fdbase/ext-ai-ledger:<version>`
   - `ghcr.io/fdbase/ext-erp-sync:<version>`
   - `ghcr.io/fdbase/ext-tencent-meeting:<version>`
+  - `ghcr.io/fdbase/ext-dify-runtime:<version>` *(Tier D glibc `python:3.12-slim` + `uv` container runtime)*
 - **Tier D Linux GPU container (`ext-local-asr`)**: Built from [`ext-local-asr/Dockerfile`](ext-local-asr/Dockerfile) with [`ext-local-asr/compose.local-asr-gpu.yml`](ext-local-asr/compose.local-asr-gpu.yml) (`USER 10002:10002`, `cap_drop: [ALL]`, `no-new-privileges:true`).
 - **Release tags**:
-  - Full release (all 38 sidecar plugins + 1 Tier 1.5 ESM): `v<semver>` (e.g. `v0.10.0`)
-  - Single-plugin release: `<slug>/v<semver>` (e.g. `channel-dingtalk/v0.10.0`, `channel-feishu/v0.10.0`, `ext-pm/v0.10.0`, `ext-conn-feishu-bitable/v0.10.0`, `ext-external-portal/v0.10.0`, `ext-approval-flow/v0.10.0`, `ext-local-asr/v0.10.0`)
+  - Full release (all 38 sidecar plugins + 1 Tier D runtime + 1 Tier 1.5 ESM): `v<semver>` (e.g. `v0.10.0`)
+  - Single-plugin release: `<slug>/v<semver>` (e.g. `channel-dingtalk/v0.10.0`, `channel-feishu/v0.10.0`, `ext-pm/v0.10.0`, `ext-conn-feishu-bitable/v0.10.0`, `ext-external-portal/v0.10.0`, `ext-approval-flow/v0.10.0`, `ext-local-asr/v0.10.0`, `ext-dify-runtime/v0.1.0`)
 
 ## Local Development & Verification
 
 ```bash
-# Run Go vet and tests
+# Run Go vet and tests (root module + isolated ext-dify-runtime sub-module)
 GOPROXY=https://proxy.golang.org,direct go vet ./...
 GOPROXY=https://proxy.golang.org,direct go test -race -count=1 ./...
+(cd ext-dify-runtime && GOPROXY=https://proxy.golang.org,direct CGO_ENABLED=0 go vet ./... && GOPROXY=https://proxy.golang.org,direct go test -race -count=1 ./...)
 
 # Run Python sidecar tests (ext-local-asr)
 uv run --directory ext-local-asr --with pytest pytest
