@@ -50,7 +50,7 @@ fdbase-ext-local-asr \
   --idle-unload-sec 0
 ```
 
-Optional loopback OpenAI-compatible HTTP probe (`/healthz` and `POST /v1/audio/transcriptions`):
+Optional loopback HTTP probe (`/healthz`, `/health`, `/v1/models`, desktop compute offload `/v1/asr/{transcribe,reprocess,extract_voiceprint,evolve_diff}`, and OpenAI-compatible `POST /v1/audio/transcriptions`):
 
 ```bash
 fdbase-ext-local-asr \

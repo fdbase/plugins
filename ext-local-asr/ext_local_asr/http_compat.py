@@ -17,6 +17,57 @@ from typing import Any
 
 from .config import PluginConfig
 from .security import _pick_safe_extension, scrub_secrets
+from .wire_protocol import (
+    METHOD_TOOL_INVOKE,
+    TOOL_ASR_EVOLVE_DIFF,
+    TOOL_ASR_EXTRACT_VOICEPRINT,
+    TOOL_ASR_REPROCESS,
+    TOOL_ASR_TRANSCRIBE,
+    ExtLocalASRDispatcher,
+)
+
+_V1_ASR_ROUTE_TO_TOOL: dict[str, str] = {
+    "/v1/asr/transcribe": TOOL_ASR_TRANSCRIBE,
+    "/v1/asr/reprocess": TOOL_ASR_REPROCESS,
+    "/v1/asr/extract_voiceprint": TOOL_ASR_EXTRACT_VOICEPRINT,
+    "/v1/asr/evolve_diff": TOOL_ASR_EVOLVE_DIFF,
+}
+
+_ENVELOPE_ONLY_KEYS = frozenset({"payload", "request_id", "engine", "action", "timeout_ms"})
+
+
+def _flatten_v1_asr_request(body: dict[str, Any]) -> dict[str, Any]:
+    """Flatten optional nested `payload` dict from desktop compute_node.rs into top-level tool args."""
+    merged: dict[str, Any] = {}
+    nested = body.get("payload")
+    if isinstance(nested, dict):
+        merged.update(nested)
+    for key, val in body.items():
+        if key in _ENVELOPE_ONLY_KEYS or val is None:
+            continue
+        # Preserve non-empty nested list values when outer envelope supplies an empty default list.
+        if key in merged and isinstance(val, list) and not val and isinstance(merged[key], list) and merged[key]:
+            continue
+        merged[key] = val
+
+    att = body.get("attachment_ref")
+    if isinstance(att, dict):
+        if not merged.get("mime_type") and isinstance(att.get("mime_type"), str) and att["mime_type"].strip():
+            merged["mime_type"] = att["mime_type"].strip()
+        if not merged.get("audio_ticket_url") and not merged.get("vfs_stream_url"):
+            stream_url = att.get("stream_url")
+            if isinstance(stream_url, str) and stream_url.strip():
+                merged["audio_ticket_url"] = stream_url.strip()
+    return merged
+
+
+def _classify_tool_error(message: str) -> tuple[int, str]:
+    low = (message or "").lower()
+    if "ssrf" in low or "origin" in low or "redirect" in low or "forbidden" in low:
+        return 400, "SSRF_BLOCKED"
+    if "is required" in low or "must be" in low or "invalid" in low:
+        return 400, "INVALID_REQUEST"
+    return 502, "ASR_ERROR"
 
 
 def _parse_listen_addr(addr: str) -> tuple[str, int]:
@@ -48,11 +99,19 @@ def _parse_multipart(content_type: str, body: bytes) -> tuple[dict[str, str], tu
 
 
 class LocalHTTPCompatServer:
-    """Optional loopback HTTP server serving `/healthz` and `/v1/audio/transcriptions`."""
+    """Optional loopback HTTP server serving `/healthz`, `/health`, `/v1/models`,
+    `/v1/asr/{transcribe,reprocess,extract_voiceprint,evolve_diff}`, and `/v1/audio/transcriptions`."""
 
-    def __init__(self, cfg: PluginConfig, runtime: Any) -> None:
+    def __init__(
+        self,
+        cfg: PluginConfig,
+        runtime: Any,
+        *,
+        dispatcher: ExtLocalASRDispatcher | None = None,
+    ) -> None:
         self.cfg = cfg
         self.runtime = runtime
+        self.dispatcher = dispatcher if dispatcher is not None else ExtLocalASRDispatcher(cfg, runtime)
         host, port = _parse_listen_addr(cfg.http_listen_addr)
         self._server = http.server.ThreadingHTTPServer((host, port), self._make_handler())
         self.port: int = self._server.server_address[1]
@@ -61,6 +120,7 @@ class LocalHTTPCompatServer:
     def _make_handler(self) -> type[http.server.BaseHTTPRequestHandler]:
         cfg = self.cfg
         runtime = self.runtime
+        dispatcher = self.dispatcher
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def _write_json(self, status: int, payload: dict[str, Any]) -> None:
@@ -82,7 +142,8 @@ class LocalHTTPCompatServer:
                 return hmac.compare_digest(got, expected)
 
             def do_GET(self) -> None:
-                if self.path.split("?", 1)[0] in ("/healthz", "/health"):
+                route = self.path.split("?", 1)[0]
+                if route in ("/healthz", "/health"):
                     details = runtime.health_details() if hasattr(runtime, "health_details") else {}
                     models = [cfg.asr_model] if cfg.asr_model else []
                     self._write_json(
@@ -108,10 +169,95 @@ class LocalHTTPCompatServer:
                         },
                     )
                     return
+                if route == "/v1/models":
+                    models = [cfg.asr_model] if cfg.asr_model else []
+                    self._write_json(
+                        200,
+                        {
+                            "object": "list",
+                            "data": [
+                                {"id": m, "object": "model", "owned_by": cfg.slug}
+                                for m in models
+                            ],
+                        },
+                    )
+                    return
                 self._write_json(404, {"error": {"message": "not found"}})
 
+            def _handle_v1_asr_json(self, tool_name: str) -> None:
+                if not self._check_auth():
+                    self._write_json(401, {"error": {"message": "unauthorized"}})
+                    return
+
+                raw_cl = (self.headers.get("Content-Length") or "").strip()
+                try:
+                    content_length = int(raw_cl) if raw_cl else 0
+                except ValueError:
+                    self._write_json(400, {"error": {"message": "invalid Content-Length header"}})
+                    return
+                if content_length <= 0:
+                    self._write_json(400, {"error": {"message": "empty JSON request body"}})
+                    return
+                if content_length > cfg.max_frame_bytes:
+                    self._write_json(
+                        413,
+                        {"error": {"message": f"JSON request exceeds max_frame_bytes ({cfg.max_frame_bytes})"}},
+                    )
+                    return
+
+                raw_body = self.rfile.read(content_length)
+                try:
+                    parsed = json.loads(raw_body.decode("utf-8"))
+                except Exception:
+                    self._write_json(400, {"error": {"message": "invalid JSON request body"}})
+                    return
+                if not isinstance(parsed, dict):
+                    self._write_json(400, {"error": {"message": "JSON request body must be an object"}})
+                    return
+
+                args = _flatten_v1_asr_request(parsed)
+                req_token = str(args.get("plugin_token") or "").strip()
+                result, rpc_err = dispatcher.dispatch(
+                    METHOD_TOOL_INVOKE,
+                    {"tool_name": tool_name, "arguments": args},
+                )
+                if rpc_err is not None:
+                    self._write_json(
+                        400,
+                        {
+                            "error": {
+                                "code": rpc_err.get("code"),
+                                "message": scrub_secrets(
+                                    str(rpc_err.get("message") or "invalid request"),
+                                    cfg.http_compat_api_token,
+                                    cfg.plugin_token,
+                                    req_token,
+                                ),
+                            }
+                        },
+                    )
+                    return
+
+                if not isinstance(result, dict) or result.get("is_error"):
+                    err_msg = scrub_secrets(
+                        str((result or {}).get("content") or "ASR tool execution failed"),
+                        cfg.http_compat_api_token,
+                        cfg.plugin_token,
+                        req_token,
+                    )
+                    status_code, err_code = _classify_tool_error(err_msg)
+                    self._write_json(status_code, {"error": {"code": err_code, "message": err_msg}})
+                    return
+
+                data = result.get("data")
+                self._write_json(200, data if isinstance(data, dict) else {"data": data})
+
             def do_POST(self) -> None:
-                if self.path.split("?", 1)[0] != "/v1/audio/transcriptions":
+                route = self.path.split("?", 1)[0]
+                if route in _V1_ASR_ROUTE_TO_TOOL:
+                    self._handle_v1_asr_json(_V1_ASR_ROUTE_TO_TOOL[route])
+                    return
+                if route != "/v1/audio/transcriptions":
                     self._write_json(404, {"error": {"message": "not found"}})
                     return
                 if not self._check_auth():

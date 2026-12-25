@@ -85,7 +85,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     http_server: LocalHTTPCompatServer | None = None
     if cfg.enable_http_compat:
-        http_server = LocalHTTPCompatServer(cfg, runtime)
+        http_server = LocalHTTPCompatServer(cfg, runtime, dispatcher=dispatcher)
         http_server.start()
 
     def _handle_signal(_signum: int, _frame: object) -> None:

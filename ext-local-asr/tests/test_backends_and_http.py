@@ -484,3 +484,239 @@ def test_local_http_compat_healthz_and_transcriptions(tmp_path: pathlib.Path):
     finally:
         srv.stop()
         rt.close()
+
+
+def test_local_http_compat_v1_asr_routes_and_ssrf_guard(tmp_path: pathlib.Path):
+    """End-to-end tests for desktop compute_node.rs /v1/asr/* JSON routes, payload flattening & SSRF."""
+    import http.server
+    import threading
+
+    from ext_local_asr.wire_protocol import ExtLocalASRDispatcher
+
+    class _TicketHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/api/v1/ext/vfs-stream/"):
+                payload = b"OggS" + (b"\x22" * 512)
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/ogg")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, *_args):
+            return
+
+    ticket_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TicketHandler)
+    ticket_origin = f"http://127.0.0.1:{ticket_srv.server_address[1]}"
+    ticket_thread = threading.Thread(target=ticket_srv.serve_forever, daemon=True)
+    ticket_thread.start()
+
+    seen_kwargs: dict[str, dict] = {}
+
+    class _RecordingCoreService(_FakeCoreService):
+        def transcribe_stateless(self, audio_path, **kwargs):
+            seen_kwargs["transcribe"] = dict(kwargs)
+            assert pathlib.Path(audio_path).is_file()
+            return super().transcribe_stateless(audio_path, **kwargs)
+
+        def reprocess_stateless(self, raw_segments, speaker_centroids, **kwargs):
+            seen_kwargs["reprocess"] = {
+                "raw_segments": raw_segments,
+                "speaker_centroids": speaker_centroids,
+                **kwargs,
+            }
+            return super().reprocess_stateless(raw_segments, speaker_centroids, **kwargs)
+
+        def extract_voiceprint_stateless(self, audio_path, **kwargs):
+            seen_kwargs["extract_voiceprint"] = dict(kwargs)
+            assert pathlib.Path(audio_path).is_file()
+            return super().extract_voiceprint_stateless(audio_path, **kwargs)
+
+        def evolve_diff_stateless(self, raw_text, edited_text):
+            seen_kwargs["evolve_diff"] = {"raw_text": raw_text, "edited_text": edited_text}
+            return {
+                "diff_candidates": [
+                    {
+                        "wrong": "飞地贝斯",
+                        "right": "FDBase",
+                        "occurrences": 1,
+                        "pinyin_match": False,
+                        "pinyin_near": True,
+                    }
+                ],
+                "count": 1,
+            }
+
+    asr = _TrackingASRBackend()
+    diar = _TrackingDiarizerBackend()
+    tmp_dir = tmp_path / "asr-v1-tmp"
+    cfg = PluginConfig(
+        deployment_mode="mac_sidecar",
+        asr_model="Qwen3-ASR-1.7B-8bit",
+        endpoint=f"ws://127.0.0.1:{ticket_srv.server_address[1]}/api/v1/ext/wire/ws",
+        plugin_token="plug_tok_secret_777",
+        allowed_host_origins=(ticket_origin,),
+        enable_http_compat=True,
+        http_listen_addr="127.0.0.1:0",
+        http_compat_api_token="http_tok_v1_888",
+        max_frame_bytes=64 * 1024,
+        temp_base_dir=str(tmp_dir),
+    )
+    core = _RecordingCoreService()
+    rt = DualFormASRRuntime(
+        cfg,
+        core_service=core,
+        asr_backend_factory=lambda: asr,
+        diarizer_backend_factory=lambda: diar,
+    )
+    dispatcher = ExtLocalASRDispatcher(cfg, rt)
+    srv = LocalHTTPCompatServer(cfg, rt, dispatcher=dispatcher)
+    srv.start()
+
+    def _post_json(path: str, body_obj: object, token: str | None = "http_tok_v1_888"):
+        raw = json.dumps(body_obj).encode("utf-8") if not isinstance(body_obj, bytes) else body_obj
+        headers = {"Content-Type": "application/json"}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(f"http://127.0.0.1:{srv.port}{path}", data=raw, method="POST", headers=headers)
+        return urllib.request.urlopen(req, timeout=3)
+
+    try:
+        # 1. GET /v1/models
+        with urllib.request.urlopen(f"http://127.0.0.1:{srv.port}/v1/models", timeout=3) as resp:
+            assert resp.status == 200
+            models_resp = json.loads(resp.read().decode("utf-8"))
+            assert models_resp["object"] == "list"
+            assert models_resp["data"][0]["id"] == "Qwen3-ASR-1.7B-8bit"
+
+        # 2. Unauthorized /v1/asr/transcribe -> 401
+        with pytest.raises(urllib.error.HTTPError) as exc_401:
+            _post_json("/v1/asr/transcribe", {"audio_ticket_url": "/api/v1/ext/vfs-stream/tkt_1"}, token=None)
+        assert exc_401.value.code == 401
+
+        # 3. Oversized body (> max_frame_bytes) -> 413
+        with pytest.raises(urllib.error.HTTPError) as exc_413:
+            _post_json("/v1/asr/evolve_diff", b"{" + (b" " * (70 * 1024)) + b"}")
+        assert exc_413.value.code == 413
+
+        # 4. Invalid JSON -> 400
+        with pytest.raises(urllib.error.HTTPError) as exc_400:
+            _post_json("/v1/asr/evolve_diff", b"not-json")
+        assert exc_400.value.code == 400
+
+        # 5. POST /v1/asr/reprocess (0 GPU; nested payload flattened cleanly)
+        with _post_json(
+            "/v1/asr/reprocess",
+            {
+                "request_id": "req-re-1",
+                "engine": "ext-local-asr",
+                "action": "reprocess",
+                "payload": {
+                    "raw_segments": [{"speaker_id": "SPEAKER_00", "start": 0.0, "end": 1.0, "text": "hello"}],
+                    "speaker_centroids": {"SPEAKER_00": [0.1] * 192},
+                    "speaker_overrides": {"SPEAKER_00": "陈明"},
+                    "chinese_entities": ["陈明"],
+                },
+            },
+        ) as resp:
+            assert resp.status == 200
+            re_data = json.loads(resp.read().decode("utf-8"))
+            assert re_data["text"] == "reprocessed"
+            assert re_data["embedding_model_id"] == "campp-192-v1"
+        assert seen_kwargs["reprocess"]["speaker_overrides"] == {"SPEAKER_00": "陈明"}
+        assert asr.load_calls == 0  # strictly 0 GPU
+
+        # 6. POST /v1/asr/evolve_diff (top-level or nested payload)
+        with _post_json(
+            "/v1/asr/evolve_diff",
+            {
+                "engine": "ext-local-asr",
+                "action": "evolve_diff",
+                "payload": {"raw_text": "飞地贝斯", "edited_text": "FDBase"},
+            },
+        ) as resp:
+            assert resp.status == 200
+            ev_data = json.loads(resp.read().decode("utf-8"))
+            assert ev_data["count"] == 1
+            assert ev_data["diff_candidates"][0]["right"] == "FDBase"
+
+        # 7. POST /v1/asr/transcribe (LocalAsrTranscribeRequest with nested payload + ticket streaming)
+        with _post_json(
+            "/v1/asr/transcribe",
+            {
+                "request_id": "req-tr-1",
+                "engine": "ext-local-asr",
+                "action": "transcribe",
+                "audio_ticket_url": f"{ticket_origin}/api/v1/ext/vfs-stream/tkt_desktop_1",
+                "channel_layout": "dual_track_lr",
+                "hotwords": ["FDBase", "声纹"],
+                "speakers_hint": 2,
+                "language": "zh",
+                "payload": {
+                    "filename": "desk.ogg",
+                    "voiceprints": [{"id": "vp-1", "name": "林晨", "centroid": [0.1] * 192}],
+                    "corrections": [{"wrong": "飞地贝斯", "right": "FDBase", "mode": "literal"}],
+                    "chinese_entities": ["林晨"],
+                },
+            },
+        ) as resp:
+            assert resp.status == 200
+            tr_data = json.loads(resp.read().decode("utf-8"))
+            assert tr_data["text"] == "零常驻显存测试"
+            assert tr_data["channel_layout"] == "dual_track_lr"
+            assert tr_data["backend_mode"] == "mac_sidecar"
+        assert seen_kwargs["transcribe"]["hotwords"] == ["FDBase", "声纹"]
+        assert seen_kwargs["transcribe"]["voiceprints"][0]["name"] == "林晨"
+        assert seen_kwargs["transcribe"]["corrections"][0]["right"] == "FDBase"
+        assert tmp_dir.is_dir() and list(tmp_dir.iterdir()) == []  # temp file cleaned in finally
+
+        # 8. POST /v1/asr/extract_voiceprint
+        with _post_json(
+            "/v1/asr/extract_voiceprint",
+            {
+                "engine": "ext-local-asr",
+                "action": "extract_voiceprint",
+                "audio_ticket_url": "/api/v1/ext/vfs-stream/tkt_vp_2",
+                "payload": {"start_sec": 0.5, "end_sec": 3.5},
+            },
+        ) as resp:
+            assert resp.status == 200
+            vp_data = json.loads(resp.read().decode("utf-8"))
+            assert len(vp_data["embedding_192d"]) == 192
+            assert vp_data["quality_score"] == pytest.approx(0.88)
+        assert seen_kwargs["extract_voiceprint"]["start_sec"] == pytest.approx(0.5)
+        assert seen_kwargs["extract_voiceprint"]["end_sec"] == pytest.approx(3.5)
+        assert list(tmp_dir.iterdir()) == []
+
+        # 9. SSRF rejection on /v1/asr/transcribe and /v1/asr/extract_voiceprint -> 400
+        for route, bad_url in (
+            ("/v1/asr/transcribe", "https://evil.example.com/api/v1/ext/vfs-stream/tkt_evil"),
+            ("/v1/asr/extract_voiceprint", "http://169.254.169.254/api/v1/ext/vfs-stream/tkt_meta"),
+        ):
+            with pytest.raises(urllib.error.HTTPError) as exc_ssrf:
+                _post_json(route, {"audio_ticket_url": bad_url})
+            assert exc_ssrf.value.code == 400
+            err_body = json.loads(exc_ssrf.value.read().decode("utf-8"))
+            assert "ssrf" in err_body["error"]["message"].lower() or "origin" in err_body["error"]["message"].lower()
+
+        # 10. Upstream backend failure -> 502 with secret scrubbed and temp dir clean
+        core.fail_transcribe = True
+        with pytest.raises(urllib.error.HTTPError) as exc_502:
+            _post_json(
+                "/v1/asr/transcribe",
+                {"audio_ticket_url": "/api/v1/ext/vfs-stream/tkt_boom"},
+            )
+        assert exc_502.value.code == 502
+        err_502 = json.loads(exc_502.value.read().decode("utf-8"))
+        assert "plug_tok_secret_777" not in err_502["error"]["message"]
+        assert "http_tok_v1_888" not in err_502["error"]["message"]
+        assert list(tmp_dir.iterdir()) == []
+    finally:
+        srv.stop()
+        rt.close()
+        ticket_srv.shutdown()
+        ticket_srv.server_close()
+        ticket_thread.join(timeout=2)
