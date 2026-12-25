@@ -1,0 +1,157 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-ambient-capture",
+  "slug": "ext-ambient-capture",
+  "version": "0.9.0",
+  "name": {
+    "en": "Instant Capture & Auto-Fill",
+    "zh-CN": "拍照语音自动录单"
+  },
+  "description": {
+    "en": "Turn order emails, voice notes, scanned delivery slips, and chat forwards into pre-checked order drafts, then confirm in one click to generate bilingual quotations, reconciliation records, and weekly work reports.",
+    "zh-CN": "把询盘邮件、口述语音、手写送货单拍照识别文字和微信群聊转发自动整理成待确认订单草稿，自动检查缺项、算错账和毛利偏低，一键确认后立刻生成中英文报价单、待对账明细和个人工作周报。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "company_name": {
+        "type": "string",
+        "default": "FDBase Trading Co., Ltd.",
+        "title": "Company Name (English Header)",
+        "description": "Default English company letterhead printed on generated quotations and order confirmations."
+      },
+      "company_name_zh": {
+        "type": "string",
+        "default": "星核商贸有限公司",
+        "title": "Company Name (Chinese Header)",
+        "description": "Default Chinese company letterhead printed on generated quotations and order confirmations."
+      },
+      "default_currency": {
+        "type": "string",
+        "enum": [
+          "CNY",
+          "USD",
+          "EUR",
+          "GBP",
+          "HKD",
+          "JPY"
+        ],
+        "default": "CNY",
+        "title": "Default Currency",
+        "description": "Fallback currency code used when no explicit currency symbol or code is detected in the source text."
+      },
+      "min_margin_pct": {
+        "type": "number",
+        "default": 15,
+        "minimum": 0,
+        "maximum": 95,
+        "title": "Minimum Gross Margin (%)",
+        "description": "Margin alert threshold in percent. Drafts with gross margin below this threshold trigger a plain-language reminder before confirmation."
+      },
+      "store_path": {
+        "type": "string",
+        "default": "",
+        "title": "Local JSON Store Path",
+        "description": "Optional file path for atomic JSON persistence of drafts and confirmed orders. Leave empty for pure in-memory mode."
+      },
+      "max_input_bytes": {
+        "type": "integer",
+        "default": 524288,
+        "minimum": 4096,
+        "maximum": 4194304,
+        "title": "Max Input Payload Bytes",
+        "description": "Maximum allowed size in bytes for a single captured message, transcript, email, or OCR text payload."
+      }
+    }
+  },
+  "provides": [
+    "cap.capture.autofill/v1",
+    "tool.capture.ingest",
+    "tool.capture.list_drafts",
+    "tool.capture.confirm_draft",
+    "tool.capture.reject_draft",
+    "tool.capture.render_quote",
+    "tool.capture.weekly_report"
+  ],
+  "tools": [
+    {
+      "name": "capture.ingest",
+      "title": "Capture & Extract Order Draft",
+      "description": "Extract customer info, delivery date, line items, and totals from an email, voice transcript, OCR slip text, or forwarded chat, and run automatic pre-checks.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "capture.list_drafts",
+      "title": "List Order Drafts",
+      "description": "List and filter captured order drafts by status, owner, source type, or customer name.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "capture.confirm_draft",
+      "title": "Confirm Draft & Generate Docs",
+      "description": "Confirm a pending order draft (with optional manual edits) and immediately produce a bilingual quotation (Markdown & HTML), reconciliation JSON, and weekly report update.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "capture.reject_draft",
+      "title": "Reject Order Draft",
+      "description": "Reject a pending order draft with a recorded reason so it is excluded from confirmed orders and reconciliation.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "capture.render_quote",
+      "title": "Render Bilingual Quotation",
+      "description": "Render a clean, print-ready Markdown and HTML quotation or order confirmation sheet with company letterhead from any draft or confirmed order.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "capture.weekly_report",
+      "title": "Generate Weekly Work Report",
+      "description": "Aggregate confirmed orders by week and salesperson into structured totals and a ready-to-share Markdown weekly summary.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    }
+  ],
+  "declaredScopes": [
+    "space:read",
+    "space:write"
+  ],
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": []
+  }
+}
