@@ -479,12 +479,12 @@ func verifyDateInText(isoDate, text string) bool {
 
 // FunnelSample models one email passing through the 3-stage pipeline for cost verification.
 type FunnelSample struct {
-	RawTokens        int
-	CleanTokens      int
-	Triage           TriageResult
-	Tier             Stage2Tier
-	IsDuplicateCopy  bool
-	DebouncedMerged  bool
+	RawTokens       int
+	CleanTokens     int
+	Triage          TriageResult
+	Tier            Stage2Tier
+	IsDuplicateCopy bool
+	DebouncedMerged bool
 }
 
 // FunnelReport summarizes baseline vs 3-stage optimized LLM token usage.

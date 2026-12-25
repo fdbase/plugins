@@ -271,30 +271,30 @@ type MailSyncJob struct {
 
 // IngestInput carries a fully parsed email envelope ready for atomic dedup/merge/storage.
 type IngestInput struct {
-	Message            MailMessage
-	ThreadRootHash     string
-	NormalizedSubject  string
-	ExternalDomains    []string
-	Ref                MailMessageRef
-	Attachments        []MailAttachment
-	ACLPrincipals      []MailACLPrincipal
-	BCCSecrets         []MailBCCSecret
-	OutboundIdempKey   string
-	SourceFolderRole   string // inbox|sent|journal|archive|...
-	HasCompleteDKIM    bool
-	BlobsToTrack       []MailBlobLedger
+	Message           MailMessage
+	ThreadRootHash    string
+	NormalizedSubject string
+	ExternalDomains   []string
+	Ref               MailMessageRef
+	Attachments       []MailAttachment
+	ACLPrincipals     []MailACLPrincipal
+	BCCSecrets        []MailBCCSecret
+	OutboundIdempKey  string
+	SourceFolderRole  string // inbox|sent|journal|archive|...
+	HasCompleteDKIM   bool
+	BlobsToTrack      []MailBlobLedger
 }
 
 // IngestResult describes what happened during idempotent ingestion & multi-copy merge.
 type IngestResult struct {
-	MessageID       string `json:"message_id"`
-	ThreadID        string `json:"thread_id"`
-	PartitionName   string `json:"partition_name"`
-	Deduplicated    bool   `json:"deduplicated"`
-	SpoofCollision  bool   `json:"spoof_collision"`
-	BCCEnriched     int    `json:"bcc_enriched"`
-	EvidenceUpgraded bool  `json:"evidence_upgraded"`
-	NewACLCount     int    `json:"new_acl_count"`
+	MessageID        string `json:"message_id"`
+	ThreadID         string `json:"thread_id"`
+	PartitionName    string `json:"partition_name"`
+	Deduplicated     bool   `json:"deduplicated"`
+	SpoofCollision   bool   `json:"spoof_collision"`
+	BCCEnriched      int    `json:"bcc_enriched"`
+	EvidenceUpgraded bool   `json:"evidence_upgraded"`
+	NewACLCount      int    `json:"new_acl_count"`
 }
 
 // SearchQuery defines an ACL-scoped hybrid search query over app_ext_mail_archive.

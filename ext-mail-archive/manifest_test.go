@@ -1,4 +1,4 @@
-package mailarchive_test
+package main_test
 
 import (
 	"os"

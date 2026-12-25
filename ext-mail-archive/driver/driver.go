@@ -34,11 +34,11 @@ type ProbeResult struct {
 
 // RemoteFolder represents an auto-discovered mailbox folder normalized to FDBase roles.
 type RemoteFolder struct {
-	RemoteName  string `json:"remote_name"`
-	DisplayName string `json:"display_name"`
-	Delimiter   string `json:"delimiter"`
-	SpecialUse  string `json:"special_use"` // inbox|sent|archive|drafts|trash|junk|journal|custom
-	SyncPolicy  string `json:"sync_policy"` // sync|skip|compliance_only
+	RemoteName  string   `json:"remote_name"`
+	DisplayName string   `json:"display_name"`
+	Delimiter   string   `json:"delimiter"`
+	SpecialUse  string   `json:"special_use"` // inbox|sent|archive|drafts|trash|junk|journal|custom
+	SyncPolicy  string   `json:"sync_policy"` // sync|skip|compliance_only
 	Attributes  []string `json:"attributes,omitempty"`
 }
 
@@ -58,13 +58,13 @@ type RawMessageEnvelope struct {
 
 // SyncWindowRequest specifies an incremental, hot-window, or chained cold-backfill slice.
 type SyncWindowRequest struct {
-	Account      storage.MailAccount
-	Folder       storage.MailFolder
-	Mode         string // "incremental" | "hot_window" | "cold_slice" | "reconcile"
-	HotSince     time.Time
-	SliceMinUID  uint64
-	SliceMaxUID  uint64
-	MaxMessages  int
+	Account       storage.MailAccount
+	Folder        storage.MailFolder
+	Mode          string // "incremental" | "hot_window" | "cold_slice" | "reconcile"
+	HotSince      time.Time
+	SliceMinUID   uint64
+	SliceMaxUID   uint64
+	MaxMessages   int
 	MaxBatchBytes int64
 	// KnownMessageIDLookup lets UIDVALIDITY reconciliation avoid downloading bodies for existing messages.
 	KnownMessageIDLookup func(ctx context.Context, rfcMsgID string) (existingMsgID string, ok bool)
@@ -106,17 +106,17 @@ type MailSourceDriver interface {
 
 // ProviderProfile encodes rate limits and protocol quirks for major Chinese & global enterprise mail providers.
 type ProviderProfile struct {
-	Preset            string
-	DefaultIMAPHost   string
-	DefaultIMAPPort   int
+	Preset             string
+	DefaultIMAPHost    string
+	DefaultIMAPPort    int
 	SendIDBeforeSelect bool // Required by NetEase 163/126/qiye to avoid "NO SELECT Unsafe Login"
-	MaxConnPerAccount int
-	MaxConnPerDomain  int
-	MaxFetchBatch     int
-	MaxBatchBytes     int64
-	ColdSliceUIDs     uint64
-	BaseBackoff       time.Duration
-	MaxBackoff        time.Duration
+	MaxConnPerAccount  int
+	MaxConnPerDomain   int
+	MaxFetchBatch      int
+	MaxBatchBytes      int64
+	ColdSliceUIDs      uint64
+	BaseBackoff        time.Duration
+	MaxBackoff         time.Duration
 }
 
 // LookupProviderProfile returns tuned concurrency/quirk settings for domestic & global enterprise mail providers.

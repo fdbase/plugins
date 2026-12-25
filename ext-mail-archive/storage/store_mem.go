@@ -39,24 +39,24 @@ type MemStore struct {
 	partitions      *PartitionManager
 	defaultPartRows int
 
-	accounts        map[string]MailAccount               // id -> account
-	folders         map[string]MailFolder                // id -> folder
-	threads         map[string]MailThread                // id -> thread
-	threadByRoot    map[string]string                    // org|rootHash -> threadID
-	dedup           map[string]dedupRecord               // org|canonicalDedupKey -> dedupRecord
-	messages        map[string]MailMessage               // id -> message
-	msgPartition    map[string]string                    // messageID -> partitionName
-	refs            map[string][]MailMessageRef          // messageID -> refs
-	refByFolderMsg  map[string]bool                      // folderID|remoteMsgID -> true
-	attachments     map[string][]MailAttachment          // messageID -> attachments
-	acls            map[string][]MailACLPrincipal        // messageID -> acls
-	bccSecrets      map[string]map[string]MailBCCSecret  // messageID -> bccAddr -> secret
-	blobs           map[string]MailBlobLedger            // org|sha256 -> ledger
-	receipts        map[string]MailEvidenceReceipt       // org|messageID -> receipt
-	lastChainHash   map[string]string                    // org -> chainHash
-	receiptSeq      int64
-	jobs            map[int64]*MailSyncJob
-	nextJobID       int64
+	accounts       map[string]MailAccount              // id -> account
+	folders        map[string]MailFolder               // id -> folder
+	threads        map[string]MailThread               // id -> thread
+	threadByRoot   map[string]string                   // org|rootHash -> threadID
+	dedup          map[string]dedupRecord              // org|canonicalDedupKey -> dedupRecord
+	messages       map[string]MailMessage              // id -> message
+	msgPartition   map[string]string                   // messageID -> partitionName
+	refs           map[string][]MailMessageRef         // messageID -> refs
+	refByFolderMsg map[string]bool                     // folderID|remoteMsgID -> true
+	attachments    map[string][]MailAttachment         // messageID -> attachments
+	acls           map[string][]MailACLPrincipal       // messageID -> acls
+	bccSecrets     map[string]map[string]MailBCCSecret // messageID -> bccAddr -> secret
+	blobs          map[string]MailBlobLedger           // org|sha256 -> ledger
+	receipts       map[string]MailEvidenceReceipt      // org|messageID -> receipt
+	lastChainHash  map[string]string                   // org -> chainHash
+	receiptSeq     int64
+	jobs           map[int64]*MailSyncJob
+	nextJobID      int64
 }
 
 // NewMemStore constructs a ready-to-use in-memory Store.

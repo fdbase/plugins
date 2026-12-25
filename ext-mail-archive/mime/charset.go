@@ -221,7 +221,7 @@ func decodeWordPayload(enc byte, payload string) ([]byte, error) {
 }
 
 // ExtractFilename extracts and sanitizes an attachment filename supporting both
-// RFC 2231 continuations (filename*0*=utf-8''...; filename*1*=...) and legacy RFC 2047 parameters.
+// RFC 2231 continuations (filename*0*=utf-8”...; filename*1*=...) and legacy RFC 2047 parameters.
 func ExtractFilename(contentDisposition, contentType string) string {
 	var rawName string
 	if disp := strings.TrimSpace(contentDisposition); disp != "" {

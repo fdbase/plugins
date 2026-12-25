@@ -263,19 +263,19 @@ func TestStage2TieredRoutingFunnelSavingsAndAntiHallucination(t *testing.T) {
 		SummaryZH: "客户询价 USD 4.80/pcs CIF 汉堡港",
 		CommercialTerms: []CommercialTerm{
 			{
-				Kind:            "target_price",
-				AmountCents:     480,
-				Currency:        "USD",
-				DueDate:         "2026-06-15",
-				SourceAnchor:    "fdb://export-sales/ext:ext-mail-archive/message/msg_1#L2",
-				Excerpt:         "Target price USD 4.80/pcs CIF Hamburg, Net 30, delivery before Jun 15.",
+				Kind:         "target_price",
+				AmountCents:  480,
+				Currency:     "USD",
+				DueDate:      "2026-06-15",
+				SourceAnchor: "fdb://export-sales/ext:ext-mail-archive/message/msg_1#L2",
+				Excerpt:      "Target price USD 4.80/pcs CIF Hamburg, Net 30, delivery before Jun 15.",
 			},
 			{
-				Kind:            "quoted_price",
-				AmountCents:     120, // Hallucinated price not in source!
-				Currency:        "USD",
-				SourceAnchor:    "fdb://export-sales/ext:ext-mail-archive/message/msg_1#L2",
-				Excerpt:         "Target price USD 4.80/pcs CIF Hamburg",
+				Kind:         "quoted_price",
+				AmountCents:  120, // Hallucinated price not in source!
+				Currency:     "USD",
+				SourceAnchor: "fdb://export-sales/ext:ext-mail-archive/message/msg_1#L2",
+				Excerpt:      "Target price USD 4.80/pcs CIF Hamburg",
 			},
 			{
 				Kind:         "quoted_price",

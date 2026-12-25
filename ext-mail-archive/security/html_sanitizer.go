@@ -51,8 +51,8 @@ type CIDResolver func(contentID string) (*CIDAsset, bool)
 
 // SanitizeOptions configures strict HTML email sanitization.
 type SanitizeOptions struct {
-	CIDResolver          CIDResolver
-	AllowExternalImages  bool // MUST default to false (zero tracking pixels by default)
+	CIDResolver         CIDResolver
+	AllowExternalImages bool // MUST default to false (zero tracking pixels by default)
 }
 
 // SanitizeResult returns the clean HTML plus telemetry for UI privacy banners.
@@ -70,11 +70,11 @@ type SanitizeResult struct {
 type AttachmentSafetyStatus string
 
 const (
-	AttachmentSafe                AttachmentSafetyStatus = "safe"
-	AttachmentBlockedExecutable   AttachmentSafetyStatus = "blocked_executable"
-	AttachmentMacroWarning        AttachmentSafetyStatus = "macro_warning"
-	AttachmentArchiveBombSuspect  AttachmentSafetyStatus = "archive_bomb_suspected"
-	AttachmentTooLarge            AttachmentSafetyStatus = "too_large"
+	AttachmentSafe               AttachmentSafetyStatus = "safe"
+	AttachmentBlockedExecutable  AttachmentSafetyStatus = "blocked_executable"
+	AttachmentMacroWarning       AttachmentSafetyStatus = "macro_warning"
+	AttachmentArchiveBombSuspect AttachmentSafetyStatus = "archive_bomb_suspected"
+	AttachmentTooLarge           AttachmentSafetyStatus = "too_large"
 )
 
 // AttachmentLimits controls attachment inspection thresholds.
@@ -114,16 +114,16 @@ var droppedSubtreeTags = map[string]bool{
 }
 
 var allowedInlineCSSProps = map[string]bool{
-	"color":           true,
+	"color":            true,
 	"background-color": true,
-	"font-weight":     true,
-	"font-style":      true,
-	"text-align":      true,
-	"text-decoration": true,
-	"border-collapse": true,
-	"padding":         true,
-	"margin":          true,
-	"vertical-align":  true,
+	"font-weight":      true,
+	"font-style":       true,
+	"text-align":       true,
+	"text-decoration":  true,
+	"border-collapse":  true,
+	"padding":          true,
+	"margin":           true,
+	"vertical-align":   true,
 }
 
 var knownTrackerDomainFragments = []string{

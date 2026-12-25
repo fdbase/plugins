@@ -295,9 +295,9 @@ func (d *OfflineImportDriver) importDirectory(
 }
 
 type quotaReader struct {
-	r         io.Reader
-	entryRem  int64
-	totalRem  *int64
+	r        io.Reader
+	entryRem int64
+	totalRem *int64
 }
 
 func (q *quotaReader) Read(p []byte) (int, error) {

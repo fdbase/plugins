@@ -44,14 +44,14 @@ type InjectionMatch struct {
 
 // InjectionScanResult is the deterministic output of ScanPromptInjection.
 type InjectionScanResult struct {
-	Quarantined           bool              `json:"quarantined"`
-	AttachmentQuarantined map[string]bool   `json:"attachment_quarantined,omitempty"`
-	HiddenNodesRemoved    int               `json:"hidden_nodes_removed"`
-	InvisibleCharsRemoved int               `json:"invisible_chars_removed"`
-	RiskScore             int               `json:"risk_score"`
-	EventType             string            `json:"event_type,omitempty"`
-	Matches               []InjectionMatch  `json:"matches,omitempty"`
-	CleanVisibleText      string            `json:"clean_visible_text"`
+	Quarantined           bool             `json:"quarantined"`
+	AttachmentQuarantined map[string]bool  `json:"attachment_quarantined,omitempty"`
+	HiddenNodesRemoved    int              `json:"hidden_nodes_removed"`
+	InvisibleCharsRemoved int              `json:"invisible_chars_removed"`
+	RiskScore             int              `json:"risk_score"`
+	EventType             string           `json:"event_type,omitempty"`
+	Matches               []InjectionMatch `json:"matches,omitempty"`
+	CleanVisibleText      string           `json:"clean_visible_text"`
 }
 
 // UntrustedEnvelope holds a Nonce-delimited data-only payload for Stage 2 LLM calls.

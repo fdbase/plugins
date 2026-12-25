@@ -41,13 +41,13 @@ var (
 
 	// Headers strictly stripped from headers_safe_json to prevent BCC leakage.
 	forbiddenSafeHeaders = map[string]bool{
-		"bcc":                             true,
-		"x-bcc":                           true,
-		"resent-bcc":                      true,
-		"x-ms-exchange-organization-bcc":  true,
-		"delivered-to":                    true,
-		"x-original-to":                   true,
-		"envelope-to":                     true,
+		"bcc":                            true,
+		"x-bcc":                          true,
+		"resent-bcc":                     true,
+		"x-ms-exchange-organization-bcc": true,
+		"delivered-to":                   true,
+		"x-original-to":                  true,
+		"envelope-to":                    true,
 	}
 
 	reSubjectPrefix = regexp.MustCompile(`(?i)^\s*((re|fwd|fw|回复|答复|转发|转|aw|sv|tr)\s*[:：]\s*)+`)

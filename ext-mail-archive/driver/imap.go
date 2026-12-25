@@ -21,13 +21,13 @@ import (
 )
 
 var (
-	reUIDValidity  = regexp.MustCompile(`(?i)\[UIDVALIDITY\s+(\d+)\]`)
-	reHighestMod   = regexp.MustCompile(`(?i)\[HIGHESTMODSEQ\s+(\d+)\]`)
-	reFetchUID     = regexp.MustCompile(`(?i)\bUID\s+(\d+)`)
-	reFetchSize    = regexp.MustCompile(`(?i)\bRFC822\.SIZE\s+(\d+)`)
-	reFetchDate    = regexp.MustCompile(`(?i)\bINTERNALDATE\s+"([^"]+)"`)
-	reLiteralTail  = regexp.MustCompile(`\{(\d+)\}\s*$`)
-	reMsgIDHeader  = regexp.MustCompile(`(?im)^Message-ID:\s*<?([^>\r\n]+)>?`)
+	reUIDValidity = regexp.MustCompile(`(?i)\[UIDVALIDITY\s+(\d+)\]`)
+	reHighestMod  = regexp.MustCompile(`(?i)\[HIGHESTMODSEQ\s+(\d+)\]`)
+	reFetchUID    = regexp.MustCompile(`(?i)\bUID\s+(\d+)`)
+	reFetchSize   = regexp.MustCompile(`(?i)\bRFC822\.SIZE\s+(\d+)`)
+	reFetchDate   = regexp.MustCompile(`(?i)\bINTERNALDATE\s+"([^"]+)"`)
+	reLiteralTail = regexp.MustCompile(`\{(\d+)\}\s*$`)
+	reMsgIDHeader = regexp.MustCompile(`(?im)^Message-ID:\s*<?([^>\r\n]+)>?`)
 )
 
 // IMAPDriver implements a pure-Go CGO_ENABLED=0 streaming IMAP4rev1/rev2 MailSourceDriver.

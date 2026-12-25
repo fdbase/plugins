@@ -9,10 +9,10 @@ import (
 )
 
 var (
-	ErrNotFound          = errors.New("storage: record not found")
-	ErrUnderLegalHold    = errors.New("storage: object under active legal hold (409)")
-	ErrInvalidArgument   = errors.New("storage: invalid argument")
-	ErrActiveColdSlice   = errors.New("storage: folder already has an active cold_backfill slice")
+	ErrNotFound        = errors.New("storage: record not found")
+	ErrUnderLegalHold  = errors.New("storage: object under active legal hold (409)")
+	ErrInvalidArgument = errors.New("storage: invalid argument")
+	ErrActiveColdSlice = errors.New("storage: folder already has an active cold_backfill slice")
 )
 
 // Store defines the persistence contract for app_ext_mail_archive (implemented by PGStore and MemStore).

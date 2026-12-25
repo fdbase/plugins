@@ -53,19 +53,19 @@ type RedactionStats struct {
 
 // bccSensitiveHeaders enumerates RFC 5322 and MTA envelope headers that may leak BCC recipients.
 var bccSensitiveHeaders = map[string]struct{}{
-	"bcc":                                 {},
-	"x-bcc":                               {},
-	"resent-bcc":                          {},
-	"x-ms-exchange-organization-bcc":      {},
-	"x-original-to":                       {},
-	"delivered-to":                        {},
-	"envelope-to":                         {},
-	"x-envelope-to":                       {},
-	"apparently-to":                       {},
-	"x-rcpt-to":                           {},
-	"x-ms-exchange-organization-rcpt-to":  {},
-	"x-google-original-bcc":               {},
-	"x-exmail-bcc":                        {},
+	"bcc":                                {},
+	"x-bcc":                              {},
+	"resent-bcc":                         {},
+	"x-ms-exchange-organization-bcc":     {},
+	"x-original-to":                      {},
+	"delivered-to":                       {},
+	"envelope-to":                        {},
+	"x-envelope-to":                      {},
+	"apparently-to":                      {},
+	"x-rcpt-to":                          {},
+	"x-ms-exchange-organization-rcpt-to": {},
+	"x-google-original-bcc":              {},
+	"x-exmail-bcc":                       {},
 }
 
 // IsBCCSensitiveHeader reports whether a mail header name can leak blind carbon copy recipients.
