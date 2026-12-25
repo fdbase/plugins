@@ -241,6 +241,9 @@ func feishuTokenCacheKey(baseURL, appID, appSecret string) string {
 
 func (c *Connector) invalidateToken(baseURL string, cfg map[string]any, secrets map[string]string) {
 	appID, _ := cfg["app_id"].(string)
+	if strings.TrimSpace(appID) == "" {
+		appID = secrets["app_id"]
+	}
 	key := feishuTokenCacheKey(baseURL, appID, strings.TrimSpace(secrets["app_secret"]))
 	c.tokenMu.Lock()
 	delete(c.tokenCache, key)
@@ -433,6 +436,7 @@ type driveCursor struct {
 	CurPath string        `json:"cp,omitempty"`
 	PT      string        `json:"pt,omitempty"`
 	Q       []driveFolder `json:"q,omitempty"`
+	V       []string      `json:"v,omitempty"` // visited folder tokens to prevent duplicate/cyclic enqueue
 }
 
 func decodeDriveCursor(raw string) (driveCursor, error) {
@@ -444,7 +448,7 @@ func decodeDriveCursor(raw string) (driveCursor, error) {
 	if err := json.Unmarshal([]byte(raw), &st); err != nil {
 		return driveCursor{}, errors.New("invalid feishu drive sync cursor")
 	}
-	if st.W < 0 || st.NW < 0 || len(st.Q) > maxFolderQueue {
+	if st.W < 0 || st.NW < 0 || len(st.Q) > maxFolderQueue || len(st.V) > maxFolderQueue {
 		return driveCursor{}, errors.New("invalid feishu drive sync cursor")
 	}
 	return st, nil
@@ -497,7 +501,11 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 		if root == "" && strings.TrimSpace(in.RootRef) != "" && in.RootRef != "root" {
 			root = strings.TrimSpace(in.RootRef)
 		}
-		st = driveCursor{W: st.W, NW: st.W, Started: true, Q: []driveFolder{{T: root}}}
+		var visited []string
+		if root != "" {
+			visited = []string{root}
+		}
+		st = driveCursor{W: st.W, NW: st.W, Started: true, Q: []driveFolder{{T: root}}, V: visited}
 	}
 	if !st.Act {
 		if len(st.Q) == 0 {
@@ -550,6 +558,19 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 		dir string
 		mod int64
 	}
+	visitedSet := make(map[string]struct{}, len(st.V)+len(st.Q)+1)
+	if st.Cur != "" {
+		visitedSet[st.Cur] = struct{}{}
+	}
+	for _, vt := range st.V {
+		visitedSet[vt] = struct{}{}
+	}
+	for _, qf := range st.Q {
+		if qf.T != "" {
+			visitedSet[qf.T] = struct{}{}
+		}
+	}
+
 	var active []activeFile
 	for _, f := range listResp.Data.Files {
 		tok := strings.TrimSpace(f.Token)
@@ -559,7 +580,12 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 		mod, _ := strconv.ParseInt(strings.TrimSpace(f.ModifiedTime), 10, 64)
 		switch strings.ToLower(strings.TrimSpace(f.Type)) {
 		case "folder":
-			if len(st.Q) < maxFolderQueue {
+			if _, seen := visitedSet[tok]; seen {
+				continue
+			}
+			if len(st.Q) < maxFolderQueue && len(st.V) < maxFolderQueue {
+				visitedSet[tok] = struct{}{}
+				st.V = append(st.V, tok)
 				seg := sanitizePathSegment(f.Name)
 				if seg == "" {
 					seg = sanitizePathSegment(tok)
@@ -610,14 +636,15 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 		firstErr error
 		sem      = make(chan struct{}, min(maxFeishuConcurrentFetch, len(active)))
 	)
+fetchLoop:
 	for idx, af := range active {
 		if fetchCtx.Err() != nil {
-			break
+			break fetchLoop
 		}
 		select {
 		case sem <- struct{}{}:
 		case <-fetchCtx.Done():
-			break
+			break fetchLoop
 		}
 		wg.Add(1)
 		go func(i int, af activeFile) {

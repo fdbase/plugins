@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,9 +29,10 @@ import (
 var embeddedManifest []byte
 
 const (
-	defaultFeishuSlug        = "channel-feishu"
-	defaultFeishuOpenAPIBase = "https://open.feishu.cn/open-apis"
-	feishuTokenRefreshMargin = 60 * time.Second
+	defaultFeishuSlug            = "channel-feishu"
+	defaultFeishuOpenAPIBase     = "https://open.feishu.cn/open-apis"
+	feishuTokenRefreshMargin     = 60 * time.Second
+	defaultFeishuReplayWindowSec = int64(300) // ±5 minutes
 
 	MethodChannelInbound  = "channel.inbound"
 	MethodChannelOutbound = "channel.outbound"
@@ -222,7 +224,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 			Healthy:   true,
 			State:     "ready",
 			Message:   "channel-feishu sidecar ready",
-			CheckedAt: p.nowFn(),
+			CheckedAt: p.now(),
 		}
 	}).HandleMethod(MethodChannelOutbound, p.handleOutboundRPC).
 		HandleMethod(MethodChannelUpdate, p.handleUpdateRPC).
@@ -272,13 +274,23 @@ func (p *Plugin) Dispatch(ctx context.Context, method string, params json.RawMes
 	return p.client.Dispatch(ctx, method, params)
 }
 
-// SetClock overrides the clock used for token cache expiration.
+// SetClock overrides the clock used for token cache expiration and webhook replay checks.
 func (p *Plugin) SetClock(nowFn func() time.Time) {
 	if nowFn != nil {
 		p.tokenMu.Lock()
 		p.nowFn = nowFn
 		p.tokenMu.Unlock()
 	}
+}
+
+func (p *Plugin) now() time.Time {
+	p.tokenMu.Lock()
+	fn := p.nowFn
+	p.tokenMu.Unlock()
+	if fn == nil {
+		return time.Now().UTC()
+	}
+	return fn()
 }
 
 // InvalidateToken clears the cached tenant_access_token.
@@ -289,8 +301,15 @@ func (p *Plugin) InvalidateToken() {
 	p.tokenMu.Unlock()
 }
 
-func (p *Plugin) secrets() []string {
+func (p *Plugin) secretsLocked() []string {
 	return []string{p.cfg.AppSecret, p.cfg.VerificationToken, p.cfg.EncryptKey, p.cfg.Token, p.cachedToken}
+}
+
+func (p *Plugin) secrets() []string {
+	p.tokenMu.Lock()
+	tok := p.cachedToken
+	p.tokenMu.Unlock()
+	return []string{p.cfg.AppSecret, p.cfg.VerificationToken, p.cfg.EncryptKey, p.cfg.Token, tok}
 }
 
 func (p *Plugin) apiURL(subpath string) (string, error) {
@@ -328,19 +347,19 @@ func (p *Plugin) TenantAccessToken(ctx context.Context) (string, error) {
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return "", errors.New(scrubSecrets(err.Error(), p.secrets()...))
+		return "", errors.New(scrubSecrets(err.Error(), p.secretsLocked()...))
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("feishu request tenant_access_token: %s", scrubSecrets(err.Error(), p.secrets()...))
+		return "", fmt.Errorf("feishu request tenant_access_token: %s", scrubSecrets(err.Error(), p.secretsLocked()...))
 	}
 	defer resp.Body.Close()
 
 	raw, err := readBoundedBody(resp.Body, maxFeishuRespBytes)
 	if err != nil {
-		return "", fmt.Errorf("feishu read tenant_access_token: %s", scrubSecrets(err.Error(), p.secrets()...))
+		return "", fmt.Errorf("feishu read tenant_access_token: %s", scrubSecrets(err.Error(), p.secretsLocked()...))
 	}
 	var out struct {
 		Code              int    `json:"code"`
@@ -349,10 +368,10 @@ func (p *Plugin) TenantAccessToken(ctx context.Context) (string, error) {
 		Expire            int64  `json:"expire"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return "", fmt.Errorf("feishu decode tenant_access_token: %s", scrubSecrets(err.Error(), p.secrets()...))
+		return "", fmt.Errorf("feishu decode tenant_access_token: %s", scrubSecrets(err.Error(), p.secretsLocked()...))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || out.Code != 0 || strings.TrimSpace(out.TenantAccessToken) == "" {
-		return "", fmt.Errorf("feishu auth failed (http=%d code=%d msg=%s)", resp.StatusCode, out.Code, scrubSecrets(out.Msg, p.secrets()...))
+		return "", fmt.Errorf("feishu auth failed (http=%d code=%d msg=%s)", resp.StatusCode, out.Code, scrubSecrets(out.Msg, p.secretsLocked()...))
 	}
 
 	ttl := time.Duration(out.Expire) * time.Second
@@ -707,17 +726,56 @@ func DecryptFeishuEvent(encryptKey, cipherB64 string) ([]byte, error) {
 	return plain[:len(plain)-pad], nil
 }
 
+func verifyFeishuReplayTimestamp(tsStr string, now time.Time, windowSec int64) error {
+	tsStr = strings.TrimSpace(tsStr)
+	if tsStr == "" {
+		return fmt.Errorf("%w: missing timestamp", ErrFeishuSignatureInvalid)
+	}
+	tsUnix, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil {
+		return fmt.Errorf("%w: invalid timestamp", ErrFeishuSignatureInvalid)
+	}
+	if windowSec < 0 {
+		return fmt.Errorf("%w: invalid replay window", ErrFeishuSignatureInvalid)
+	}
+	nowUnix := now.Unix()
+	var diff uint64
+	if tsUnix < nowUnix {
+		diff = uint64(nowUnix) - uint64(tsUnix)
+	} else {
+		diff = uint64(tsUnix) - uint64(nowUnix)
+	}
+	if diff > uint64(windowSec) {
+		return fmt.Errorf("%w: timestamp outside replay window", ErrFeishuSignatureInvalid)
+	}
+	return nil
+}
+
 // ParseCallback verifies signatures, optionally decrypts encrypted payloads, handles
 // url_verification challenges, and parses im.message.receive_v1 / card.action.trigger into InboundParams.
 func (p *Plugin) ParseCallback(headers map[string]string, body []byte) (*InboundParams, *ChallengeResponse, error) {
-	if strings.TrimSpace(p.cfg.EncryptKey) != "" {
+	encKey := strings.TrimSpace(p.cfg.EncryptKey)
+	verTok := strings.TrimSpace(p.cfg.VerificationToken)
+	if encKey == "" && verTok == "" {
+		return nil, nil, fmt.Errorf("%w: encrypt_key or verification_token must be configured", ErrFeishuSignatureInvalid)
+	}
+
+	reqTS := headerCI(headers, "X-Lark-Request-Timestamp")
+	if encKey != "" {
+		if err := verifyFeishuReplayTimestamp(reqTS, p.now(), defaultFeishuReplayWindowSec); err != nil {
+			return nil, nil, err
+		}
 		if err := VerifyFeishuSignature(
-			headerCI(headers, "X-Lark-Request-Timestamp"),
+			reqTS,
 			headerCI(headers, "X-Lark-Request-Nonce"),
 			p.cfg.EncryptKey,
 			body,
 			headerCI(headers, "X-Lark-Signature"),
 		); err != nil {
+			return nil, nil, err
+		}
+	} else if strings.TrimSpace(reqTS) != "" {
+		if err := verifyFeishuReplayTimestamp(reqTS, p.now(), defaultFeishuReplayWindowSec); err != nil {
 			return nil, nil, err
 		}
 	}

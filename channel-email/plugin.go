@@ -207,8 +207,9 @@ type Plugin struct {
 	tokenSource *OAuth2TokenSource
 	nowFn       func() time.Time
 
-	seenMu   sync.Mutex
-	seenKeys map[string]struct{}
+	seenMu    sync.Mutex
+	seenKeys  map[string]struct{}
+	seenOrder []string
 }
 
 // NewPlugin validates the embedded manifest and constructs an Enterprise Email channel sidecar.
@@ -367,10 +368,13 @@ func (p *Plugin) NormalizeInboundEmail(em ParsedEmail) (*InboundParams, bool) {
 			p.seenMu.Unlock()
 			return nil, false
 		}
-		if len(p.seenKeys) >= 4096 {
-			clear(p.seenKeys)
+		if len(p.seenKeys) >= 4096 && len(p.seenOrder) > 0 {
+			evict := p.seenOrder[0]
+			p.seenOrder = p.seenOrder[1:]
+			delete(p.seenKeys, evict)
 		}
 		p.seenKeys[dedupKey] = struct{}{}
+		p.seenOrder = append(p.seenOrder, dedupKey)
 		p.seenMu.Unlock()
 	}
 

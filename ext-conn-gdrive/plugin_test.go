@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -52,13 +53,13 @@ func TestGDriveServiceAccountJWTAndIncrementalChangesTreeSync(t *testing.T) {
 			})
 		case r.URL.Path == "/drive/v3/changes/startPageToken":
 			_ = json.NewEncoder(w).Encode(map[string]any{"startPageToken": "10"})
-		case r.URL.Path == "/drive/v3/changes":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"newStartPageToken": "11",
-				"changes": []map[string]any{
-					{
-						"fileId": "f_doc_1",
-						"file": map[string]any{
+		case r.URL.Path == "/drive/v3/files":
+			switch r.URL.Query().Get("pageToken") {
+			case "":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"nextPageToken": "fp2",
+					"files": []map[string]any{
+						{
 							"id":           "f_doc_1",
 							"name":         "Architecture Spec",
 							"mimeType":     "application/vnd.google-apps.document",
@@ -68,9 +69,11 @@ func TestGDriveServiceAccountJWTAndIncrementalChangesTreeSync(t *testing.T) {
 							"parents":      []string{"dir_specs"},
 						},
 					},
-					{
-						"fileId": "f_bin_2",
-						"file": map[string]any{
+				})
+			case "fp2":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"files": []map[string]any{
+						{
 							"id":             "f_bin_2",
 							"name":           "q4-budget.pdf",
 							"mimeType":       "application/pdf",
@@ -79,6 +82,29 @@ func TestGDriveServiceAccountJWTAndIncrementalChangesTreeSync(t *testing.T) {
 							"modifiedTime":   "2026-12-25T08:05:00Z",
 							"version":        "3",
 							"parents":        []string{"dir_specs"},
+						},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		case r.URL.Path == "/drive/v3/changes":
+			if got := r.URL.Query().Get("pageToken"); got != "10" {
+				t.Errorf("expected changes pageToken=10, got %q", got)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"newStartPageToken": "11",
+				"changes": []map[string]any{
+					{
+						"fileId": "f_doc_1",
+						"file": map[string]any{
+							"id":           "f_doc_1",
+							"name":         "Architecture Spec",
+							"mimeType":     "application/vnd.google-apps.document",
+							"modifiedTime": "2026-12-25T08:10:00Z",
+							"version":      "8",
+							"webViewLink":  "https://drive.google.com/file/d/f_doc_1/view",
+							"parents":      []string{"dir_specs"},
 						},
 					},
 					{
@@ -148,26 +174,20 @@ func TestGDriveServiceAccountJWTAndIncrementalChangesTreeSync(t *testing.T) {
 		t.Fatalf("expected RS256 JWT bearer grant, got grant=%q assertion=%q", gotGrantType, gotAssertion)
 	}
 
-	// 2. Sync delta with directory tree path resolution, Google Doc export, binary AttachmentRef, tombstones, and ACLs.
-	delta, err := conn.syncDelta(context.Background(), extsdk.ConnectorSyncDeltaInput{
+	// 2. Initial full backfill (Cursor == "") paginates /drive/v3/files then switches to startPageToken ("10").
+	pass1, err := conn.syncDelta(context.Background(), extsdk.ConnectorSyncDeltaInput{
 		SpaceSlug: "engineering",
 		RootRef:   "root",
 		Config:    cfgMap,
 		Secrets:   secMap,
 	})
 	if err != nil {
-		t.Fatalf("syncDelta: %v", err)
+		t.Fatalf("syncDelta initial page 1: %v", err)
 	}
-	if delta.NextCursor != "11" || delta.HasMore {
-		t.Fatalf("unexpected cursor: next=%q hasMore=%v", delta.NextCursor, delta.HasMore)
+	if !pass1.HasMore || !strings.HasPrefix(pass1.NextCursor, "{") || len(pass1.Items) != 1 {
+		t.Fatalf("expected paginated initial backfill cursor + 1 doc, got hasMore=%v cursor=%q items=%d", pass1.HasMore, pass1.NextCursor, len(pass1.Items))
 	}
-	if len(delta.DeletedExternalIDs) != 1 || delta.DeletedExternalIDs[0] != "f_deleted_3" {
-		t.Fatalf("expected deletion tombstone f_deleted_3, got %v", delta.DeletedExternalIDs)
-	}
-	if len(delta.Items) != 2 {
-		t.Fatalf("expected 2 synced items, got %d", len(delta.Items))
-	}
-	doc := delta.Items[0]
+	doc := pass1.Items[0]
 	if doc.RelPath != "Engineering/Specs/Architecture Spec" {
 		t.Fatalf("expected resolved directory tree path, got %q", doc.RelPath)
 	}
@@ -177,12 +197,47 @@ func TestGDriveServiceAccountJWTAndIncrementalChangesTreeSync(t *testing.T) {
 	if len(doc.Attachments) != 1 || !strings.Contains(doc.Attachments[0].StreamURL, "/export?mimeType=") {
 		t.Fatalf("expected Google Doc export AttachmentRef, got %+v", doc.Attachments)
 	}
-	pdf := delta.Items[1]
+
+	pass2, err := conn.syncDelta(context.Background(), extsdk.ConnectorSyncDeltaInput{
+		SpaceSlug: "engineering",
+		RootRef:   "root",
+		Cursor:    pass1.NextCursor,
+		Config:    cfgMap,
+		Secrets:   secMap,
+	})
+	if err != nil {
+		t.Fatalf("syncDelta initial page 2: %v", err)
+	}
+	if pass2.HasMore || pass2.NextCursor != "10" || len(pass2.Items) != 1 {
+		t.Fatalf("expected initial backfill completion switching to startPageToken=10, got hasMore=%v cursor=%q items=%d", pass2.HasMore, pass2.NextCursor, len(pass2.Items))
+	}
+	pdf := pass2.Items[0]
 	if pdf.RelPath != "Engineering/Specs/q4-budget.pdf" || len(pdf.Attachments) != 1 || !strings.Contains(pdf.Attachments[0].StreamURL, "alt=media") {
 		t.Fatalf("unexpected binary file delta: %+v", pdf)
 	}
 
-	// 3. ACL mapping resolution.
+	// 3. Subsequent incremental sync uses /drive/v3/changes?pageToken=10 and emits updates + deletion tombstones.
+	delta, err := conn.syncDelta(context.Background(), extsdk.ConnectorSyncDeltaInput{
+		SpaceSlug: "engineering",
+		RootRef:   "root",
+		Cursor:    pass2.NextCursor,
+		Config:    cfgMap,
+		Secrets:   secMap,
+	})
+	if err != nil {
+		t.Fatalf("syncDelta incremental changes: %v", err)
+	}
+	if delta.NextCursor != "11" || delta.HasMore {
+		t.Fatalf("unexpected incremental cursor: next=%q hasMore=%v", delta.NextCursor, delta.HasMore)
+	}
+	if len(delta.DeletedExternalIDs) != 1 || delta.DeletedExternalIDs[0] != "f_deleted_3" {
+		t.Fatalf("expected deletion tombstone f_deleted_3, got %v", delta.DeletedExternalIDs)
+	}
+	if len(delta.Items) != 1 || delta.Items[0].ExternalRev != "8" {
+		t.Fatalf("expected updated doc rev=8, got %+v", delta.Items)
+	}
+
+	// 4. ACL mapping resolution.
 	aclOut := conn.resolveACL(extsdk.ConnectorResolveACLInput{
 		ExternalPrincipals: doc.ACLPrincipals,
 	})
@@ -249,5 +304,62 @@ func TestGDriveOAuth2401RetrySSRFAndSecretScrubbing(t *testing.T) {
 	})
 	if probe.OK || strings.Contains(probe.Message, "g_secret_tok") {
 		t.Fatalf("expected SSRF block without secret leak: %+v", probe)
+	}
+}
+
+func TestGDriveConcurrentFetchCancelNoDeadlock(t *testing.T) {
+	files := make([]map[string]any, 0, 12)
+	for i := 0; i < 12; i++ {
+		files = append(files, map[string]any{
+			"id":           fmt.Sprintf("file_%02d", i),
+			"name":         fmt.Sprintf("doc-%02d.pdf", i),
+			"mimeType":     "application/pdf",
+			"modifiedTime": "2026-12-25T08:00:00Z",
+		})
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/drive/v3/changes/startPageToken":
+			_ = json.NewEncoder(w).Encode(map[string]any{"startPageToken": "10"})
+		case r.URL.Path == "/drive/v3/files":
+			_ = json.NewEncoder(w).Encode(map[string]any{"files": files})
+		case strings.HasSuffix(r.URL.Path, "/permissions"):
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"boom"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	conn, err := NewConnector(Config{
+		APIBaseURL:      srv.URL + "/drive/v3",
+		TokenURL:        srv.URL + "/token",
+		AllowCustomBase: true,
+	})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, syncErr := conn.syncDelta(ctx, extsdk.ConnectorSyncDeltaInput{
+			SpaceSlug: "ops",
+			RootRef:   "root",
+			Config:    map[string]any{"sync_acl": true},
+			Secrets:   map[string]string{"access_token": "ya29.test_tok"},
+		})
+		done <- syncErr
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected syncDelta error when ACL fetch fails")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("syncDelta deadlocked after concurrent fetch cancellation")
 	}
 }

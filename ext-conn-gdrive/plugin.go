@@ -544,6 +544,33 @@ type gdriveFileMeta struct {
 	Trashed        bool     `json:"trashed"`
 }
 
+type gdriveFilesListResponse struct {
+	NextPageToken string           `json:"nextPageToken"`
+	Files         []gdriveFileMeta `json:"files"`
+}
+
+type gdriveInitCursor struct {
+	Mode           string `json:"mode"`
+	StartPageToken string `json:"start_page_token"`
+	FilesPageToken string `json:"files_page_token,omitempty"`
+}
+
+func decodeGDriveInitCursor(raw string) (gdriveInitCursor, error) {
+	var cur gdriveInitCursor
+	if err := json.Unmarshal([]byte(raw), &cur); err != nil {
+		return gdriveInitCursor{}, errors.New("invalid google drive initial sync cursor")
+	}
+	if cur.Mode != "initial" || strings.TrimSpace(cur.StartPageToken) == "" {
+		return gdriveInitCursor{}, errors.New("invalid google drive initial sync cursor")
+	}
+	return cur, nil
+}
+
+func (cur gdriveInitCursor) encode() string {
+	b, _ := json.Marshal(cur)
+	return string(b)
+}
+
 type gdriveChangesResponse struct {
 	NextPageToken     string `json:"nextPageToken"`
 	NewStartPageToken string `json:"newStartPageToken"`
@@ -589,17 +616,68 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 	}
 
 	prevCursor := strings.TrimSpace(in.Cursor)
-	pageToken := prevCursor
-	if pageToken == "" {
-		q := url.Values{}
-		q.Set("supportsAllDrives", "true")
+	out := &extsdk.ConnectorSyncDeltaOutput{}
+	folderCache := make(map[string]folderNode)
+	var folderMu sync.Mutex
+	var activeFiles []gdriveFileMeta
+
+	if prevCursor == "" || strings.HasPrefix(prevCursor, "{") {
+		// Initial full backfill: capture startPageToken BEFORE paginating /drive/v3/files
+		// so concurrent mutations during backfill are replayed once we switch to /drive/v3/changes.
+		var initCur gdriveInitCursor
+		if prevCursor == "" {
+			sq := url.Values{}
+			sq.Set("supportsAllDrives", "true")
+			if driveID != "" {
+				sq.Set("driveId", driveID)
+			}
+			var startOut struct {
+				StartPageToken string `json:"startPageToken"`
+			}
+			status, err := c.getJSON(ctx, apiURL+"/changes/startPageToken?"+sq.Encode(), token, &startOut, secretVals...)
+			if err != nil && status == http.StatusUnauthorized {
+				c.invalidateToken(tokURL, in.Config, in.Secrets)
+				refreshed, rErr := c.fetchAccessToken(ctx, tokURL, in.Config, in.Secrets, false)
+				if rErr != nil {
+					return nil, errors.New(scrubSecrets(rErr.Error(), secretVals...))
+				}
+				token = refreshed.Token
+				secretVals = append(secretVals, token)
+				_, err = c.getJSON(ctx, apiURL+"/changes/startPageToken?"+sq.Encode(), token, &startOut, secretVals...)
+			}
+			if err != nil {
+				return nil, err
+			}
+			startTok := strings.TrimSpace(startOut.StartPageToken)
+			if startTok == "" {
+				startTok = "1"
+			}
+			initCur = gdriveInitCursor{Mode: "initial", StartPageToken: startTok}
+		} else {
+			var err error
+			initCur, err = decodeGDriveInitCursor(prevCursor)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		fq := url.Values{}
+		fq.Set("q", "trashed = false")
+		fq.Set("pageSize", strconv.Itoa(limit))
+		fq.Set("includeItemsFromAllDrives", "true")
+		fq.Set("supportsAllDrives", "true")
 		if driveID != "" {
-			q.Set("driveId", driveID)
+			fq.Set("corpora", "drive")
+			fq.Set("driveId", driveID)
 		}
-		var startOut struct {
-			StartPageToken string `json:"startPageToken"`
+		if strings.TrimSpace(initCur.FilesPageToken) != "" {
+			fq.Set("pageToken", strings.TrimSpace(initCur.FilesPageToken))
 		}
-		status, err := c.getJSON(ctx, apiURL+"/changes/startPageToken?"+q.Encode(), token, &startOut, secretVals...)
+		fq.Set("fields", "nextPageToken,files(id,name,mimeType,size,md5Checksum,sha256Checksum,modifiedTime,version,webViewLink,parents,trashed)")
+		filesURL := apiURL + "/files?" + fq.Encode()
+
+		var filesResp gdriveFilesListResponse
+		status, err := c.getJSON(ctx, filesURL, token, &filesResp, secretVals...)
 		if err != nil && status == http.StatusUnauthorized {
 			c.invalidateToken(tokURL, in.Config, in.Secrets)
 			refreshed, rErr := c.fetchAccessToken(ctx, tokURL, in.Config, in.Secrets, false)
@@ -608,83 +686,99 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 			}
 			token = refreshed.Token
 			secretVals = append(secretVals, token)
-			_, err = c.getJSON(ctx, apiURL+"/changes/startPageToken?"+q.Encode(), token, &startOut, secretVals...)
-		}
-		if err != nil {
+			if _, retryErr := c.getJSON(ctx, filesURL, token, &filesResp, secretVals...); retryErr != nil {
+				return nil, retryErr
+			}
+		} else if err != nil {
 			return nil, err
 		}
-		pageToken = strings.TrimSpace(startOut.StartPageToken)
-		if pageToken == "" {
-			pageToken = "1"
+
+		nextFilesToken := strings.TrimSpace(filesResp.NextPageToken)
+		if nextFilesToken != "" && nextFilesToken != strings.TrimSpace(initCur.FilesPageToken) {
+			initCur.FilesPageToken = nextFilesToken
+			out.NextCursor = initCur.encode()
+			out.HasMore = true
+		} else {
+			out.NextCursor = strings.TrimSpace(initCur.StartPageToken)
+			out.HasMore = false
 		}
-	}
 
-	q := url.Values{}
-	q.Set("pageToken", pageToken)
-	q.Set("pageSize", strconv.Itoa(limit))
-	q.Set("includeItemsFromAllDrives", "true")
-	q.Set("supportsAllDrives", "true")
-	if driveID != "" {
-		q.Set("driveId", driveID)
-	}
-	q.Set("fields", "nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,mimeType,size,md5Checksum,sha256Checksum,modifiedTime,version,webViewLink,parents,trashed))")
-	changesURL := apiURL + "/changes?" + q.Encode()
-
-	var changesResp gdriveChangesResponse
-	status, err := c.getJSON(ctx, changesURL, token, &changesResp, secretVals...)
-	if err != nil && status == http.StatusUnauthorized {
-		c.invalidateToken(tokURL, in.Config, in.Secrets)
-		refreshed, rErr := c.fetchAccessToken(ctx, tokURL, in.Config, in.Secrets, false)
-		if rErr != nil {
-			return nil, errors.New(scrubSecrets(rErr.Error(), secretVals...))
-		}
-		token = refreshed.Token
-		secretVals = append(secretVals, token)
-		if _, retryErr := c.getJSON(ctx, changesURL, token, &changesResp, secretVals...); retryErr != nil {
-			return nil, retryErr
-		}
-	} else if err != nil {
-		return nil, err
-	}
-
-	nextCursor := strings.TrimSpace(changesResp.NextPageToken)
-	hasMore := nextCursor != ""
-	if !hasMore {
-		nextCursor = strings.TrimSpace(changesResp.NewStartPageToken)
-	}
-	if nextCursor == "" {
-		nextCursor = pageToken
-	}
-	if hasMore && nextCursor == prevCursor {
-		hasMore = false
-	}
-
-	out := &extsdk.ConnectorSyncDeltaOutput{
-		Items:      make([]extsdk.ExternalDocDelta, 0, len(changesResp.Changes)),
-		NextCursor: nextCursor,
-		HasMore:    hasMore,
-	}
-
-	// Pre-populate folder metadata cache from changes response.
-	folderCache := make(map[string]folderNode)
-	var folderMu sync.Mutex
-	activeFiles := make([]gdriveFileMeta, 0, len(changesResp.Changes))
-	for _, ch := range changesResp.Changes {
-		if ch.Removed || ch.File == nil || ch.File.Trashed {
-			extID := strings.TrimSpace(ch.FileID)
-			if extID == "" && ch.File != nil {
-				extID = strings.TrimSpace(ch.File.ID)
+		out.Items = make([]extsdk.ExternalDocDelta, 0, len(filesResp.Files))
+		activeFiles = make([]gdriveFileMeta, 0, len(filesResp.Files))
+		for _, f := range filesResp.Files {
+			if f.Trashed || strings.TrimSpace(f.ID) == "" {
+				continue
 			}
-			if extID != "" {
-				out.DeletedExternalIDs = append(out.DeletedExternalIDs, extID)
+			if f.MimeType == "application/vnd.google-apps.folder" {
+				folderCache[f.ID] = folderNode{Name: f.Name, Parents: f.Parents}
+				continue
 			}
-			continue
+			activeFiles = append(activeFiles, f)
 		}
-		if ch.File.MimeType == "application/vnd.google-apps.folder" {
-			folderCache[ch.File.ID] = folderNode{Name: ch.File.Name, Parents: ch.File.Parents}
-			continue
+	} else {
+		pageToken := prevCursor
+		q := url.Values{}
+		q.Set("pageToken", pageToken)
+		q.Set("pageSize", strconv.Itoa(limit))
+		q.Set("includeItemsFromAllDrives", "true")
+		q.Set("supportsAllDrives", "true")
+		if driveID != "" {
+			q.Set("driveId", driveID)
 		}
-		activeFiles = append(activeFiles, *ch.File)
+		q.Set("fields", "nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,mimeType,size,md5Checksum,sha256Checksum,modifiedTime,version,webViewLink,parents,trashed))")
+		changesURL := apiURL + "/changes?" + q.Encode()
+
+		var changesResp gdriveChangesResponse
+		status, err := c.getJSON(ctx, changesURL, token, &changesResp, secretVals...)
+		if err != nil && status == http.StatusUnauthorized {
+			c.invalidateToken(tokURL, in.Config, in.Secrets)
+			refreshed, rErr := c.fetchAccessToken(ctx, tokURL, in.Config, in.Secrets, false)
+			if rErr != nil {
+				return nil, errors.New(scrubSecrets(rErr.Error(), secretVals...))
+			}
+			token = refreshed.Token
+			secretVals = append(secretVals, token)
+			if _, retryErr := c.getJSON(ctx, changesURL, token, &changesResp, secretVals...); retryErr != nil {
+				return nil, retryErr
+			}
+		} else if err != nil {
+			return nil, err
+		}
+
+		nextCursor := strings.TrimSpace(changesResp.NextPageToken)
+		hasMore := nextCursor != ""
+		if !hasMore {
+			nextCursor = strings.TrimSpace(changesResp.NewStartPageToken)
+		}
+		if nextCursor == "" {
+			nextCursor = pageToken
+		}
+		if hasMore && nextCursor == prevCursor {
+			hasMore = false
+		}
+
+		out.Items = make([]extsdk.ExternalDocDelta, 0, len(changesResp.Changes))
+		out.NextCursor = nextCursor
+		out.HasMore = hasMore
+
+		activeFiles = make([]gdriveFileMeta, 0, len(changesResp.Changes))
+		for _, ch := range changesResp.Changes {
+			if ch.Removed || ch.File == nil || ch.File.Trashed {
+				extID := strings.TrimSpace(ch.FileID)
+				if extID == "" && ch.File != nil {
+					extID = strings.TrimSpace(ch.File.ID)
+				}
+				if extID != "" {
+					out.DeletedExternalIDs = append(out.DeletedExternalIDs, extID)
+				}
+				continue
+			}
+			if ch.File.MimeType == "application/vnd.google-apps.folder" {
+				folderCache[ch.File.ID] = folderNode{Name: ch.File.Name, Parents: ch.File.Parents}
+				continue
+			}
+			activeFiles = append(activeFiles, *ch.File)
+		}
 	}
 	if len(activeFiles) == 0 {
 		return out, nil
@@ -706,14 +800,15 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 		sem      = make(chan struct{}, min(maxGDriveConcurrentFetches, len(activeFiles)))
 	)
 
+fetchLoop:
 	for idx, f := range activeFiles {
 		if fetchCtx.Err() != nil {
-			break
+			break fetchLoop
 		}
 		select {
 		case sem <- struct{}{}:
 		case <-fetchCtx.Done():
-			break
+			break fetchLoop
 		}
 		wg.Add(1)
 		go func(i int, file gdriveFileMeta) {

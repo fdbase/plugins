@@ -5,16 +5,21 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
+	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
 )
 
 func testWeComEncodingAESKey() string {
@@ -129,6 +134,7 @@ func TestWeComAESCryptoEchoAndEncryptedXMLCallback(t *testing.T) {
 		Secret:         "wecom_secret",
 		CallbackToken:  cbToken,
 		EncodingAESKey: aesKey,
+		Now:            func() time.Time { return time.Unix(1735100001, 0).UTC() },
 	})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
@@ -225,4 +231,126 @@ func TestWeComSSRFAndSecretScrubbing(t *testing.T) {
 	if strings.Contains(scrubbed, "wecom_ultra_secret_999") || strings.Contains(scrubbed, "abc123") {
 		t.Fatalf("secret leaked after scrub: %q", scrubbed)
 	}
+}
+
+func TestWeComFailClosedPlaintextDowngradeReplayAndConcurrentRace(t *testing.T) {
+	baseUnix := int64(1735100001)
+	aesKey := testWeComEncodingAESKey()
+	corpID := "ww_corp_001"
+	cbToken := "wecom_cb_token_123"
+	ts := strconv.FormatInt(baseUnix, 10)
+	nonce := "n-99"
+
+	plainCardXML := []byte(`<xml><FromUserName>attacker</FromUserName><MsgType>event</MsgType><Event>template_card_event</Event><EventKey>wc_cb_ok_99</EventKey></xml>`)
+	plainCardJSON := []byte(`{"msgtype":"event","event":"template_card_event","event_key":"wc_cb_ok_99","from_user":"attacker"}`)
+
+	// 1. Fail-Closed when CallbackToken is empty.
+	pNoTok, err := NewPlugin(Config{CorpID: corpID, Secret: "sec", EncodingAESKey: aesKey, Now: func() time.Time { return time.Unix(baseUnix, 0).UTC() }})
+	if err != nil {
+		t.Fatalf("NewPlugin no token: %v", err)
+	}
+	if _, err := pNoTok.ParseCallback("", ts, nonce, plainCardXML); !errors.Is(err, ErrWeComSignatureInvalid) {
+		t.Fatalf("expected ErrWeComSignatureInvalid when CallbackToken empty, got %v", err)
+	}
+
+	// 2. Fail-Closed when EncodingAESKey is empty.
+	pNoAES, err := NewPlugin(Config{CorpID: corpID, Secret: "sec", CallbackToken: cbToken, Now: func() time.Time { return time.Unix(baseUnix, 0).UTC() }})
+	if err != nil {
+		t.Fatalf("NewPlugin no aes: %v", err)
+	}
+	if _, err := pNoAES.ParseCallback(ComputeWeComSignature(cbToken, ts, nonce, ""), ts, nonce, plainCardXML); !errors.Is(err, ErrWeComCryptoInvalid) {
+		t.Fatalf("expected ErrWeComCryptoInvalid when EncodingAESKey empty, got %v", err)
+	}
+
+	// 3. Plaintext XML and JSON downgrade attacks MUST be rejected even with valid SHA1(token, ts, nonce).
+	pFull, err := NewPlugin(Config{
+		CorpID:         corpID,
+		Secret:         "sec",
+		CallbackToken:  cbToken,
+		EncodingAESKey: aesKey,
+		Now:            func() time.Time { return time.Unix(baseUnix, 0).UTC() },
+	})
+	if err != nil {
+		t.Fatalf("NewPlugin full: %v", err)
+	}
+	downgradeSig := ComputeWeComSignature(cbToken, ts, nonce, "")
+	for _, body := range [][]byte{plainCardXML, plainCardJSON} {
+		if _, err := pFull.ParseCallback(downgradeSig, ts, nonce, body); !errors.Is(err, ErrWeComCryptoInvalid) {
+			t.Fatalf("expected plaintext downgrade rejection, got %v", err)
+		}
+		pq := url.Values{}
+		pq.Set("msg_signature", downgradeSig)
+		pq.Set("timestamp", ts)
+		pq.Set("nonce", nonce)
+		req := httptest.NewRequest(http.MethodPost, "/webhook?"+pq.Encode(), bytes.NewReader(body))
+		rr := httptest.NewRecorder()
+		pFull.WebhookHandler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for plaintext downgrade, got %d", rr.Code)
+		}
+	}
+
+	// 4. Replay window rejection on both VerifyURLChallenge and ParseCallback (including math.MinInt64).
+	encCipher, err := EncryptWeComPayload(aesKey, corpID, plainCardXML)
+	if err != nil {
+		t.Fatalf("EncryptWeComPayload: %v", err)
+	}
+	encEnv := []byte(fmt.Sprintf("<xml><Encrypt><![CDATA[%s]]></Encrypt></xml>", encCipher))
+	for _, badTS := range []string{
+		strconv.FormatInt(baseUnix-301, 10),
+		strconv.FormatInt(baseUnix+301, 10),
+		strconv.FormatInt(math.MinInt64, 10),
+		strconv.FormatInt(math.MaxInt64, 10),
+		"invalid",
+	} {
+		sig := ComputeWeComSignature(cbToken, badTS, nonce, encCipher)
+		if _, err := pFull.VerifyURLChallenge(sig, badTS, nonce, encCipher); !errors.Is(err, ErrWeComSignatureInvalid) {
+			t.Fatalf("VerifyURLChallenge expected replay rejection for ts=%q, got %v", badTS, err)
+		}
+		if _, err := pFull.ParseCallback(sig, badTS, nonce, encEnv); !errors.Is(err, ErrWeComSignatureInvalid) {
+			t.Fatalf("ParseCallback expected replay rejection for ts=%q, got %v", badTS, err)
+		}
+	}
+
+	// 5. Concurrency (-race): AccessToken + InvalidateToken + secrets() + SetClock + HandleHealth.
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"errcode":      0,
+			"errmsg":       "ok",
+			"access_token": "wc-race-" + strconv.Itoa(int(n)),
+			"expires_in":   7200,
+		})
+	}))
+	defer srv.Close()
+
+	pRace, err := NewPlugin(Config{
+		CorpID:          corpID,
+		Secret:          "sec_race",
+		APIBaseURL:      srv.URL,
+		AllowCustomBase: true,
+		Now:             func() time.Time { return time.Unix(baseUnix, 0).UTC() },
+	})
+	if err != nil {
+		t.Fatalf("NewPlugin race: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 15; j++ {
+				_, _ = pRace.AccessToken(context.Background())
+				_ = pRace.secrets()
+				pRace.SetClock(func() time.Time { return time.Unix(baseUnix+int64(id+j), 0).UTC() })
+				_, _ = pRace.Dispatch(context.Background(), wireclient.MethodPluginHealth, nil)
+				if j%3 == 0 {
+					pRace.InvalidateToken()
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }

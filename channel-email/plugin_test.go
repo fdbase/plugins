@@ -342,4 +342,14 @@ func TestEmailSSRFCRLFAndSecretScrubbing(t *testing.T) {
 	if strings.Contains(scrubbed, "app-password-secret") || strings.Contains(scrubbed, "abc123") {
 		t.Fatalf("secret leaked after scrub: %q", scrubbed)
 	}
+
+	// IMAP quote rejects CR/LF/NUL to prevent IMAP command injection.
+	for _, bad := range []string{"user\r\nLOGOUT", "pass\nNOOP", "a\x00b"} {
+		if _, err := imapQuote(bad); err == nil {
+			t.Fatalf("expected imapQuote to reject %q", bad)
+		}
+	}
+	if q, err := imapQuote(`a"b\c`); err != nil || q != `"a\"b\\c"` {
+		t.Fatalf("unexpected imapQuote output: %q err=%v", q, err)
+	}
 }

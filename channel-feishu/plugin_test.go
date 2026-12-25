@@ -8,14 +8,19 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
+	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
 )
 
 func encryptFeishuTestPayload(t *testing.T, encryptKey string, plaintext []byte) string {
@@ -156,6 +161,7 @@ func TestFeishuCallbackSignatureDecryptAndApprovalTokenLimit(t *testing.T) {
 		AppSecret:         "sec_test",
 		EncryptKey:        encKey,
 		VerificationToken: verTok,
+		Now:               func() time.Time { return time.Unix(1735100000, 0).UTC() },
 	})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
@@ -261,4 +267,93 @@ func TestFeishuSSRFAndSecretScrubbing(t *testing.T) {
 	if strings.Contains(scrubbed, "sec_very_sensitive_value") || strings.Contains(scrubbed, "tok123") || strings.Contains(scrubbed, "pass@") {
 		t.Fatalf("secret leaked after scrub: %q", scrubbed)
 	}
+}
+
+func TestFeishuFailClosedReplayWindowAndConcurrentRace(t *testing.T) {
+	// 1. Fail-Closed when neither EncryptKey nor VerificationToken is configured.
+	pUnauth, err := NewPlugin(Config{AppID: "cli_test", AppSecret: "sec_test"})
+	if err != nil {
+		t.Fatalf("NewPlugin unauth: %v", err)
+	}
+	forgedCard := []byte(`{"header":{"event_id":"ev_forged","event_type":"card.action.trigger"},"event":{"operator":{"open_id":"ou_evil"},"action":{"value":{"action_id":"approve","callback_token":"tok_1"}}}}`)
+	if _, _, err := pUnauth.ParseCallback(nil, forgedCard); !errors.Is(err, ErrFeishuSignatureInvalid) {
+		t.Fatalf("expected fail-closed ErrFeishuSignatureInvalid, got %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/webhook", bytes.NewReader(forgedCard))
+	rr := httptest.NewRecorder()
+	pUnauth.WebhookHandler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when webhook auth is unconfigured, got %d", rr.Code)
+	}
+
+	// 2. Replay window enforcement (stale, future, and overflow-proof math.MinInt64).
+	baseUnix := int64(1735100000)
+	encKey := "feishu-replay-key"
+	pReplay, err := NewPlugin(Config{
+		AppID:      "cli_test",
+		AppSecret:  "sec_test",
+		EncryptKey: encKey,
+		Now:        func() time.Time { return time.Unix(baseUnix, 0).UTC() },
+	})
+	if err != nil {
+		t.Fatalf("NewPlugin replay: %v", err)
+	}
+	for _, badTS := range []string{
+		strconv.FormatInt(baseUnix-301, 10),
+		strconv.FormatInt(baseUnix+301, 10),
+		strconv.FormatInt(math.MinInt64, 10),
+		strconv.FormatInt(math.MaxInt64, 10),
+		"not-a-timestamp",
+	} {
+		sig := ComputeFeishuSignature(badTS, "n-1", encKey, forgedCard)
+		hdrs := map[string]string{
+			"X-Lark-Request-Timestamp": badTS,
+			"X-Lark-Request-Nonce":     "n-1",
+			"X-Lark-Signature":         sig,
+		}
+		if _, _, err := pReplay.ParseCallback(hdrs, forgedCard); !errors.Is(err, ErrFeishuSignatureInvalid) {
+			t.Fatalf("expected replay rejection for ts=%q, got %v", badTS, err)
+		}
+	}
+
+	// 3. Concurrency (-race): TenantAccessToken + InvalidateToken + secrets() + SetClock + HandleHealth.
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code":                0,
+			"tenant_access_token": "t-race-" + strconv.Itoa(int(n)),
+			"expire":              3600,
+		})
+	}))
+	defer srv.Close()
+
+	pRace, err := NewPlugin(Config{
+		AppID:           "cli_race",
+		AppSecret:       "sec_race",
+		APIBaseURL:      srv.URL,
+		AllowCustomBase: true,
+		Now:             func() time.Time { return time.Unix(baseUnix, 0).UTC() },
+	})
+	if err != nil {
+		t.Fatalf("NewPlugin race: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 15; j++ {
+				_, _ = pRace.TenantAccessToken(context.Background())
+				_ = pRace.secrets()
+				pRace.SetClock(func() time.Time { return time.Unix(baseUnix+int64(id+j), 0).UTC() })
+				_, _ = pRace.Dispatch(context.Background(), wireclient.MethodPluginHealth, nil)
+				if j%3 == 0 {
+					pRace.InvalidateToken()
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
 }

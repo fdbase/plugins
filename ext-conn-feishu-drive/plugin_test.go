@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -191,4 +192,103 @@ func mustURL(t *testing.T, raw string) *url.URL {
 		t.Fatalf("url.Parse(%q): %v", raw, err)
 	}
 	return u
+}
+
+func TestFeishuDriveConcurrentFetchCancelNoDeadlockAndCycleGuard(t *testing.T) {
+	// 1. >6 files with ACL failure must cancel cleanly without deadlocking.
+	files := make([]map[string]any, 0, 12)
+	for i := 0; i < 12; i++ {
+		files = append(files, map[string]any{
+			"token":         fmt.Sprintf("file_%02d", i),
+			"name":          fmt.Sprintf("doc-%02d.pdf", i),
+			"type":          "file",
+			"modified_time": "1700000100",
+		})
+	}
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "t-ok", "expire": 7200})
+		case r.URL.Path == "/open-apis/drive/v1/files":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"files": files, "has_more": false}})
+		case strings.Contains(r.URL.Path, "/permissions/"):
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"code":500,"msg":"acl boom"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer failSrv.Close()
+
+	conn, err := NewConnector(Config{BaseURL: failSrv.URL, AllowCustomBase: true})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, syncErr := conn.syncDelta(ctx, extsdk.ConnectorSyncDeltaInput{
+			SpaceSlug: "drive", RootRef: "root",
+			Config:  map[string]any{"app_id": "cli_x", "sync_acl": true},
+			Secrets: map[string]string{"app_secret": "sec_x"},
+		})
+		done <- syncErr
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected syncDelta error when ACL fetch fails")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("syncDelta deadlocked after concurrent fetch cancellation")
+	}
+
+	// 2. Cyclic folder references must not cause infinite BFS enqueueing.
+	cycleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "t-ok", "expire": 7200})
+		case r.URL.Path == "/open-apis/drive/v1/files":
+			switch r.URL.Query().Get("folder_token") {
+			case "":
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+					"files": []map[string]any{{"token": "fld_a", "name": "A", "type": "folder"}},
+				}})
+			case "fld_a":
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+					"files": []map[string]any{{"token": "fld_b", "name": "B", "type": "folder"}},
+				}})
+			case "fld_b":
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+					"files": []map[string]any{{"token": "fld_a", "name": "A-loop", "type": "folder"}},
+				}})
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cycleSrv.Close()
+
+	cycleConn, _ := NewConnector(Config{BaseURL: cycleSrv.URL, AllowCustomBase: true})
+	cursor := ""
+	finished := false
+	for i := 0; i < 6; i++ {
+		out, err := cycleConn.syncDelta(context.Background(), extsdk.ConnectorSyncDeltaInput{
+			SpaceSlug: "drive", RootRef: "root", Cursor: cursor,
+			Config:  map[string]any{"app_id": "cli_x", "sync_acl": false},
+			Secrets: map[string]string{"app_secret": "sec_x"},
+		})
+		if err != nil {
+			t.Fatalf("cycle sync pass %d: %v", i, err)
+		}
+		cursor = out.NextCursor
+		if !out.HasMore {
+			finished = true
+			break
+		}
+	}
+	if !finished {
+		t.Fatal("expected cyclic folder traversal to terminate via visited guard")
+	}
 }

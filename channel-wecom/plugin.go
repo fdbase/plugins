@@ -24,9 +24,10 @@ import (
 var embeddedManifest []byte
 
 const (
-	defaultWeComSlug        = "channel-wecom"
-	defaultWeComAPIBase     = "https://qyapi.weixin.qq.com"
-	wecomTokenRefreshMargin = 60 * time.Second
+	defaultWeComSlug            = "channel-wecom"
+	defaultWeComAPIBase         = "https://qyapi.weixin.qq.com"
+	wecomTokenRefreshMargin     = 60 * time.Second
+	defaultWeComReplayWindowSec = int64(300) // ±5 minutes
 
 	MethodChannelInbound  = "channel.inbound"
 	MethodChannelOutbound = "channel.outbound"
@@ -211,7 +212,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 			Healthy:   true,
 			State:     "ready",
 			Message:   "channel-wecom sidecar ready",
-			CheckedAt: p.nowFn(),
+			CheckedAt: p.now(),
 		}
 	}).HandleMethod(MethodChannelOutbound, p.handleOutboundRPC).
 		HandleMethod(MethodChannelUpdate, p.handleUpdateRPC).
@@ -260,6 +261,25 @@ func (p *Plugin) Dispatch(ctx context.Context, method string, params json.RawMes
 	return p.client.Dispatch(ctx, method, params)
 }
 
+// SetClock overrides the clock used for token cache expiration and webhook replay checks.
+func (p *Plugin) SetClock(nowFn func() time.Time) {
+	if nowFn != nil {
+		p.tokenMu.Lock()
+		p.nowFn = nowFn
+		p.tokenMu.Unlock()
+	}
+}
+
+func (p *Plugin) now() time.Time {
+	p.tokenMu.Lock()
+	fn := p.nowFn
+	p.tokenMu.Unlock()
+	if fn == nil {
+		return time.Now().UTC()
+	}
+	return fn()
+}
+
 // InvalidateToken clears the cached WeCom access_token.
 func (p *Plugin) InvalidateToken() {
 	p.tokenMu.Lock()
@@ -268,8 +288,15 @@ func (p *Plugin) InvalidateToken() {
 	p.tokenMu.Unlock()
 }
 
-func (p *Plugin) secrets() []string {
+func (p *Plugin) secretsLocked() []string {
 	return []string{p.cfg.Secret, p.cfg.CallbackToken, p.cfg.EncodingAESKey, p.cfg.Token, p.cachedToken}
+}
+
+func (p *Plugin) secrets() []string {
+	p.tokenMu.Lock()
+	tok := p.cachedToken
+	p.tokenMu.Unlock()
+	return []string{p.cfg.Secret, p.cfg.CallbackToken, p.cfg.EncodingAESKey, p.cfg.Token, tok}
 }
 
 func (p *Plugin) apiURL(subpath string) (string, error) {
@@ -304,17 +331,17 @@ func (p *Plugin) AccessToken(ctx context.Context) (string, error) {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return "", errors.New(scrubSecrets(err.Error(), p.secrets()...))
+		return "", errors.New(scrubSecrets(err.Error(), p.secretsLocked()...))
 	}
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("wecom gettoken request: %s", scrubSecrets(err.Error(), p.secrets()...))
+		return "", fmt.Errorf("wecom gettoken request: %s", scrubSecrets(err.Error(), p.secretsLocked()...))
 	}
 	defer resp.Body.Close()
 
 	raw, err := readBoundedBody(resp.Body, maxWeComRespBytes)
 	if err != nil {
-		return "", fmt.Errorf("wecom read gettoken response: %s", scrubSecrets(err.Error(), p.secrets()...))
+		return "", fmt.Errorf("wecom read gettoken response: %s", scrubSecrets(err.Error(), p.secretsLocked()...))
 	}
 	var out struct {
 		ErrCode     int    `json:"errcode"`
@@ -323,10 +350,10 @@ func (p *Plugin) AccessToken(ctx context.Context) (string, error) {
 		ExpiresIn   int64  `json:"expires_in"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return "", fmt.Errorf("wecom decode gettoken: %s", scrubSecrets(err.Error(), p.secrets()...))
+		return "", fmt.Errorf("wecom decode gettoken: %s", scrubSecrets(err.Error(), p.secretsLocked()...))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || out.ErrCode != 0 || strings.TrimSpace(out.AccessToken) == "" {
-		return "", fmt.Errorf("wecom gettoken failed (http=%d errcode=%d errmsg=%s)", resp.StatusCode, out.ErrCode, scrubSecrets(out.ErrMsg, p.secrets()...))
+		return "", fmt.Errorf("wecom gettoken failed (http=%d errcode=%d errmsg=%s)", resp.StatusCode, out.ErrCode, scrubSecrets(out.ErrMsg, p.secretsLocked()...))
 	}
 
 	ttl := time.Duration(out.ExpiresIn) * time.Second
@@ -618,13 +645,41 @@ func (p *Plugin) UpdateTemplateCard(ctx context.Context, responseCode string, ca
 	return errors.New("wecom update_template_card failed after token refresh retry")
 }
 
+func verifyWeComReplayTimestamp(tsStr string, now time.Time, windowSec int64) error {
+	tsStr = strings.TrimSpace(tsStr)
+	if tsStr == "" {
+		return fmt.Errorf("%w: missing timestamp", ErrWeComSignatureInvalid)
+	}
+	tsUnix, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil {
+		return fmt.Errorf("%w: invalid timestamp", ErrWeComSignatureInvalid)
+	}
+	if windowSec < 0 {
+		return fmt.Errorf("%w: invalid replay window", ErrWeComSignatureInvalid)
+	}
+	nowUnix := now.Unix()
+	var diff uint64
+	if tsUnix < nowUnix {
+		diff = uint64(nowUnix) - uint64(tsUnix)
+	} else {
+		diff = uint64(tsUnix) - uint64(nowUnix)
+	}
+	if diff > uint64(windowSec) {
+		return fmt.Errorf("%w: timestamp outside replay window", ErrWeComSignatureInvalid)
+	}
+	return nil
+}
+
 // VerifyURLChallenge validates GET callback msg_signature and decrypts echostr.
 func (p *Plugin) VerifyURLChallenge(msgSignature, timestamp, nonce, echoStr string) ([]byte, error) {
+	if err := verifyWeComReplayTimestamp(timestamp, p.now(), defaultWeComReplayWindowSec); err != nil {
+		return nil, err
+	}
 	if err := VerifyWeComSignature(p.cfg.CallbackToken, timestamp, nonce, echoStr, msgSignature); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(p.cfg.EncodingAESKey) == "" {
-		return []byte(echoStr), nil
+		return nil, fmt.Errorf("%w: encoding_aes_key is required", ErrWeComCryptoInvalid)
 	}
 	plain, _, err := DecryptWeComPayload(p.cfg.EncodingAESKey, p.cfg.CorpID, echoStr)
 	if err != nil {
@@ -639,6 +694,15 @@ func (p *Plugin) ParseCallback(msgSignature, timestamp, nonce string, body []byt
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
 		return nil, errors.New("channel-wecom: empty callback body")
+	}
+	if strings.TrimSpace(p.cfg.CallbackToken) == "" {
+		return nil, fmt.Errorf("%w: callback token must be configured", ErrWeComSignatureInvalid)
+	}
+	if strings.TrimSpace(p.cfg.EncodingAESKey) == "" {
+		return nil, fmt.Errorf("%w: encoding_aes_key must be configured", ErrWeComCryptoInvalid)
+	}
+	if err := verifyWeComReplayTimestamp(timestamp, p.now(), defaultWeComReplayWindowSec); err != nil {
+		return nil, err
 	}
 
 	var encrypted string
@@ -657,21 +721,19 @@ func (p *Plugin) ParseCallback(msgSignature, timestamp, nonce string, body []byt
 			encrypted = strings.TrimSpace(env.Encrypt)
 		}
 	}
-
-	if strings.TrimSpace(p.cfg.CallbackToken) != "" {
-		if err := VerifyWeComSignature(p.cfg.CallbackToken, timestamp, nonce, encrypted, msgSignature); err != nil {
-			return nil, err
-		}
+	if encrypted == "" {
+		return nil, fmt.Errorf("%w: encrypted envelope is required", ErrWeComCryptoInvalid)
 	}
 
-	plain := trimmed
-	if encrypted != "" {
-		dec, _, err := DecryptWeComPayload(p.cfg.EncodingAESKey, p.cfg.CorpID, encrypted)
-		if err != nil {
-			return nil, err
-		}
-		plain = bytes.TrimSpace(dec)
+	if err := VerifyWeComSignature(p.cfg.CallbackToken, timestamp, nonce, encrypted, msgSignature); err != nil {
+		return nil, err
 	}
+
+	dec, _, err := DecryptWeComPayload(p.cfg.EncodingAESKey, p.cfg.CorpID, encrypted)
+	if err != nil {
+		return nil, err
+	}
+	plain := bytes.TrimSpace(dec)
 
 	if bytes.HasPrefix(plain, []byte("<")) {
 		return p.parseWeComXML(plain)

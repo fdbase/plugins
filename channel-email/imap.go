@@ -137,7 +137,15 @@ func (p *Plugin) PollIMAPUnseen(ctx context.Context) ([]ParsedEmail, error) {
 			return nil, fmt.Errorf("%w: imap AUTHENTICATE XOAUTH2 failed: %v", ErrXOAUTH2AuthFailed, err)
 		}
 	} else {
-		if _, _, err := sendCmd(fmt.Sprintf("LOGIN %s %s", imapQuote(p.cfg.Username), imapQuote(p.cfg.Password))); err != nil {
+		qUser, err := imapQuote(p.cfg.Username)
+		if err != nil {
+			return nil, fmt.Errorf("imap LOGIN invalid username: %w", err)
+		}
+		qPass, err := imapQuote(p.cfg.Password)
+		if err != nil {
+			return nil, fmt.Errorf("imap LOGIN invalid password: %w", err)
+		}
+		if _, _, err := sendCmd(fmt.Sprintf("LOGIN %s %s", qUser, qPass)); err != nil {
 			return nil, fmt.Errorf("imap LOGIN failed: %w", err)
 		}
 	}
@@ -180,10 +188,13 @@ func (p *Plugin) PollIMAPUnseen(ctx context.Context) ([]ParsedEmail, error) {
 	return out, nil
 }
 
-func imapQuote(s string) string {
+func imapQuote(s string) (string, error) {
+	if strings.ContainsAny(s, "\r\n\x00") {
+		return "", errors.New("imap quoted string contains forbidden CR, LF, or NUL character")
+	}
 	esc := strings.ReplaceAll(s, `\`, `\\`)
 	esc = strings.ReplaceAll(esc, `"`, `\"`)
-	return `"` + esc + `"`
+	return `"` + esc + `"`, nil
 }
 
 // ParseRawEmail parses an RFC 5322 email (single-part or MIME multipart) into ParsedEmail.
