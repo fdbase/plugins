@@ -1,0 +1,63 @@
+# ==============================================================================
+# FDBase ext-local-asr — Enterprise Linux GPU Deployment (Tier D OCI)
+#
+# Security & Stability Highlights:
+#   - Non-root UID/GID 10002:10002, cap_drop: [ALL], no-new-privileges:true
+#   - Read-only root filesystem with mode=0700 tmpfs for scoped-ticket audio
+#   - Zero host filesystem mounts beyond read-only local model cache (HF_HUB_OFFLINE=1)
+#   - Pin production images by immutable digest: ghcr.io/fdbase/ext-local-asr@sha256:...
+# ==============================================================================
+
+services:
+  ext-local-asr:
+    image: "${FDBASE_EXT_LOCAL_ASR_IMAGE:-ghcr.io/fdbase/ext-local-asr:0.9.0}"
+    restart: unless-stopped
+    user: "10002:10002"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp/fdbase-asr:rw,noexec,nosuid,size=2g,mode=0700,uid=10002,gid=10002
+    environment:
+      FDBASE_WIRE_TRANSPORT: "${FDBASE_WIRE_TRANSPORT:-reverse_ws}"
+      FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-ws://fdbase:8080/api/v1/ext/wire/ws}"
+      FDBASE_PLUGIN_TOKEN: "${FDBASE_PLUGIN_TOKEN:?FDBASE_PLUGIN_TOKEN is required}"
+      FDBASE_ALLOWED_HOST_ORIGINS: "${FDBASE_ALLOWED_HOST_ORIGINS:-http://fdbase:8080}"
+      FDBASE_ASR_MODE: "linux_gpu_oci"
+      FDBASE_ASR_LINUX_ENGINE: "${FDBASE_ASR_LINUX_ENGINE:-firered_asr2s}"
+      FDBASE_ASR_DIARIZER: "${FDBASE_ASR_DIARIZER:-speaker3d_campp}"
+      FDBASE_ASR_MODEL: "${FDBASE_ASR_MODEL:-FireRedASR2S}"
+      FDBASE_ASR_IDLE_UNLOAD_SEC: "${FDBASE_ASR_IDLE_UNLOAD_SEC:-300}"
+      FDBASE_ASR_BATCH_SIZE: "${FDBASE_ASR_BATCH_SIZE:-8}"
+      FDBASE_ASR_MAX_AUDIO_BYTES: "${FDBASE_ASR_MAX_AUDIO_BYTES:-536870912}"
+      FDBASE_ASR_ENABLE_HTTP_COMPAT: "${FDBASE_ASR_ENABLE_HTTP_COMPAT:-true}"
+      FDBASE_ASR_HTTP_LISTEN: "127.0.0.1:18095"
+      HF_HUB_OFFLINE: "1"
+      HF_HOME: "/var/cache/fdbase-local-asr/hf"
+    volumes:
+      - local_asr_models:/var/cache/fdbase-local-asr:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    networks:
+      - fdbase_net
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18095/healthz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  local_asr_models:
+
+networks:
+  fdbase_net:
+    external: true
+    name: "${FDBASE_DOCKER_NETWORK:-fdbase_default}"
