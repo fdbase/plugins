@@ -32,6 +32,9 @@ WORKDIR /app
 COPY pyproject.toml README.md LICENSE fdbase-extension.json ./
 COPY ext_local_asr ./ext_local_asr
 
+# Base Tier D runtime installs the pure-stdlib wire adapter with zero private PyPI deps.
+# For full Linux GPU inference, layer `local-asr` (wheel/source) plus `pip install '.[gpu]'`
+# and your selected GPU engine (FireRedASR2S / vLLM / PyTorch + 3D-Speaker CAM++).
 RUN pip install --no-cache-dir --no-deps . && \
     chown -R 10002:10002 /app
 

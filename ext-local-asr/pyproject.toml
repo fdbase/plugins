@@ -12,15 +12,19 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
-mac = [
-    "local-asr>=0.1.0",
-]
+# Core inference engine `local-asr` (`local_asr.service` / `local_asr.backends`)
+# is distributed separately from PyPI; install it alongside this plugin via
+# `pip install -e ./local-asr` (or an internal wheel/VCS URL).
 gpu = [
-    "local-asr>=0.1.0",
     "numpy>=1.26",
     "pypinyin>=0.51",
     "soundfile>=0.12",
 ]
+dev = [
+    "pytest>=8.0",
+]
+
+[dependency-groups]
 dev = [
     "pytest>=8.0",
 ]

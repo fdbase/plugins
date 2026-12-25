@@ -23,9 +23,13 @@ All 4 tools are exposed via `tool.list` and `tool.invoke` (with `tool.call` comp
 Install `local-asr` and `ext-local-asr` in a Python 3.12 virtual environment on Apple Silicon, then launch the sidecar with `idle_unload_sec=0`:
 
 ```bash
-# 1. Install local-asr core engine and ext-local-asr wire adapter
+# 1. Install the optional `local-asr` core engine (source or wheel, not on PyPI)
+#    and the `ext-local-asr` wire v2 adapter
 pip install -e ./local-asr
 pip install -e ./ext-local-asr
+
+# (Optional) Run protocol/security/mock unit tests without `local-asr` installed:
+pip install -e "./ext-local-asr[dev]" && pytest ext-local-asr/tests
 
 # 2. Start zero-resident-VRAM sidecar over Reverse WebSocket
 export FDBASE_PLUGIN_TOKEN="<vault-issued-plugin-token>"
@@ -57,7 +61,8 @@ fdbase-ext-local-asr \
 
 ## Form B: Linux GPU Container Deployment (Tier D OCI)
 
-Build and deploy the hardened non-root container (`USER 10002:10002`) with `compose.local-asr-gpu.yml`:
+Build and deploy the hardened non-root container (`USER 10002:10002`) with `compose.local-asr-gpu.yml`.
+For full GPU inference inside the container, layer the `local-asr` core package (from source or wheel), `pip install './ext-local-asr[gpu]'`, and your chosen GPU backend (`fireredasr`, `vllm`, or `torch`/`transformers` + `modelscope`):
 
 ```bash
 docker build -t ghcr.io/fdbase/ext-local-asr:0.9.0 ./ext-local-asr

@@ -43,10 +43,14 @@ TOOL_ASR_EVOLVE_DIFF = "asr.evolve_diff"
 
 def load_manifest_v2() -> dict[str, Any]:
     """Load the co-located `fdbase-extension.json` ManifestV2."""
+    here = pathlib.Path(__file__).resolve()
     candidates = [
-        pathlib.Path(__file__).resolve().parent.parent / "fdbase-extension.json",
+        here.parent.parent / "fdbase-extension.json",
         pathlib.Path.cwd() / "fdbase-extension.json",
     ]
+    if len(here.parents) > 3:
+        # Tier 2 .fdbpkg layout: <pkg>/sidecar/python/ext_local_asr/wire_protocol.py
+        candidates.insert(1, here.parents[3] / "fdbase-extension.json")
     for path in candidates:
         if path.is_file():
             return json.loads(path.read_text(encoding="utf-8"))

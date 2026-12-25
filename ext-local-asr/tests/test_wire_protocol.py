@@ -33,7 +33,7 @@ class _StubService:
             "segments": [
                 {
                     "speaker_id": "SPEAKER_00",
-                    "speaker": "宇通",
+                    "speaker": "陈明",
                     "start": 0.0,
                     "end": 2.5,
                     "start_ms": 0,
@@ -61,7 +61,7 @@ class _StubService:
                     "status": "confirmed",
                     "matched": True,
                     "voiceprint_id": "vp-1",
-                    "name": "宇通",
+                    "name": "陈明",
                     "similarity": 0.93,
                     "candidate_voiceprint_id": None,
                     "candidate_name": None,
@@ -234,11 +234,11 @@ def test_dispatch_four_asr_tools_and_temp_cleanup():
                     "audio_ticket_url": f"{srv.origin}/api/v1/ext/vfs-stream/tkt_meet_1",
                     "filename": "standup.ogg",
                     "channel_layout": "dual_track_lr",
-                    "local_user_name": "大黄",
-                    "hotwords": ["FDBase", "宇通"],
-                    "voiceprint_candidates": [{"id": "vp-1", "name": "宇通", "centroid": [0.1] * 192}],
+                    "local_user_name": "林晨",
+                    "hotwords": ["FDBase", "陈明"],
+                    "voiceprint_candidates": [{"id": "vp-1", "name": "陈明", "centroid": [0.1] * 192}],
                     "correction_rules": [{"wrong": "飞地贝斯", "right": "FDBase", "mode": "literal"}],
-                    "chinese_entities": ["宇通"],
+                    "chinese_entities": ["陈明"],
                     "speakers_hint": 2,
                     "language": "zh",
                 },
@@ -249,7 +249,7 @@ def test_dispatch_four_asr_tools_and_temp_cleanup():
         assert res["data"]["embedding_model_id"] == "campp-192-v1"
         assert len(res["data"]["speaker_centroids"]["SPEAKER_00"]) == 192
         assert svc.calls[-1][0] == "transcribe"
-        assert svc.calls[-1][1]["voiceprints"][0]["name"] == "宇通"
+        assert svc.calls[-1][1]["voiceprints"][0]["name"] == "陈明"
         assert svc.calls[-1][1]["corrections"][0]["right"] == "FDBase"
         # Temp audio file MUST be gone after completion
         assert not svc.seen_audio_paths[-1].exists()

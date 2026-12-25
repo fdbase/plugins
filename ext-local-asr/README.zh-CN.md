@@ -23,9 +23,13 @@
 在 Apple Silicon 的 Python 3.12 虚拟环境中安装 `local-asr` 与 `ext-local-asr` 后启动：
 
 ```bash
-# 1. 安装核心包与插件适配壳
+# 1. 分别安装独立分发的 `local-asr` 核心引擎（源码或私有 wheel，未发布至 PyPI）
+#    与 `ext-local-asr` wire v2 适配壳
 pip install -e ./local-asr
 pip install -e ./ext-local-asr
+
+# （可选）无需安装 `local-asr` 即可运行纯协议/安全/Mock 单元测试：
+pip install -e "./ext-local-asr[dev]" && pytest ext-local-asr/tests
 
 # 2. 通过 Reverse WebSocket 启动零常驻显存 Sidecar
 export FDBASE_PLUGIN_TOKEN="<Vault 签发的插件令牌>"
@@ -57,7 +61,8 @@ fdbase-ext-local-asr \
 
 ## 形态 B：Linux GPU 企业容器部署（Tier D OCI）
 
-使用安全加固镜像（`USER 10002:10002`）与 `compose.local-asr-gpu.yml` 部署：
+使用安全加固镜像（`USER 10002:10002`）与 `compose.local-asr-gpu.yml` 部署。
+在容器内启用完整 GPU 推理时，请在镜像中额外安装 `local-asr` 核心包（源码或 wheel）、`pip install './ext-local-asr[gpu]'` 及对应 GPU 推理依赖（`fireredasr` / `vllm` / `torch` + `modelscope`）：
 
 ```bash
 docker build -t ghcr.io/fdbase/ext-local-asr:0.9.0 ./ext-local-asr

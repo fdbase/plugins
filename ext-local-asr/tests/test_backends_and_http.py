@@ -83,7 +83,7 @@ class _FakeCoreService:
             "segments": [
                 {
                     "speaker_id": "SPEAKER_00",
-                    "speaker": "大黄",
+                    "speaker": "林晨",
                     "start": 0.0,
                     "end": 1.5,
                     "start_ms": 0,
@@ -216,10 +216,10 @@ def test_real_local_asr_service_contract_if_available(tmp_path: pathlib.Path):
         re = rt.reprocess(
             [{"speaker_id": "SPEAKER_01", "start": 0.0, "end": 2.0, "text": "飞地贝斯很好用"}],
             {"SPEAKER_01": vec},
-            voiceprints=[{"id": "vp-yt", "name": "宇通", "role": "contact", "centroid": vec}],
+            voiceprints=[{"id": "vp-cm", "name": "陈明", "role": "contact", "centroid": vec}],
             corrections=[{"wrong": "飞地贝斯", "right": "FDBase", "mode": "literal"}],
         )
-        assert re["segments"][0]["speaker"] == "宇通"
+        assert re["segments"][0]["speaker"] == "陈明"
         assert re["segments"][0]["text"] == "FDBase很好用"
         assert re["embedding_model_id"] == "campp-192-v1"
         assert rt.is_model_loaded is False
@@ -341,7 +341,7 @@ def test_local_http_compat_healthz_and_transcriptions():
             data = json.loads(resp.read().decode("utf-8"))
             assert data["task"] == "transcribe"
             assert data["text"] == "零常驻显存测试"
-            assert data["segments"][0]["speaker"] == "大黄"
+            assert data["segments"][0]["speaker"] == "林晨"
             assert data["embedding_model_id"] == "campp-192-v1"
     finally:
         srv.stop()

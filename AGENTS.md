@@ -15,8 +15,9 @@
 - `ext-pm/`: Project Management sidecar (`app_pm` isolated schema, embedded `web/` UI, `cap.wire.ontology_provider/v1`, boards/cycles/milestones/Gantt/HITL).
 - `ext-conn-{github,linear,jira,feishu-project}/`: 4 bidirectional PM connectors (GitHub Issues/Projects v2, Linear, Jira Cloud/DC/JSM, Feishu Project/Meego).
 - `ext-{external-portal,matrix-extractor,ambient-capture,atomic-handover,ceo-cockpit}/`: 5 pure-offline Wave-1 Business & Operations flagship sidecars (external partner reconciliation portal, batch contract/document matrix extractor, ambient voice/photo/email capture & auto-fill, atomic employee handover & playbook, executive true-profit & risk cockpit); `ext-external-portal`, `ext-ambient-capture`, and `ext-ceo-cockpit` ship as L2 App Plugins with isolated PG17 `app_<slug>` storage (`migrations/`) and embedded Tone UI workbenches (`/apps/<slug>`).
+- `ext-local-asr/`: Dual-form Python sidecar (`fdbase.asr/v1` over `ext/wire` v2: Mac Tier C zero-resident-VRAM MLX/ANE + Linux GPU Tier D OCI `Dockerfile` + `compose.local-asr-gpu.yml`).
 - `plugin-tables-pro/`: Tier 1.5 Ed25519-signed Trusted ESM workbench (`@fdbase/plugin-tables-pro`) for `mod-tables` (VisActor VTable 60fps canvas grid, 7 views, 4 standard in-table extension slots).
-- `scripts/`: `validate_manifests.py` (all 28 plugins), `package-tier2.sh` · `Dockerfile` · `.github/workflows/{ci,release}.yml`.
+- `scripts/`: `validate_manifests.py` (all 29 plugins), `package-tier2.sh` · `Dockerfile` · `.github/workflows/{ci,release}.yml`.
 
 ## 3. Mandatory Gates
 ```bash
@@ -30,7 +31,7 @@ for m in */fdbase-extension.json; do fdbase-conformance manifest "$m"; done
 ## 4. Release
 ```bash
 bash scripts/package-tier2.sh --plugins all --targets linux/amd64,linux/arm64,darwin/arm64 --version 0.10.0
-git tag -a v<semver> -m "Release v<semver>" && git push origin v<semver>                           # Full 27-sidecar .fdbpkg + 21 OCI release
-git tag -a <plugin-slug>/v<semver> -m "Release <plugin-slug>/v<semver>" && git push origin <plugin-slug>/v<semver>  # Single plugin (e.g. channel-dingtalk/v0.10.0, ext-pm/v0.10.0, ext-external-portal/v0.10.0)
+git tag -a v<semver> -m "Release v<semver>" && git push origin v<semver>                           # Full 28-sidecar .fdbpkg + 21 OCI release
+git tag -a <plugin-slug>/v<semver> -m "Release <plugin-slug>/v<semver>" && git push origin <plugin-slug>/v<semver>  # Single plugin (e.g. channel-dingtalk/v0.10.0, ext-pm/v0.10.0, ext-external-portal/v0.10.0, ext-local-asr/v0.10.0)
 ```
 Tier 3 OCI publishes to `ghcr.io/fdbase/{channel-plugin,ext-conn-feishu-docs,ext-conn-feishu-bitable,ext-conn-notion,ext-conn-confluence,ext-conn-m365,ext-office-preview,ext-office-tools,ext-office-wopi,ext-office-wps,ext-office-yozo,ext-pm,ext-conn-github,ext-conn-linear,ext-conn-jira,ext-conn-feishu-project,ext-external-portal,ext-matrix-extractor,ext-ambient-capture,ext-atomic-handover,ext-ceo-cockpit}` with provenance + SBOM (`workflow_dispatch` supported).
