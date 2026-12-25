@@ -225,3 +225,22 @@ func TestFeishuBitable_ReconcileStats_And_DiscoverSchemaShadowStats(t *testing.T
 		t.Fatalf("discover_schema error message leaked secret: %q", badErr.Message)
 	}
 }
+
+func TestFeishuBitable_DiscoverSchemaRequest_ExtsdkV0110SecretsContract(t *testing.T) {
+	var req extsdk.DiscoverSchemaRequest = DiscoverSchemaRequest{
+		ConnectorID: "conn-feishu-1",
+		SpaceSlug:   "trade",
+		SourceURL:   "https://acme.feishu.cn/base/bascnShadow?table=tblQuotes",
+		Secrets:     map[string]string{"app_secret": "ultra_secret_token_99"},
+	}
+	if err := req.Validate(); err != nil {
+		t.Fatalf("expected valid extsdk.DiscoverSchemaRequest: %v", err)
+	}
+	sanitized := req.Sanitized()
+	if len(sanitized.Secrets) != 0 {
+		t.Fatalf("Sanitized() must strip transient Secrets, got %+v", sanitized.Secrets)
+	}
+	if strings.Contains(req.LogValue().String(), "ultra_secret_token_99") {
+		t.Fatalf("LogValue() leaked transient secret: %s", req.LogValue().String())
+	}
+}
