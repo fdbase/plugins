@@ -26,7 +26,9 @@
 - `cmd/fdbase-channel-plugin/` — Multi-channel sidecar binary serving all 7 IM channel manifests (`channel-{slack,telegram,dingtalk,wechat-clawbot,discord,whatsapp-cloud,teams}`).
 - `ext-conn-{feishu-docs,notion,confluence,m365}/` — 4 Enterprise KB connector sidecars (`cap.kb.connector/v1`).
 - `ext-office-{preview,tools,wopi,wps,yozo}/` — 5 Office Suite & adapter sidecars (streaming PDF preview, offline OOXML AI tools, WOPI collaborative editing, WPS WebOffice, Yozo DCS).
-- `scripts/` — `validate_manifests.py` (manifest + hygiene gate for all 16 plugins) and `package-tier2.sh` (deterministic Tier 2 `.fdbpkg` packager).
+- `ext-pm/` — Official Project Management sidecar (`app_pm` isolated schema, embedded `web/` UI, `cap.wire.ontology_provider/v1`, boards/cycles/milestones/Gantt/HITL).
+- `ext-conn-{github,linear,jira,feishu-project}/` — 4 bidirectional external PM connector sidecars (GitHub Issues/Projects v2, Linear, Jira Cloud/DC/JSM, Feishu Project/Meego).
+- `scripts/` — `validate_manifests.py` (manifest + hygiene gate for all 21 plugins) and `package-tier2.sh` (deterministic Tier 2 `.fdbpkg` packager).
 - `Dockerfile` & `.github/workflows/{ci,release}.yml` — CI verification and Tier 2/3 release automation.
 
 ## 3. Mandatory Verification Gates Before Commit / PR
@@ -46,13 +48,13 @@ for m in */fdbase-extension.json; do fdbase-conformance manifest "$m"; done
 
 ```bash
 # Build deterministic per-arch Tier 2 .fdbpkg bundles + SHA256SUMS.txt locally
-bash scripts/package-tier2.sh --plugins all --targets linux/amd64,linux/arm64,darwin/arm64 --version 0.9.0
+bash scripts/package-tier2.sh --plugins all --targets linux/amd64,linux/arm64,darwin/arm64 --version 0.10.0
 
-# Full ecosystem release (16 standalone plugin .fdbpkg sets + SHA256SUMS.txt + 10 GHCR OCI images):
+# Full ecosystem release (21 standalone plugin .fdbpkg sets + SHA256SUMS.txt + 15 GHCR OCI images):
 git tag -a v<semver> -m "Release v<semver>" && git push origin v<semver>
 
-# Independent single-plugin release (e.g. channel-dingtalk/v0.9.0 or ext-office-preview/v0.9.0):
+# Independent single-plugin release (e.g. channel-dingtalk/v0.10.0 or ext-pm/v0.10.0):
 git tag -a <plugin-slug>/v<semver> -m "Release <plugin-slug>/v<semver>" && git push origin <plugin-slug>/v<semver>
 ```
 
-Tier 3 OCI images publish to `ghcr.io/fdbase/{channel-plugin,ext-conn-feishu-docs,ext-conn-notion,ext-conn-confluence,ext-conn-m365,ext-office-preview,ext-office-tools,ext-office-wopi,ext-office-wps,ext-office-yozo}` with provenance and SBOM enabled (`workflow_dispatch` is also supported in `.github/workflows/release.yml`).
+Tier 3 OCI images publish to `ghcr.io/fdbase/{channel-plugin,ext-conn-feishu-docs,ext-conn-notion,ext-conn-confluence,ext-conn-m365,ext-office-preview,ext-office-tools,ext-office-wopi,ext-office-wps,ext-office-yozo,ext-pm,ext-conn-github,ext-conn-linear,ext-conn-jira,ext-conn-feishu-project}` with provenance and SBOM enabled (`workflow_dispatch` is also supported in `.github/workflows/release.yml`).
