@@ -1,0 +1,191 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "ext-pm",
+  "slug": "ext-pm",
+  "version": "1.0.0",
+  "name": {
+    "en": "Project Management",
+    "zh-CN": "项目管理"
+  },
+  "description": {
+    "en": "AI-native project boards, cycles, milestones, Gantt timelines, and governed approvals.",
+    "zh-CN": "官方项目管理：看板、迭代、里程碑、甘特图与 AI 审批排期。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "unix_socket",
+    "healthcheck": "/healthz"
+  },
+  "storage": {
+    "pgIsolation": "app_schema",
+    "schemaName": "app_pm",
+    "migrationsDir": "./migrations"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "default_wip_limit": {
+        "type": "integer",
+        "default": 8,
+        "minimum": 1,
+        "maximum": 100,
+        "title": "Default Column WIP Limit",
+        "description": "Soft work-in-progress warning threshold per board column."
+      },
+      "auto_triage_meetings": {
+        "type": "boolean",
+        "default": true,
+        "title": "Auto-Triage Meeting Action Items",
+        "description": "Automatically extract meeting action items into the PM review inbox without mutating active boards."
+      },
+      "risk_scan_threshold_days": {
+        "type": "integer",
+        "default": 3,
+        "minimum": 1,
+        "maximum": 30,
+        "title": "Milestone Risk Window (Days)",
+        "description": "Days ahead of due date to flag incomplete milestones or blocked critical-path tasks."
+      }
+    }
+  },
+  "provides": [
+    "cap.wire.ontology_provider/v1",
+    "space.lifecycle",
+    "http.invoke",
+    "http.assets",
+    "fdb.tool.provider"
+  ],
+  "declaredScopes": [
+    "pm:read",
+    "pm:write",
+    "pm:admin",
+    "space:read",
+    "space:write"
+  ],
+  "events": {
+    "emits": [
+      "ext.pm.work_item.created",
+      "ext.pm.work_item.updated",
+      "ext.pm.work_item.status_changed",
+      "ext.pm.work_item.blocked",
+      "ext.pm.work_item.deleted",
+      "ext.pm.intake.created",
+      "ext.pm.intake.accepted",
+      "ext.pm.milestone.at_risk",
+      "ext.pm.milestone.completed",
+      "ext.pm.reschedule.proposed",
+      "ext.pm.board.created",
+      "ext.pm.board.archived",
+      "ext.pm.cycle.started",
+      "ext.pm.cycle.completed",
+      "resource.upserted",
+      "resource.deleted"
+    ],
+    "subscribes": [
+      "ext.meetings.enhanced",
+      "vfs.file.deleted"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "viewer",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": []
+  },
+  "uiSlots": [
+    {
+      "id": "pm-nav",
+      "slot": "nav.workspace",
+      "title": {
+        "en": "Projects",
+        "zh-CN": "项目管理"
+      },
+      "icon": "kanban",
+      "path": "/apps/ext-pm",
+      "order": 35,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "id": "pm-workspace",
+      "slot": "view.route",
+      "title": {
+        "en": "Project Management",
+        "zh-CN": "项目管理工作台"
+      },
+      "icon": "kanban",
+      "path": "/apps/ext-pm",
+      "entry": "/apps/ext-pm/index.html",
+      "order": 35,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "summary_card",
+        "api_base": "/api/v1/ext/routes/ext-pm",
+        "static_base": "/apps/ext-pm"
+      }
+    },
+    {
+      "id": "pm.milestones.timeline",
+      "slot": "view.route",
+      "title": {
+        "en": "Milestones Timeline",
+        "zh-CN": "里程碑时间轴"
+      },
+      "icon": "flag",
+      "path": "/pm/milestones/timeline",
+      "order": 36,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_tier": "l1_block",
+        "schema_version": "tone.blocks/v1",
+        "platforms": [
+          "mobile",
+          "web",
+          "desktop"
+        ],
+        "ontology_uri": "ontology://pm/pm_milestone",
+        "action_uri": "action://pm/reschedule_work_item_cycle"
+      }
+    },
+    {
+      "id": "pm-resource-drawer",
+      "slot": "resource.drawer",
+      "title": {
+        "en": "Work Item Detail",
+        "zh-CN": "任务详情"
+      },
+      "icon": "check-square",
+      "uri_pattern": "fdb://*/ext:ext-pm/*/*",
+      "entry": "/apps/ext-pm/index.html",
+      "order": 20,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "summary_card"
+      }
+    }
+  ]
+}

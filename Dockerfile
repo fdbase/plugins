@@ -176,13 +176,117 @@ USER 10002:10002
 ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
 
 # ==============================================================================
+# Dedicated multi-arch targets for Project Management & External PM Connectors
+# ==============================================================================
+
+FROM builder-base AS builder-ext-pm
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.10.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-pm && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-pm
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-pm project management sidecar plugin (UID 10002)"
+COPY --from=builder-ext-pm /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-pm /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-conn-github
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.10.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-conn-github && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-conn-github
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-conn-github PM connector sidecar plugin (UID 10002)"
+COPY --from=builder-ext-conn-github /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-conn-github /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-conn-linear
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.10.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-conn-linear && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-conn-linear
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-conn-linear PM connector sidecar plugin (UID 10002)"
+COPY --from=builder-ext-conn-linear /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-conn-linear /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-conn-jira
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.10.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-conn-jira && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-conn-jira
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-conn-jira PM connector sidecar plugin (UID 10002)"
+COPY --from=builder-ext-conn-jira /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-conn-jira /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-conn-feishu-project
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.10.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-conn-feishu-project && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-conn-feishu-project
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-conn-feishu-project PM connector sidecar plugin (UID 10002)"
+COPY --from=builder-ext-conn-feishu-project /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-conn-feishu-project /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+# ==============================================================================
 # Dedicated multi-arch targets for Business & Operations Flagship plugins
 # ==============================================================================
 
 FROM builder-base AS builder-ext-external-portal
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.9.0
+ARG VERSION=0.10.0
 RUN mkdir -p /out && \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
       go build -trimpath -buildvcs=false \
@@ -202,7 +306,7 @@ ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
 FROM builder-base AS builder-ext-matrix-extractor
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.9.0
+ARG VERSION=0.10.0
 RUN mkdir -p /out && \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
       go build -trimpath -buildvcs=false \
@@ -222,7 +326,7 @@ ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
 FROM builder-base AS builder-ext-ambient-capture
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.9.0
+ARG VERSION=0.10.0
 RUN mkdir -p /out && \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
       go build -trimpath -buildvcs=false \
@@ -242,7 +346,7 @@ ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
 FROM builder-base AS builder-ext-atomic-handover
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.9.0
+ARG VERSION=0.10.0
 RUN mkdir -p /out && \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
       go build -trimpath -buildvcs=false \
@@ -262,7 +366,7 @@ ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
 FROM builder-base AS builder-ext-ceo-cockpit
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.9.0
+ARG VERSION=0.10.0
 RUN mkdir -p /out && \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
       go build -trimpath -buildvcs=false \
