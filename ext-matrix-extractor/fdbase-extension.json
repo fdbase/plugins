@@ -148,7 +148,13 @@
       "required_role": "member",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "ext-matrix-extractor",
+        "route_slugs": [
+          "ext-matrix-extractor"
+        ]
+      }
     },
     {
       "id": "matrix-extractor-workspace",
@@ -166,6 +172,11 @@
         "space:read"
       ],
       "props": {
+        "nav_key": "ext-matrix-extractor",
+        "route_slugs": [
+          "ext-matrix-extractor"
+        ],
+        "render_tier": "l2_iframe",
         "render_mode": "iframe",
         "platforms": [
           "web",

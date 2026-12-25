@@ -143,7 +143,13 @@
       "required_role": "member",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "ext-ai-exam-bench",
+        "route_slugs": [
+          "ext-ai-exam-bench"
+        ]
+      }
     },
     {
       "id": "ai-exam-bench-workspace",
@@ -161,6 +167,11 @@
         "space:read"
       ],
       "props": {
+        "nav_key": "ext-ai-exam-bench",
+        "route_slugs": [
+          "ext-ai-exam-bench"
+        ],
+        "render_tier": "l2_iframe",
         "render_mode": "iframe",
         "platforms": [
           "web",

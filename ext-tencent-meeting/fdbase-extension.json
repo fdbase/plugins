@@ -65,7 +65,13 @@
       "required_role": "member",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "ext-tencent-meeting",
+        "route_slugs": [
+          "ext-tencent-meeting"
+        ]
+      }
     },
     {
       "id": "tencent-meeting-workspace",
@@ -83,6 +89,11 @@
         "space:read"
       ],
       "props": {
+        "nav_key": "ext-tencent-meeting",
+        "route_slugs": [
+          "ext-tencent-meeting"
+        ],
+        "render_tier": "l2_iframe",
         "render_mode": "iframe",
         "platforms": [
           "web",

@@ -146,7 +146,13 @@
       "required_role": "member",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "ext-atomic-handover",
+        "route_slugs": [
+          "ext-atomic-handover"
+        ]
+      }
     },
     {
       "id": "atomic-handover-workspace",
@@ -164,6 +170,11 @@
         "space:read"
       ],
       "props": {
+        "nav_key": "ext-atomic-handover",
+        "route_slugs": [
+          "ext-atomic-handover"
+        ],
+        "render_tier": "l2_iframe",
         "render_mode": "iframe",
         "platforms": [
           "web",

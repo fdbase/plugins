@@ -109,7 +109,13 @@
       "required_role": "viewer",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "ext-pm",
+        "route_slugs": [
+          "ext-pm"
+        ]
+      }
     },
     {
       "id": "pm-workspace",
@@ -127,6 +133,11 @@
         "space:read"
       ],
       "props": {
+        "nav_key": "ext-pm",
+        "route_slugs": [
+          "ext-pm"
+        ],
+        "render_tier": "l2_iframe",
         "render_mode": "iframe",
         "platforms": [
           "web",

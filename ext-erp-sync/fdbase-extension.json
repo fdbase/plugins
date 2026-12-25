@@ -201,7 +201,13 @@
       "required_role": "admin",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "ext-erp-sync",
+        "route_slugs": [
+          "ext-erp-sync"
+        ]
+      }
     },
     {
       "id": "erp-sync-workspace",
@@ -219,6 +225,11 @@
         "space:read"
       ],
       "props": {
+        "nav_key": "ext-erp-sync",
+        "route_slugs": [
+          "ext-erp-sync"
+        ],
+        "render_tier": "l2_iframe",
         "render_mode": "iframe",
         "platforms": [
           "web",

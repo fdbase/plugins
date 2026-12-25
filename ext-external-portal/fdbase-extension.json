@@ -164,7 +164,13 @@
       "required_role": "member",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "ext-external-portal",
+        "route_slugs": [
+          "ext-external-portal"
+        ]
+      }
     },
     {
       "id": "external-portal-workspace",
@@ -182,6 +188,11 @@
         "space:read"
       ],
       "props": {
+        "nav_key": "ext-external-portal",
+        "route_slugs": [
+          "ext-external-portal"
+        ],
+        "render_tier": "l2_iframe",
         "render_mode": "iframe",
         "platforms": [
           "web",

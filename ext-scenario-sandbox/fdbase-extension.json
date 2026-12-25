@@ -173,7 +173,13 @@
       "required_role": "member",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "ext-scenario-sandbox",
+        "route_slugs": [
+          "ext-scenario-sandbox"
+        ]
+      }
     },
     {
       "id": "scenario-sandbox-workspace",
@@ -191,6 +197,11 @@
         "space:read"
       ],
       "props": {
+        "nav_key": "ext-scenario-sandbox",
+        "route_slugs": [
+          "ext-scenario-sandbox"
+        ],
+        "render_tier": "l2_iframe",
         "render_mode": "iframe",
         "platforms": [
           "web",

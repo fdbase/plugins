@@ -160,7 +160,13 @@
       "required_role": "viewer",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "ext-ceo-cockpit",
+        "route_slugs": [
+          "ext-ceo-cockpit"
+        ]
+      }
     },
     {
       "id": "ceo-cockpit-workspace",
@@ -178,6 +184,11 @@
         "space:read"
       ],
       "props": {
+        "nav_key": "ext-ceo-cockpit",
+        "route_slugs": [
+          "ext-ceo-cockpit"
+        ],
+        "render_tier": "l2_iframe",
         "render_mode": "iframe",
         "platforms": [
           "web",

@@ -176,6 +176,11 @@
         "space:read"
       ],
       "props": {
+        "nav_key": "ext-slides",
+        "route_slugs": [
+          "ext-slides"
+        ],
+        "render_tier": "l2_iframe",
         "render_mode": "iframe",
         "platforms": [
           "web",

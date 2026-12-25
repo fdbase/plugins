@@ -175,7 +175,13 @@
       "required_role": "member",
       "required_scopes": [
         "space:read"
-      ]
+      ],
+      "props": {
+        "nav_key": "ext-ambient-capture",
+        "route_slugs": [
+          "ext-ambient-capture"
+        ]
+      }
     },
     {
       "id": "ambient-capture-workspace",
@@ -193,6 +199,11 @@
         "space:read"
       ],
       "props": {
+        "nav_key": "ext-ambient-capture",
+        "route_slugs": [
+          "ext-ambient-capture"
+        ],
+        "render_tier": "l2_iframe",
         "render_mode": "iframe",
         "platforms": [
           "web",
