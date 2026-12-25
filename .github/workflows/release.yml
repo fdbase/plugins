@@ -96,6 +96,12 @@ jobs:
                   "bin": "ext-conn-feishu-docs",
                   "target": "runtime-plugin",
               },
+              "ext-conn-feishu-bitable": {
+                  "image": "ext-conn-feishu-bitable",
+                  "pkg": "./ext-conn-feishu-bitable",
+                  "bin": "ext-conn-feishu-bitable",
+                  "target": "ext-conn-feishu-bitable",
+              },
               "ext-conn-notion": {
                   "image": "ext-conn-notion",
                   "pkg": "./ext-conn-notion",

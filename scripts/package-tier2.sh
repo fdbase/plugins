@@ -19,7 +19,8 @@ Usage: $(basename "$0") [options]
                         Supported: channel-slack, channel-telegram,
                         channel-dingtalk, channel-wechat-clawbot, channel-discord,
                         channel-whatsapp-cloud, channel-teams,
-                        ext-conn-feishu-docs, ext-conn-notion, ext-conn-confluence,
+                        ext-conn-feishu-docs, ext-conn-feishu-bitable,
+                        ext-conn-notion, ext-conn-confluence,
                         ext-conn-m365, ext-office-preview, ext-office-tools,
                         ext-office-wopi, ext-office-wps, ext-office-yozo
   --targets <csv>       OS/Arch targets (default: linux/amd64,linux/arm64,darwin/arm64)
@@ -48,6 +49,7 @@ ALL_PLUGINS=(
   "channel-whatsapp-cloud"
   "channel-teams"
   "ext-conn-feishu-docs"
+  "ext-conn-feishu-bitable"
   "ext-conn-notion"
   "ext-conn-confluence"
   "ext-conn-m365"
@@ -190,7 +192,7 @@ for target in "${TARGET_LIST[@]}"; do
         cp "${bin_path}" "${stage}/sidecar/bin/fdbase-channel-plugin"
         cp "${REPO_ROOT}/${slug}/fdbase-extension.json" "${stage}/fdbase-extension.json"
         ;;
-      ext-conn-feishu-docs|ext-conn-notion|ext-conn-confluence|ext-conn-m365|ext-office-preview|ext-office-tools|ext-office-wopi|ext-office-wps|ext-office-yozo)
+      ext-conn-feishu-docs|ext-conn-feishu-bitable|ext-conn-notion|ext-conn-confluence|ext-conn-m365|ext-office-preview|ext-office-tools|ext-office-wopi|ext-office-wps|ext-office-yozo)
         bin_path="$(build_binary_once "./${slug}" "${slug}" "${os}" "${arch}")"
         cp "${bin_path}" "${stage}/sidecar/bin/${slug}"
         cp "${REPO_ROOT}/${slug}/fdbase-extension.json" "${stage}/fdbase-extension.json"

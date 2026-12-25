@@ -174,3 +174,23 @@ COPY --from=builder-ext-conn-m365 /etc/ssl/certs/ca-certificates.crt /etc/ssl/ce
 COPY --from=builder-ext-conn-m365 /out/fdbase-plugin /usr/local/bin/fdbase-plugin
 USER 10002:10002
 ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-conn-feishu-bitable
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.9.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-conn-feishu-bitable && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-conn-feishu-bitable
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-conn-feishu-bitable sidecar plugin (UID 10002)"
+COPY --from=builder-ext-conn-feishu-bitable /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-conn-feishu-bitable /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]

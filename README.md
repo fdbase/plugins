@@ -1,8 +1,8 @@
 # FDBase Official Plugins (`github.com/fdbase/plugins`)
 
-Official plugins for [FDBase](https://github.com/fdbase/fdbase) — 16 standalone plugins covering IM chat channels, enterprise knowledge base connectors, and Office document preview, editing, and AI generation suites. Each plugin lives in its own folder with a manifest, an `icon.svg`, and user-facing docs (`README.md` / `README.zh-CN.md`), following the [FDBase Extension Standard](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md).
+Official plugins for [FDBase](https://github.com/fdbase/fdbase) — 17 standalone plugins covering IM chat channels, enterprise knowledge base & data connectors, and Office document preview, editing, and AI generation suites. Each plugin lives in its own folder with a manifest, an `icon.svg`, and user-facing docs (`README.md` / `README.zh-CN.md`), following the [FDBase Extension Standard](https://github.com/fdbase/fdbase/blob/main/docs/EXTENSION_STANDARD.md).
 
-## Included Plugins (16)
+## Included Plugins (17)
 
 ### IM Channels (7)
 Connect your team's daily chat tool so members can ask AI questions and approve actions right inside chat:
@@ -14,9 +14,10 @@ Connect your team's daily chat tool so members can ask AI questions and approve 
 - [`channel-discord`](channel-discord/) — Discord
 - [`channel-whatsapp-cloud`](channel-whatsapp-cloud/) — WhatsApp
 
-### Enterprise KB Connectors (4)
-Sync documents and permissions from external workspaces into FDBase:
+### Enterprise KB & Data Connectors (5)
+Sync documents, structured tables, and permissions from external workspaces into FDBase:
 - [`ext-conn-feishu-docs`](ext-conn-feishu-docs/) — Feishu Docs
+- [`ext-conn-feishu-bitable`](ext-conn-feishu-bitable/) — Feishu Bitable (zero-downtime projection & HITL writeback)
 - [`ext-conn-notion`](ext-conn-notion/) — Notion
 - [`ext-conn-confluence`](ext-conn-confluence/) — Confluence
 - [`ext-conn-m365`](ext-conn-m365/) — Microsoft 365 (OneDrive & SharePoint)
@@ -48,6 +49,7 @@ Every plugin folder follows the same layout so FDBase and the website store can 
 - **Container images (GHCR)**: Multi-arch (`linux/amd64`, `linux/arm64`) non-root (`UID 10002`) images:
   - `ghcr.io/fdbase/channel-plugin:<version>`
   - `ghcr.io/fdbase/ext-conn-feishu-docs:<version>`
+  - `ghcr.io/fdbase/ext-conn-feishu-bitable:<version>`
   - `ghcr.io/fdbase/ext-conn-notion:<version>`
   - `ghcr.io/fdbase/ext-conn-confluence:<version>`
   - `ghcr.io/fdbase/ext-conn-m365:<version>`
@@ -57,7 +59,7 @@ Every plugin folder follows the same layout so FDBase and the website store can 
   - `ghcr.io/fdbase/ext-office-wps:<version>`
   - `ghcr.io/fdbase/ext-office-yozo:<version>`
 - **Release tags**:
-  - Full release (all 16 plugins): `v<semver>` (e.g. `v0.9.0`)
+  - Full release (all 17 plugins): `v<semver>` (e.g. `v0.9.0`)
   - Single-plugin release: `<slug>/v<semver>` (e.g. `channel-dingtalk/v0.9.0`, `ext-office-preview/v0.9.0`)
 
 ## Local Development & Verification
