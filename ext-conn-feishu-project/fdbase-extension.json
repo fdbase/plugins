@@ -1,0 +1,121 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-conn-feishu-project",
+  "slug": "ext-conn-feishu-project",
+  "version": "0.9.0",
+  "name": {
+    "en": "Feishu Project",
+    "zh-CN": "飞书项目"
+  },
+  "description": {
+    "en": "Two-way sync for Feishu Project (Meego) work items with workflow node guardrails.",
+    "zh-CN": "双向同步飞书项目需求、缺陷与任务，支持节点流转校验写回。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "plugin_id",
+      "plugin_secret",
+      "project_key"
+    ],
+    "properties": {
+      "api_base_url": {
+        "type": "string",
+        "default": "https://project.feishu.cn",
+        "title": "Feishu Project API Base URL",
+        "description": "Feishu Project OpenAPI base URL (https://project.feishu.cn)."
+      },
+      "plugin_id": {
+        "type": "string",
+        "title": "Plugin ID",
+        "description": "Feishu Project (Meego) OpenAPI Plugin ID (MII_xxx)."
+      },
+      "plugin_secret": {
+        "type": "string",
+        "title": "Plugin Secret",
+        "description": "Feishu Project Plugin Secret used to exchange short-lived in-memory plugin_token, stored exclusively in the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "user_key": {
+        "type": "string",
+        "title": "Operator User Key",
+        "description": "Feishu Project X-USER-KEY identity used for OpenAPI sync and writeback calls."
+      },
+      "project_key": {
+        "type": "string",
+        "title": "Project Space Key",
+        "description": "Target Feishu Project space project_key."
+      },
+      "work_item_types": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": [
+          "story",
+          "issue",
+          "task"
+        ],
+        "title": "Work Item Type Keys",
+        "description": "Work item type keys to sync (e.g. story, issue, task)."
+      },
+      "webhook_encrypt_key": {
+        "type": "string",
+        "title": "Webhook Encrypt Key",
+        "description": "Shared secret used to verify SHA-256 signatures on inbound Feishu Project webhooks.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "webhook_verification_token": {
+        "type": "string",
+        "title": "Webhook Verification Token",
+        "description": "Optional verification token validated in constant time on inbound Feishu Project webhook payloads.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "status_mappings": {
+        "type": "object",
+        "title": "Custom Node Status Mappings",
+        "description": "Optional map from Feishu Project node or state names to canonical FDBase status categories."
+      },
+      "identity_map": {
+        "type": "object",
+        "title": "User Identity Map",
+        "description": "Optional map from Feishu user_key, open_id, or verified email to FDBase user ID."
+      }
+    }
+  },
+  "provides": [
+    "cap.data.connector/v1"
+  ],
+  "events": {
+    "emits": [
+      "ext.connectors.projection.synced",
+      "ext.connectors.writeback.completed",
+      "ext.connectors.writeback.failed"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": [
+      "project.feishu.cn",
+      "open.feishu.cn",
+      "open.larksuite.com"
+    ]
+  }
+}
