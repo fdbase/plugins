@@ -24,6 +24,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 1
 
       - name: Setup Go from go.mod
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
@@ -37,36 +39,49 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          key: go-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
           restore-keys: |
-            go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum') }}-
-            go-v1-${{ runner.os }}-${{ runner.arch }}-
+            go-v2-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Ensure no local replace directives in go.mod
+      - name: Hygiene, workflow YAML, SHA-pin & manifest gate
         run: |
           set -euo pipefail
           if grep -Eq '^[[:space:]]*replace[[:space:]]' go.mod; then
             echo "ERROR: go.mod must not contain local replace directives" >&2
             exit 1
           fi
-
-      - name: Validate workflow YAML and packaging script syntax
-        run: |
-          set -euo pipefail
           bash -n scripts/package-tier2.sh
           python3 - <<'PY'
-          import pathlib, yaml
+          import pathlib, re, yaml
+          uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*['\"]?([^'\"#\s]+)['\"]?(?:\s+#.*)?$")
+          sha_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}$")
           for path in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
-              data = yaml.safe_load(path.read_text(encoding="utf-8"))
+              text = path.read_text(encoding="utf-8")
+              data = yaml.safe_load(text)
               assert isinstance(data, dict) and data, f"Empty/invalid YAML: {path}"
-              print(f"YAML OK: {path}")
+              assert "permissions" in data, f"Missing top-level permissions: {path}"
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  s = line.strip()
+                  if not s or s.startswith("#"):
+                      continue
+                  m = uses_re.match(line)
+                  if m and not m.group(1).startswith(("./", "docker://")):
+                      assert sha_re.match(m.group(1)), f"{path}:{lineno}: action not SHA-pinned: {m.group(1)}"
+              print(f"YAML+SHA OK: {path}")
           PY
+          python3 scripts/validate_manifests.py
 
-      - name: Go vet & race test suite
+      - name: Go vet & test suite (fast on PR, full -race on main/dispatch)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           CGO_ENABLED=0 go vet ./...
-          go test -race -count=1 ./...
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            go test -p 4 ./...
+          else
+            go test -race -count=1 ./...
+          fi
 
       - name: Static build all official plugin binaries
         run: |
@@ -77,16 +92,23 @@ jobs:
           CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-notion ./ext-conn-notion
           CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-confluence ./ext-conn-confluence
 
-      - name: Validate plugin manifests & hygiene
-        run: python3 scripts/validate_manifests.py
-
-      - name: Smoke-test deterministic Tier 2 .fdbpkg packaging (Channel Bundle + 3 KB Connectors)
+      - name: Tier 2 .fdbpkg smoke & determinism gate (single on PR, double diff on main/dispatch)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           SMOKE_PLUGINS="channel-bundle,ext-conn-feishu-docs,ext-conn-notion,ext-conn-confluence"
-          bash scripts/package-tier2.sh --plugins "${SMOKE_PLUGINS}" --targets linux/amd64 --version 0.0.0-ci --out-dir dist-run1
-          bash scripts/package-tier2.sh --plugins "${SMOKE_PLUGINS}" --targets linux/amd64 --version 0.0.0-ci --out-dir dist-run2
-          diff -u dist-run1/SHA256SUMS.txt dist-run2/SHA256SUMS.txt
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            bash scripts/package-tier2.sh --plugins "${SMOKE_PLUGINS}" --targets linux/amd64 --version 0.0.0-ci --out-dir dist-run1
+          else
+            bash scripts/package-tier2.sh --plugins "${SMOKE_PLUGINS}" --targets linux/amd64 --version 0.0.0-ci --out-dir dist-run1 &
+            p1=$!
+            bash scripts/package-tier2.sh --plugins "${SMOKE_PLUGINS}" --targets linux/amd64 --version 0.0.0-ci --out-dir dist-run2 &
+            p2=$!
+            wait "$p1"
+            wait "$p2"
+            diff -u dist-run1/SHA256SUMS.txt dist-run2/SHA256SUMS.txt
+          fi
           python3 - <<'PY'
           import hashlib, json, pathlib, tarfile
 
