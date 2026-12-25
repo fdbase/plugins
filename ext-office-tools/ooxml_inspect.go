@@ -15,6 +15,12 @@ import (
 var (
 	// Matches {{var}}, {{#loop}}, and {{/loop}} tokens with optional inner whitespace.
 	reTemplateToken = regexp.MustCompile(`\{\{\s*(#|/)?\s*([A-Za-z0-9_.-]+)\s*\}\}`)
+	// Matches {{#if flag}} conditional open tokens.
+	reIfOpenToken = regexp.MustCompile(`\{\{\s*#if\s+([A-Za-z0-9_.-]+)\s*\}\}`)
+	// Matches {{/if}} conditional close tokens.
+	reIfCloseToken = regexp.MustCompile(`\{\{\s*/if\s*\}\}`)
+	// Matches {{{slot}}} structured block slot tokens.
+	reBlockSlotToken = regexp.MustCompile(`\{\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}\}`)
 )
 
 // TemplateLoopSpec describes a repeating block {{#name}}...{{/name}} and its nested fields.
@@ -28,6 +34,8 @@ type InspectTemplateResult struct {
 	Format       string             `json:"format"`
 	Variables    []string           `json:"variables"`
 	Loops        []TemplateLoopSpec `json:"loops"`
+	Conditions   []string           `json:"conditions,omitempty"`
+	BlockSlots   []string           `json:"block_slots,omitempty"`
 	PartsScanned []string           `json:"parts_scanned"`
 }
 
@@ -47,6 +55,8 @@ func InspectOfficeTemplate(raw []byte, filename string, limits ZipLimits) (*Insp
 
 	topVars := make(map[string]struct{})
 	loopFields := make(map[string]map[string]struct{})
+	condSet := make(map[string]struct{})
+	slotSet := make(map[string]struct{})
 	var partsScanned []string
 
 	scanLogicalUnits := func(units []string) {
@@ -55,7 +65,18 @@ func InspectOfficeTemplate(raw []byte, filename string, limits ZipLimits) (*Insp
 			if !strings.Contains(text, "{{") {
 				continue
 			}
-			matches := reTemplateToken.FindAllStringSubmatch(text, -1)
+			for _, m := range reIfOpenToken.FindAllStringSubmatch(text, -1) {
+				condSet[m[1]] = struct{}{}
+			}
+			for _, m := range reBlockSlotToken.FindAllStringSubmatch(text, -1) {
+				slotSet[m[1]] = struct{}{}
+			}
+			// Strip triple-brace block slots and conditional tokens before scalar/loop extraction.
+			cleaned := reBlockSlotToken.ReplaceAllString(text, "")
+			cleaned = reIfOpenToken.ReplaceAllString(cleaned, "")
+			cleaned = reIfCloseToken.ReplaceAllString(cleaned, "")
+
+			matches := reTemplateToken.FindAllStringSubmatch(cleaned, -1)
 			for _, m := range matches {
 				kind := m[1]
 				name := m[2]
@@ -66,6 +87,9 @@ func InspectOfficeTemplate(raw []byte, filename string, limits ZipLimits) (*Insp
 					}
 					loopStack = append(loopStack, name)
 				case "/":
+					if name == "if" {
+						continue
+					}
 					for i := len(loopStack) - 1; i >= 0; i-- {
 						if loopStack[i] == name {
 							loopStack = append(loopStack[:i], loopStack[i+1:]...)
@@ -157,6 +181,23 @@ func InspectOfficeTemplate(raw []byte, filename string, limits ZipLimits) (*Insp
 		})
 	}
 
+	var conditions []string
+	if len(condSet) > 0 {
+		conditions = make([]string, 0, len(condSet))
+		for c := range condSet {
+			conditions = append(conditions, c)
+		}
+		sort.Strings(conditions)
+	}
+	var blockSlots []string
+	if len(slotSet) > 0 {
+		blockSlots = make([]string, 0, len(slotSet))
+		for s := range slotSet {
+			blockSlots = append(blockSlots, s)
+		}
+		sort.Strings(blockSlots)
+	}
+
 	if partsScanned == nil {
 		partsScanned = []string{}
 	}
@@ -165,6 +206,8 @@ func InspectOfficeTemplate(raw []byte, filename string, limits ZipLimits) (*Insp
 		Format:       format,
 		Variables:    variables,
 		Loops:        loops,
+		Conditions:   conditions,
+		BlockSlots:   blockSlots,
 		PartsScanned: partsScanned,
 	}, nil
 }
