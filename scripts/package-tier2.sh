@@ -20,14 +20,18 @@ Usage: $(basename "$0") [options]
                         channel-dingtalk, channel-wechat-clawbot, channel-discord,
                         channel-whatsapp-cloud, channel-teams,
                         channel-feishu, channel-wecom, channel-email,
-                        ext-conn-feishu-docs, ext-conn-feishu-drive, ext-conn-gdrive,
+                        ext-conn-feishu-docs, ext-conn-feishu-drive,
+                        ext-conn-feishu-bitable, ext-conn-gdrive,
                         ext-conn-notion, ext-conn-confluence,
                         ext-conn-m365, ext-office-preview, ext-office-tools,
                         ext-office-wopi, ext-office-wps, ext-office-yozo,
                         ext-pm, ext-conn-github, ext-conn-linear,
                         ext-conn-jira, ext-conn-feishu-project,
                         ext-external-portal, ext-matrix-extractor,
-                        ext-ambient-capture, ext-atomic-handover, ext-ceo-cockpit
+                        ext-ambient-capture, ext-atomic-handover, ext-ceo-cockpit,
+                        ext-scenario-sandbox, ext-approval-flow, ext-ai-exam-bench,
+                        ext-ai-ledger, ext-erp-sync,
+                        ext-local-asr
   --targets <csv>       OS/Arch targets (default: linux/amd64,linux/arm64,darwin/arm64)
   --version <semver>    Package version without leading v (default: 0.9.0)
   --out-dir <path>      Output directory (default: ./dist)
@@ -58,6 +62,7 @@ ALL_PLUGINS=(
   "channel-email"
   "ext-conn-feishu-docs"
   "ext-conn-feishu-drive"
+  "ext-conn-feishu-bitable"
   "ext-conn-gdrive"
   "ext-conn-notion"
   "ext-conn-confluence"
@@ -77,6 +82,12 @@ ALL_PLUGINS=(
   "ext-ambient-capture"
   "ext-atomic-handover"
   "ext-ceo-cockpit"
+  "ext-scenario-sandbox"
+  "ext-approval-flow"
+  "ext-ai-exam-bench"
+  "ext-ai-ledger"
+  "ext-erp-sync"
+  "ext-local-asr"
 )
 
 if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
@@ -211,10 +222,32 @@ for target in "${TARGET_LIST[@]}"; do
         cp "${bin_path}" "${stage}/sidecar/bin/fdbase-channel-plugin"
         cp "${REPO_ROOT}/${slug}/fdbase-extension.json" "${stage}/fdbase-extension.json"
         ;;
-      channel-feishu|channel-wecom|channel-email|ext-conn-feishu-docs|ext-conn-feishu-drive|ext-conn-gdrive|ext-conn-notion|ext-conn-confluence|ext-conn-m365|ext-office-preview|ext-office-tools|ext-office-wopi|ext-office-wps|ext-office-yozo|ext-pm|ext-conn-github|ext-conn-linear|ext-conn-jira|ext-conn-feishu-project|ext-external-portal|ext-matrix-extractor|ext-ambient-capture|ext-atomic-handover|ext-ceo-cockpit)
+      channel-feishu|channel-wecom|channel-email|ext-conn-feishu-docs|ext-conn-feishu-drive|ext-conn-feishu-bitable|ext-conn-gdrive|ext-conn-notion|ext-conn-confluence|ext-conn-m365|ext-office-preview|ext-office-tools|ext-office-wopi|ext-office-wps|ext-office-yozo|ext-pm|ext-conn-github|ext-conn-linear|ext-conn-jira|ext-conn-feishu-project|ext-external-portal|ext-matrix-extractor|ext-ambient-capture|ext-atomic-handover|ext-ceo-cockpit|ext-scenario-sandbox|ext-approval-flow|ext-ai-exam-bench|ext-ai-ledger|ext-erp-sync)
         bin_path="$(build_binary_once "./${slug}" "${slug}" "${os}" "${arch}")"
         cp "${bin_path}" "${stage}/sidecar/bin/${slug}"
         cp "${REPO_ROOT}/${slug}/fdbase-extension.json" "${stage}/fdbase-extension.json"
+        ;;
+      ext-local-asr)
+        mkdir -p "${stage}/sidecar/python/ext_local_asr"
+        cp "${REPO_ROOT}/${slug}/pyproject.toml" "${stage}/sidecar/python/pyproject.toml"
+        for py_file in "${REPO_ROOT}/${slug}/ext_local_asr"/*.py; do
+          if [[ -f "${py_file}" ]]; then
+            cp "${py_file}" "${stage}/sidecar/python/ext_local_asr/$(basename "${py_file}")"
+          fi
+        done
+        cat > "${stage}/sidecar/bin/${slug}" <<'EOF'
+#!/usr/bin/env sh
+set -eu
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+PY_DIR="${SCRIPT_DIR}/../python"
+export PYTHONPATH="${PY_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+exec "${PYTHON:-python3}" -m ext_local_asr "$@"
+EOF
+        chmod 0755 "${stage}/sidecar/bin/${slug}"
+        cp "${REPO_ROOT}/${slug}/fdbase-extension.json" "${stage}/fdbase-extension.json"
+        if [[ -f "${REPO_ROOT}/${slug}/Dockerfile" ]]; then
+          cp "${REPO_ROOT}/${slug}/Dockerfile" "${stage}/Dockerfile"
+        fi
         ;;
       *)
         echo "ERROR: unsupported plugin slug '${slug}'" >&2

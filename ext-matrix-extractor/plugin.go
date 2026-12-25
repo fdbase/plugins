@@ -23,36 +23,41 @@ var embeddedManifest []byte
 
 var (
 	reAuthSecret  = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*)?(bearer|basic)\s+[A-Za-z0-9._~+/=-]+`)
-	reQuerySecret = regexp.MustCompile(`(?i)([?&](?:token|access_token|secret|key|sig|signature|ticket)=)[^&\s"'<>]+`)
+	reQuerySecret = regexp.MustCompile(`(?i)([?&](?:token|access_token|secret|key|sig|signature|ticket|password)=)[^&\s"'<>]+`)
+	reDSNSecret   = regexp.MustCompile(`(?i)(postgres(?:ql)?://[^:@/\s]+:)([^@/\s]+)(@)`)
 )
 
-// Config configures the ext-matrix-extractor sidecar plugin.
+// Config configures the ext-matrix-extractor L2 app plugin.
 type Config struct {
 	Slug              string
 	Version           string
-	Transport         string // "reverse_ws" | "unix_socket" | "streamable_http"
+	Transport         string // "unix_socket" | "reverse_ws" | "streamable_http"
 	Endpoint          string
 	SocketPath        string
 	Token             string
+	DatabaseURL       string
 	HeartbeatInterval time.Duration
 	MaxWorkers        int
 	MaxDocuments      int
 	MaxTasks          int
 	OutlierZThreshold float64
+	Store             MatrixStorage
 	Now               func() time.Time
+	Dialer            func(ctx context.Context) (wireclient.Transport, error)
 }
 
-// Plugin serves the batch document matrix extractor over FDBase ext/wire v2.
+// Plugin serves the batch document matrix extractor tools, REST API, and embedded Tone UI SPA over FDBase ext/wire v2.
 type Plugin struct {
 	cfg      Config
 	manifest *extsdk.ManifestV2
 	client   *wireclient.Client
 	engine   *ExtractionEngine
-	store    *MatrixStore
+	store    MatrixStorage
 	now      func() time.Time
 }
 
 // NewPlugin validates the embedded manifest and creates a configured matrix extractor plugin.
+// When Store is nil and DatabaseURL is empty, it falls back automatically to an in-memory store.
 func NewPlugin(cfg Config) (*Plugin, error) {
 	m, err := extsdk.ParseManifestV2(embeddedManifest)
 	if err != nil {
@@ -69,7 +74,10 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		cfg.Version = m.Version
 	}
 	if strings.TrimSpace(cfg.Transport) == "" {
-		cfg.Transport = string(extsdk.TransportReverseWS)
+		cfg.Transport = string(m.Runtime.Transport)
+		if cfg.Transport == "" {
+			cfg.Transport = string(extsdk.TransportUnixSocket)
+		}
 	}
 	if cfg.HeartbeatInterval == 0 {
 		cfg.HeartbeatInterval = 15 * time.Second
@@ -93,23 +101,42 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 	mCopy := *m
 	mCopy.Slug = cfg.Slug
 	mCopy.Version = cfg.Version
-	if cfg.Endpoint != "" {
-		mCopy.Runtime.Endpoint = cfg.Endpoint
-	}
 	switch cfg.Transport {
 	case string(extsdk.TransportUnixSocket):
 		mCopy.Runtime.Transport = extsdk.TransportUnixSocket
+		mCopy.Runtime.Endpoint = ""
 	case string(extsdk.TransportStreamableHTTP):
 		mCopy.Runtime.Transport = extsdk.TransportStreamableHTTP
+		if cfg.Endpoint != "" {
+			mCopy.Runtime.Endpoint = cfg.Endpoint
+		}
 	default:
 		mCopy.Runtime.Transport = extsdk.TransportReverseWS
+		if cfg.Endpoint != "" {
+			mCopy.Runtime.Endpoint = cfg.Endpoint
+		}
+	}
+
+	store := cfg.Store
+	if store == nil {
+		if dsn := strings.TrimSpace(cfg.DatabaseURL); dsn != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			pgStore, pgErr := NewPGStore(ctx, dsn, cfg.Now)
+			cancel()
+			if pgErr != nil {
+				return nil, fmt.Errorf("init pg17 store: %s", scrubSecrets(pgErr.Error(), dsn, cfg.Token))
+			}
+			store = pgStore
+		} else {
+			store = NewMatrixStore(cfg.MaxTasks, cfg.Now)
+		}
 	}
 
 	p := &Plugin{
 		cfg:      cfg,
 		manifest: &mCopy,
 		engine:   NewExtractionEngine(cfg.MaxWorkers, cfg.MaxDocuments, cfg.Now),
-		store:    NewMatrixStore(cfg.MaxTasks, cfg.Now),
+		store:    store,
 		now:      cfg.Now,
 	}
 
@@ -124,18 +151,22 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			"cap.document.matrix/v1",
+			"http.assets",
+			wireclient.MethodPluginHealth,
+			wireclient.MethodRPCCancel,
+			wireclient.MethodHTTPInvoke,
 			wireclient.MethodToolList,
 			wireclient.MethodToolInvoke,
-			wireclient.MethodHTTPInvoke,
-			wireclient.MethodPluginHealth,
 		},
+		Reconnect: cfg.Dialer == nil,
+		Dialer:    p.wrapDialer(cfg),
 	})
 
 	p.client.HandleHealth(func(_ context.Context) extsdk.HealthStatus {
 		return extsdk.HealthStatus{
 			Healthy:   true,
 			State:     "ready",
-			Message:   fmt.Sprintf("ext-matrix-extractor ready (%d matrix task(s) stored)", p.store.Count()),
+			Message:   fmt.Sprintf("ext-matrix-extractor ready (%s, %d matrix task(s) stored)", p.store.StorageMode(), p.store.Count()),
 			CheckedAt: p.now().UTC(),
 		}
 	}).HandleTools(MatrixToolSpecs(cfg.Slug), p.executeTool).
@@ -327,8 +358,12 @@ func (p *Plugin) Run(ctx context.Context) error {
 	return err
 }
 
-// Close releases resources held by the plugin.
-func (p *Plugin) Close() {}
+// Close releases storage and connection resources held by the plugin.
+func (p *Plugin) Close() {
+	if p != nil && p.store != nil {
+		p.store.Close()
+	}
+}
 
 // Ready returns a channel closed once plugin.register succeeds.
 func (p *Plugin) Ready() <-chan struct{} { return p.client.Ready() }
@@ -346,11 +381,11 @@ func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 	case ToolMatrixCreateAndExtract:
 		var in CreateAndExtractInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 		}
 		task, err := p.CreateAndExtract(ctx, in)
 		if err != nil {
-			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 		}
 		raw, _ := json.Marshal(task)
 		summary := fmt.Sprintf("Extracted matrix %s: %d document(s), %d column(s), %d/%d cells matched.",
@@ -362,11 +397,11 @@ func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 			MatrixID string `json:"matrix_id"`
 		}
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 		}
 		task, err := p.GetMatrix(in.MatrixID)
 		if err != nil {
-			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 		}
 		raw, _ := json.Marshal(task)
 		summary := fmt.Sprintf("Matrix %s (%s): %d document(s), %d column(s).",
@@ -376,11 +411,11 @@ func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 	case ToolMatrixCompareAndAudit:
 		var in CompareAndAuditInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 		}
 		report, err := p.CompareAndAuditMatrix(in)
 		if err != nil {
-			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 		}
 		raw, _ := json.Marshal(report)
 		summary := fmt.Sprintf("Audited matrix %s: %d finding(s) (%d high, %d medium, %d low), %d outlier(s), %d inconsistent column(s).",
@@ -391,11 +426,11 @@ func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 	case ToolMatrixUpdateCell:
 		var in UpdateCellInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 		}
 		cell, err := p.UpdateMatrixCell(in)
 		if err != nil {
-			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 		}
 		raw, _ := json.Marshal(cell)
 		summary := fmt.Sprintf("Updated cell (%s, %s) in matrix %s to %q.", in.DocID, in.ColumnKey, in.MatrixID, cell.Value)
@@ -404,11 +439,11 @@ func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 	case ToolMatrixExport:
 		var in ExportInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
-			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token)}
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 		}
 		res, err := p.ExportMatrixTask(in)
 		if err != nil {
-			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token), IsError: true}, nil
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 		}
 		raw, _ := json.Marshal(res)
 		summary := fmt.Sprintf("Exported matrix %s as %s (%s, %d bytes).", res.MatrixID, res.Format, res.Filename, res.SizeBytes)
@@ -449,7 +484,9 @@ func (p *Plugin) CreateAndExtract(ctx context.Context, in CreateAndExtractInput)
 		}
 	}
 
-	p.store.Put(task)
+	if err := p.store.Put(task); err != nil {
+		return nil, fmt.Errorf("persist matrix task: %w", err)
+	}
 	return task.Clone(), nil
 }
 
@@ -507,23 +544,51 @@ func (p *Plugin) ExportMatrixTask(in ExportInput) (*ExportResult, error) {
 	return ExportMatrix(task, in)
 }
 
-func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
-	cleanPath := "/" + strings.Trim(strings.TrimSpace(req.Path), "/")
-	if cleanPath == "/" {
-		cleanPath = "/healthz"
-	}
+func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 	if method == "" {
 		method = http.MethodGet
 	}
+	rawPath := strings.TrimSpace(req.Path)
+	if rawPath == "" {
+		rawPath = "/"
+	}
+
+	// 1. Static embedded Tone UI SPA served at /apps/ext-matrix-extractor/*
+	if rawPath == "/apps/ext-matrix-extractor" || strings.HasPrefix(rawPath, "/apps/ext-matrix-extractor/") {
+		if method != http.MethodGet && method != http.MethodHead {
+			return wireclient.JSONResponse(http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}), nil
+		}
+		data, ct, ok := ReadEmbeddedWebAsset(rawPath)
+		if !ok {
+			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "asset not found"}), nil
+		}
+		cc := "public, max-age=300"
+		if strings.HasPrefix(ct, "text/html") {
+			cc = "no-cache"
+		}
+		if strings.HasPrefix(ct, "text/") || ct == "image/svg+xml" || ct == "application/json" {
+			return transparentTextResponse(http.StatusOK, ct, string(data), map[string]string{"Cache-Control": cc}), nil
+		}
+		return transparentBytesResponse(http.StatusOK, ct, data, map[string]string{"Cache-Control": cc}), nil
+	}
+
+	// 2. Strip host route prefix `/api/v1/ext/routes/ext-matrix-extractor` before dispatching API routes.
+	stripped := strings.TrimPrefix(rawPath, "/api/v1/ext/routes/ext-matrix-extractor")
+	cleanPath := "/" + strings.Trim(strings.TrimSpace(stripped), "/")
+	if cleanPath == "/" {
+		cleanPath = "/healthz"
+	}
 
 	if cleanPath == "/healthz" && method == http.MethodGet {
 		return wireclient.JSONResponse(http.StatusOK, map[string]any{
-			"healthy":    true,
-			"state":      "ready",
-			"slug":       p.cfg.Slug,
-			"version":    p.cfg.Version,
-			"task_count": p.store.Count(),
+			"healthy":      true,
+			"state":        "ready",
+			"slug":         p.cfg.Slug,
+			"version":      p.cfg.Version,
+			"schema":       AppMatrixSchemaName,
+			"storage_mode": p.store.StorageMode(),
+			"task_count":   p.store.Count(),
 		}), nil
 	}
 
@@ -531,6 +596,18 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		return wireclient.JSONResponse(http.StatusOK, map[string]any{
 			"matrices": p.store.List(),
 		}), nil
+	}
+
+	if cleanPath == "/matrices" && method == http.MethodPost {
+		var in CreateAndExtractInput
+		if err := json.Unmarshal(req.Body, &in); err != nil {
+			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid matrix extraction request body"}), nil
+		}
+		task, err := p.CreateAndExtract(ctx, in)
+		if err != nil {
+			return httpErrorResponse(err), nil
+		}
+		return wireclient.JSONResponse(http.StatusCreated, task), nil
 	}
 
 	if strings.HasPrefix(cleanPath, "/matrices/") {
@@ -548,6 +625,20 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 				return httpErrorResponse(err), nil
 			}
 			return wireclient.JSONResponse(http.StatusOK, task), nil
+		}
+
+		// PATCH /matrices/{id}/cells
+		if len(parts) == 2 && parts[1] == "cells" && method == http.MethodPatch {
+			var in UpdateCellInput
+			if err := json.Unmarshal(req.Body, &in); err != nil {
+				return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid cell update request body"}), nil
+			}
+			in.MatrixID = matrixID
+			cell, err := p.UpdateMatrixCell(in)
+			if err != nil {
+				return httpErrorResponse(err), nil
+			}
+			return wireclient.JSONResponse(http.StatusOK, cell), nil
 		}
 
 		// GET/POST /matrices/{id}/audit
@@ -636,6 +727,7 @@ func scrubSecrets(msg string, secrets ...string) string {
 			out = strings.ReplaceAll(out, s, "[REDACTED]")
 		}
 	}
+	out = reDSNSecret.ReplaceAllString(out, "${1}[REDACTED]${3}")
 	out = reAuthSecret.ReplaceAllString(out, "${1}${2} [REDACTED]")
 	out = reQuerySecret.ReplaceAllString(out, "${1}[REDACTED]")
 	return out

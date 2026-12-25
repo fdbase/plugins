@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>公司审批流 · FDBase</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="af-shell">
+    <header class="af-header">
+      <div class="af-header-left">
+        <h1 class="af-title">公司审批流</h1>
+        <span class="af-subtitle">按金额与毛利自动分流 · 禁自批防篡改</span>
+      </div>
+      <nav class="af-tabs" role="tablist" aria-label="审批工作台视图">
+        <button class="af-tab is-active" role="tab" data-view="inbox" aria-selected="true">待我审批</button>
+        <button class="af-tab" role="tab" data-view="all" aria-selected="false">我发起的与全部</button>
+        <button class="af-tab" role="tab" data-view="templates" aria-selected="false">审批流程模板</button>
+      </nav>
+      <div class="af-header-right">
+        <button id="btn-verify-audit" class="af-btn" type="button">核验审计链</button>
+        <button id="btn-refresh" class="af-btn" type="button">刷新</button>
+        <button id="btn-new-request" class="af-btn af-btn-primary" type="button">发起审批</button>
+      </div>
+    </header>
+
+    <div id="status-banner" class="af-banner is-hidden" role="status" aria-live="polite"></div>
+
+    <main id="view-root" class="af-main" tabindex="-1"></main>
+
+    <!-- L0 <= 4 fields New Approval Request Modal (Progressive Disclosure) -->
+    <dialog id="modal-new-request" class="af-dialog" aria-labelledby="modal-new-request-title">
+      <form id="form-new-request" method="dialog" class="af-form">
+        <div class="af-dialog-head">
+          <h2 id="modal-new-request-title">发起审批</h2>
+          <button type="button" class="af-icon-btn" data-close-dialog="modal-new-request" aria-label="关闭">×</button>
+        </div>
+        <p class="af-muted">提交后将根据金额、毛利率与部门自动匹配审批节点，并写入防篡改留痕账本。</p>
+        <div class="approval-l0-fields">
+          <label class="af-field">
+            <span>审批类型</span>
+            <select id="submit-template-select" name="template_id" required></select>
+          </label>
+          <label class="af-field">
+            <span>审批标题</span>
+            <input name="title" type="text" required placeholder="例如：华东大客户年度折扣报价特批" autocomplete="off">
+          </label>
+          <label class="af-field">
+            <span>涉及金额（元）</span>
+            <input name="amount_yuan" type="text" inputmode="decimal" value="0" placeholder="例如：128000.00" autocomplete="off">
+          </label>
+          <label class="af-field">
+            <span>申请说明</span>
+            <textarea name="summary" rows="3" placeholder="简述业务背景、申请理由或交付说明"></textarea>
+          </label>
+        </div>
+        <details class="l2-disclosure">
+          <summary>更多设置（毛利率、部门、附件、紧急度）</summary>
+          <div class="af-l2-body">
+            <div class="af-field-row">
+              <label class="af-field">
+                <span>预估毛利率（%）</span>
+                <input name="margin_percent" type="text" inputmode="decimal" placeholder="例如：12.5">
+              </label>
+              <label class="af-field">
+                <span>币种</span>
+                <select name="currency">
+                  <option value="CNY" selected>人民币 (CNY)</option>
+                  <option value="USD">美元 (USD)</option>
+                  <option value="EUR">欧元 (EUR)</option>
+                  <option value="HKD">港币 (HKD)</option>
+                </select>
+              </label>
+            </div>
+            <div class="af-field-row">
+              <label class="af-field">
+                <span>所属部门</span>
+                <input name="department" type="text" placeholder="例如：华东销售部">
+              </label>
+              <label class="af-field">
+                <span>紧急程度</span>
+                <select name="urgency">
+                  <option value="normal" selected>普通</option>
+                  <option value="high">紧急</option>
+                  <option value="urgent">特急</option>
+                </select>
+              </label>
+            </div>
+            <label class="af-field">
+              <span>附件或关联单号（逗号分隔）</span>
+              <input name="attachments" type="text" placeholder="例如：报价单-QT20261201.pdf, 客户比价单.xlsx">
+            </label>
+          </div>
+        </details>
+        <div class="af-dialog-foot">
+          <button type="button" class="af-btn" data-close-dialog="modal-new-request">取消</button>
+          <button type="submit" class="af-btn af-btn-primary">提交审批</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Decision Modal (Approve / Reject / Return / Delegate / Cancel) -->
+    <dialog id="modal-decision" class="af-dialog" aria-labelledby="modal-decision-title">
+      <form id="form-decision" method="dialog" class="af-form">
+        <div class="af-dialog-head">
+          <h2 id="modal-decision-title">处理审批</h2>
+          <button type="button" class="af-icon-btn" data-close-dialog="modal-decision" aria-label="关闭">×</button>
+        </div>
+        <input type="hidden" name="request_id" value="">
+        <input type="hidden" name="action" value="">
+        <p id="decision-target-label" class="af-muted"></p>
+        <label id="decision-delegate-wrap" class="af-field is-hidden">
+          <span>转交给（审批人账号）</span>
+          <input name="delegate_to" type="text" placeholder="输入接手审批的同事账号，例如：finance_deputy" autocomplete="off">
+        </label>
+        <label class="af-field">
+          <span id="decision-comment-label">审批意见</span>
+          <textarea name="comment" rows="3" placeholder="填写审批说明、驳回原因或修改建议"></textarea>
+        </label>
+        <div class="af-dialog-foot">
+          <button type="button" class="af-btn" data-close-dialog="modal-decision">取消</button>
+          <button id="btn-decision-submit" type="submit" class="af-btn af-btn-primary">确认提交</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Resubmit Returned Request Modal -->
+    <dialog id="modal-resubmit" class="af-dialog" aria-labelledby="modal-resubmit-title">
+      <form id="form-resubmit" method="dialog" class="af-form">
+        <div class="af-dialog-head">
+          <h2 id="modal-resubmit-title">修改后重新提交</h2>
+          <button type="button" class="af-icon-btn" data-close-dialog="modal-resubmit" aria-label="关闭">×</button>
+        </div>
+        <input type="hidden" name="request_id" value="">
+        <label class="af-field">
+          <span>审批标题</span>
+          <input name="title" type="text" required>
+        </label>
+        <div class="af-field-row">
+          <label class="af-field">
+            <span>调整后金额（元）</span>
+            <input name="amount_yuan" type="text" inputmode="decimal" required>
+          </label>
+          <label class="af-field">
+            <span>调整后毛利率（%）</span>
+            <input name="margin_percent" type="text" inputmode="decimal" placeholder="选填">
+          </label>
+        </div>
+        <label class="af-field">
+          <span>补充说明</span>
+          <textarea name="summary" rows="3"></textarea>
+        </label>
+        <div class="af-dialog-foot">
+          <button type="button" class="af-btn" data-close-dialog="modal-resubmit">取消</button>
+          <button type="submit" class="af-btn af-btn-primary">重新发起审批</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- New / Edit Template Modal -->
+    <dialog id="modal-template" class="af-dialog af-dialog-lg" aria-labelledby="modal-template-title">
+      <form id="form-template" method="dialog" class="af-form">
+        <div class="af-dialog-head">
+          <h2 id="modal-template-title">新建审批流程模板</h2>
+          <button type="button" class="af-icon-btn" data-close-dialog="modal-template" aria-label="关闭">×</button>
+        </div>
+        <div class="af-field-row">
+          <label class="af-field">
+            <span>模板名称</span>
+            <input name="name" type="text" required placeholder="例如：高危数据导出审批">
+          </label>
+          <label class="af-field">
+            <span>模板编号</span>
+            <input name="code" type="text" required placeholder="例如：high_risk_export">
+          </label>
+        </div>
+        <div class="af-field-row">
+          <label class="af-field">
+            <span>适用分类</span>
+            <select name="category">
+              <option value="discount">价格与折扣特批</option>
+              <option value="procurement">采购付款</option>
+              <option value="contract">合同用印</option>
+              <option value="expense">费用报销</option>
+              <option value="leave">请假与人事</option>
+              <option value="high_risk">高危操作审批</option>
+              <option value="general" selected>通用审批</option>
+            </select>
+          </label>
+          <label class="af-field">
+            <span>首级审批人（逗号分隔）</span>
+            <input name="stage1_approvers" type="text" required placeholder="例如：dept_lead">
+          </label>
+        </div>
+        <div class="af-field-row">
+          <label class="af-field">
+            <span>首级审批方式</span>
+            <select name="stage1_mode">
+              <option value="serial" selected>逐级审批</option>
+              <option value="all">全员会签</option>
+              <option value="any">任一或签</option>
+            </select>
+          </label>
+          <label class="af-field">
+            <span>处理时限（小时）</span>
+            <input name="stage1_sla" type="number" min="1" max="720" value="24">
+          </label>
+        </div>
+        <div class="af-field-row">
+          <label class="af-field">
+            <span>大额加签门槛（元，留空则不设）</span>
+            <input name="stage2_threshold_yuan" type="text" inputmode="decimal" placeholder="例如：50000">
+          </label>
+          <label class="af-field">
+            <span>加签审批人（逗号分隔）</span>
+            <input name="stage2_approvers" type="text" placeholder="例如：finance_mgr, ceo">
+          </label>
+        </div>
+        <label class="af-field">
+          <span>流程说明</span>
+          <input name="description" type="text" placeholder="简述该审批模板的适用范围与风控规则">
+        </label>
+        <div class="af-dialog-foot">
+          <button type="button" class="af-btn" data-close-dialog="modal-template">取消</button>
+          <button type="submit" class="af-btn af-btn-primary">保存模板</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- SLA & Audit Chain Integrity Modal -->
+    <dialog id="modal-audit" class="af-dialog af-dialog-lg" aria-labelledby="modal-audit-title">
+      <div class="af-form">
+        <div class="af-dialog-head">
+          <h2 id="modal-audit-title">超时预警与防篡改审计链校验</h2>
+          <button type="button" class="af-icon-btn" data-close-dialog="modal-audit" aria-label="关闭">×</button>
+        </div>
+        <div id="audit-modal-body" class="af-stack"></div>
+        <div class="af-dialog-foot">
+          <button id="btn-auto-remind-overdue" type="button" class="af-btn">一键催办全部超时单</button>
+          <button type="button" class="af-btn af-btn-primary" data-close-dialog="modal-audit">完成</button>
+        </div>
+      </div>
+    </dialog>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

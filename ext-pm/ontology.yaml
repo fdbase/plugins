@@ -100,10 +100,10 @@ objectTypes:
       - { key: budget_cents, displayName: { en: Approved Budget (Cents), zh-CN: 核定预算 }, type: currency, sensitivity: confidential }
       - { key: actual_cost_cents, displayName: { en: Actual Cost (Cents), zh-CN: 已发生成本 }, type: currency, sensitivity: confidential }
     policies:
-      rowFilter: "object.visibility == 'space' or principal.role == 'admin' or object.owner_id == principal.user_id or object.id in principal.attrs.board_ids"
+      rowFilter: "object.visibility == 'space' or principal.role in ['owner', 'admin'] or object.owner_id == principal.user_id or object.id in principal.attrs.board_ids"
       propertyMasks:
-        - { property: budget_cents, allowWhen: "principal.role == 'admin' or principal.attrs.department in ['finance', 'pmo']", maskValue: null }
-        - { property: actual_cost_cents, allowWhen: "principal.role == 'admin' or principal.attrs.department in ['finance', 'pmo']", maskValue: null }
+        - { property: budget_cents, allowWhen: "principal.role in ['owner', 'admin'] or principal.attrs.department in ['finance', 'pmo']", maskValue: null }
+        - { property: actual_cost_cents, allowWhen: "principal.role in ['owner', 'admin'] or principal.attrs.department in ['finance', 'pmo']", maskValue: null }
 
   - id: pm_cycle
     displayName:
@@ -135,7 +135,7 @@ objectTypes:
       - { key: end_date, displayName: { en: End Date, zh-CN: 结束日期 }, type: date, required: true }
       - { key: progress_pct, displayName: { en: Progress %, zh-CN: 完成率 }, type: percent, default: 0 }
     policies:
-      rowFilter: "principal.role == 'admin' or object.board_id in principal.attrs.board_ids"
+      rowFilter: "principal.role in ['owner', 'admin'] or object.board_id in principal.attrs.board_ids"
 
   - id: pm_milestone
     displayName:
@@ -173,7 +173,7 @@ objectTypes:
       - { key: owner_id, displayName: { en: Owner, zh-CN: 负责人 }, type: text }
       - { key: progress_pct, displayName: { en: Progress %, zh-CN: 完成度 }, type: percent, default: 0 }
     policies:
-      rowFilter: "principal.role == 'admin' or object.board_id in principal.attrs.board_ids"
+      rowFilter: "principal.role in ['owner', 'admin'] or object.board_id in principal.attrs.board_ids"
 
   - id: pm_work_item
     displayName:
@@ -223,11 +223,11 @@ objectTypes:
       - { key: source_etag, displayName: { en: Source ETag, zh-CN: 乐观锁版本 }, type: text }
       - { key: context_project_uri, displayName: { en: Context Project URI, zh-CN: 关联项目上下文 }, type: uri }
     policies:
-      rowFilter: "principal.role == 'admin' or object.assignee_id == principal.user_id or object.board_id in principal.attrs.board_ids"
+      rowFilter: "principal.role in ['owner', 'admin'] or object.assignee_id == principal.user_id or object.board_id in principal.attrs.board_ids"
       propertyMasks:
-        - { property: hourly_cost_cents, allowWhen: "principal.role == 'admin' or principal.attrs.department in ['finance', 'pmo']", maskValue: null }
-        - { property: cost_cents, allowWhen: "principal.role == 'admin' or principal.attrs.department in ['finance', 'pmo']", maskValue: null }
-        - { property: internal_risk_note, allowWhen: "principal.role == 'admin' or principal.attrs.clearance in ['manager', 'pmo']", maskValue: null }
+        - { property: hourly_cost_cents, allowWhen: "principal.role in ['owner', 'admin'] or principal.attrs.department in ['finance', 'pmo']", maskValue: null }
+        - { property: cost_cents, allowWhen: "principal.role in ['owner', 'admin'] or principal.attrs.department in ['finance', 'pmo']", maskValue: null }
+        - { property: internal_risk_note, allowWhen: "principal.role in ['owner', 'admin'] or principal.attrs.clearance in ['manager', 'pmo']", maskValue: null }
 
   - id: pm_comment
     displayName:
@@ -247,7 +247,7 @@ objectTypes:
       - { key: body_md, displayName: { en: Body, zh-CN: 评论正文 }, type: text, required: true }
       - { key: source_comment_id, displayName: { en: External Comment ID, zh-CN: 外源评论主键 }, type: text }
     policies:
-      rowFilter: "principal.role == 'admin' or object.board_id in principal.attrs.board_ids"
+      rowFilter: "principal.role in ['owner', 'admin'] or object.board_id in principal.attrs.board_ids"
 
   - id: pm_intake_item
     displayName:
@@ -269,7 +269,7 @@ objectTypes:
       - { key: confidence, displayName: { en: Confidence, zh-CN: 置信度 }, type: number }
       - { key: target_item_id, displayName: { en: Target Work Item ID, zh-CN: 关联转正任务 }, type: text }
     policies:
-      rowFilter: "principal.role == 'admin' or object.board_id in principal.attrs.board_ids"
+      rowFilter: "principal.role in ['owner', 'admin'] or object.board_id in principal.attrs.board_ids"
 
 linkTypes:
   - { id: board_cycles, displayName: { en: Board Cycles, zh-CN: 项目迭代 }, from: pm_board, to: pm_cycle, cardinality: one_to_many, join: { fromProperty: id, toProperty: board_id } }

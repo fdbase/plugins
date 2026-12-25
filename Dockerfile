@@ -175,6 +175,26 @@ COPY --from=builder-ext-conn-m365 /out/fdbase-plugin /usr/local/bin/fdbase-plugi
 USER 10002:10002
 ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
 
+FROM builder-base AS builder-ext-conn-feishu-bitable
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.10.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-conn-feishu-bitable && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-conn-feishu-bitable
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-conn-feishu-bitable sidecar plugin (UID 10002)"
+COPY --from=builder-ext-conn-feishu-bitable /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-conn-feishu-bitable /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
 # ==============================================================================
 # Dedicated multi-arch targets for Project Management & External PM Connectors
 # ==============================================================================
@@ -380,6 +400,110 @@ LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
       org.opencontainers.image.description="FDBase official ext-ceo-cockpit sidecar plugin (UID 10002)"
 COPY --from=builder-ext-ceo-cockpit /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder-ext-ceo-cockpit /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+# ==============================================================================
+# Dedicated multi-arch targets for Wave-2 Business & Governance L2 App plugins
+# ==============================================================================
+
+FROM builder-base AS builder-ext-scenario-sandbox
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.10.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-scenario-sandbox && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-scenario-sandbox
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-scenario-sandbox sidecar plugin (UID 10002)"
+COPY --from=builder-ext-scenario-sandbox /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-scenario-sandbox /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-approval-flow
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.10.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-approval-flow && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-approval-flow
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-approval-flow sidecar plugin (UID 10002)"
+COPY --from=builder-ext-approval-flow /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-approval-flow /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-ai-exam-bench
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.10.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-ai-exam-bench && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-ai-exam-bench
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-ai-exam-bench sidecar plugin (UID 10002)"
+COPY --from=builder-ext-ai-exam-bench /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-ai-exam-bench /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-ai-ledger
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.10.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-ai-ledger && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-ai-ledger
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-ai-ledger sidecar plugin (UID 10002)"
+COPY --from=builder-ext-ai-ledger /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-ai-ledger /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-erp-sync
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.10.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-erp-sync && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-erp-sync
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-erp-sync sidecar plugin (UID 10002)"
+COPY --from=builder-ext-erp-sync /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-erp-sync /out/fdbase-plugin /usr/local/bin/fdbase-plugin
 USER 10002:10002
 ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
 

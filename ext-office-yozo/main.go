@@ -9,16 +9,16 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/fdbase/plugins/internal/wireenv"
 )
 
 // Version is injected at release build time via -ldflags "-X main.Version=...".
 var Version = "0.9.0"
 
 func main() {
+	wireFlags := wireenv.RegisterFlags(flag.CommandLine, wireenv.TransportReverseWS)
 	var (
-		transport        = flag.String("transport", "reverse_ws", "wire v2 transport: reverse_ws | unix_socket | streamable_http")
-		endpoint         = flag.String("endpoint", "ws://127.0.0.1:8080/api/v1/ext/wire/ws", "host Reverse WS or Streamable HTTP endpoint")
-		sockPath         = flag.String("socket", "", "host Unix Domain Socket path")
 		token            = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
 		dcsEndpoint      = flag.String("dcs-endpoint", os.Getenv("YOZO_DCS_ENDPOINT"), "customer-hosted Yozo DCS base URL")
 		apiKey           = flag.String("api-key", os.Getenv("YOZO_DCS_API_KEY"), "Yozo DCS API Key")
@@ -28,13 +28,14 @@ func main() {
 		heartbeat        = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
 	)
 	flag.Parse()
+	wireCfg := wireFlags.Resolve()
 
 	adapter, err := NewAdapter(Config{
 		Slug:              defaultYozoSlug,
 		Version:           Version,
-		Transport:         *transport,
-		Endpoint:          *endpoint,
-		SocketPath:        *sockPath,
+		Transport:         wireCfg.Transport,
+		Endpoint:          wireCfg.Endpoint,
+		SocketPath:        wireCfg.SocketPath,
 		Token:             *token,
 		DCSEndpoint:       *dcsEndpoint,
 		APIKey:            *apiKey,

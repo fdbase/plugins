@@ -10,16 +10,16 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/fdbase/plugins/internal/wireenv"
 )
 
 // Version is injected at release build time via -ldflags "-X main.Version=...".
 var Version = "0.9.0"
 
 func main() {
+	wireFlags := wireenv.RegisterFlags(flag.CommandLine, wireenv.TransportReverseWS)
 	var (
-		transport       = flag.String("transport", "reverse_ws", "wire v2 transport: reverse_ws | unix_socket | streamable_http")
-		endpoint        = flag.String("endpoint", "ws://127.0.0.1:8080/api/v1/ext/wire/ws", "host Reverse WS or Streamable HTTP endpoint")
-		sockPath        = flag.String("socket", "", "host Unix Domain Socket path")
 		token           = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
 		callbackAddr    = flag.String("callback-addr", ":8091", "HTTP listen address for WPS v3 /v3/3rd/* callbacks and /healthz")
 		wpsEndpoint     = flag.String("wps-endpoint", os.Getenv("WPS_ENDPOINT"), "customer-hosted WPS WebOffice base URL")
@@ -31,13 +31,14 @@ func main() {
 		heartbeat       = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
 	)
 	flag.Parse()
+	wireCfg := wireFlags.Resolve()
 
 	adapter, err := NewAdapter(Config{
 		Slug:              defaultWPSSlug,
 		Version:           Version,
-		Transport:         *transport,
-		Endpoint:          *endpoint,
-		SocketPath:        *sockPath,
+		Transport:         wireCfg.Transport,
+		Endpoint:          wireCfg.Endpoint,
+		SocketPath:        wireCfg.SocketPath,
 		Token:             *token,
 		WPSEndpoint:       *wpsEndpoint,
 		AppID:             *appID,

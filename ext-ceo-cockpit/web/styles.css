@@ -1,0 +1,592 @@
+/* FDBase ext-ceo-cockpit UI — Tone UI v1.3 strict tokens: zero hex literals, explicit transitions only, >= 12px text */
+:root {
+  color-scheme: light dark;
+  --ck-bg: var(--tone-bg, rgb(250, 250, 250));
+  --ck-surface: var(--tone-bg-surface, rgb(255, 255, 255));
+  --ck-subtle: var(--tone-bg-subtle, rgb(244, 244, 245));
+  --ck-hover: var(--tone-bg-hover, rgb(238, 238, 240));
+  --ck-border: var(--tone-border, rgb(228, 228, 231));
+  --ck-border-strong: var(--tone-border-strong, rgb(212, 212, 216));
+  --ck-ink: var(--tone-ink, rgb(24, 24, 27));
+  --ck-ink-sec: var(--tone-ink-secondary, rgb(82, 82, 91));
+  --ck-ink-muted: var(--tone-ink-muted, rgb(113, 113, 122));
+  --ck-primary: var(--tone-primary, rgb(24, 24, 27));
+  --ck-primary-ink: var(--tone-ink-on-primary, rgb(255, 255, 255));
+  --ck-accent: var(--tone-accent, rgb(37, 99, 235));
+  --ck-accent-soft: var(--tone-accent-soft, rgba(37, 99, 235, 0.12));
+  --ck-danger: var(--tone-danger, rgb(220, 38, 38));
+  --ck-danger-soft: rgba(220, 38, 38, 0.1);
+  --ck-danger-border: var(--tone-danger-border, rgb(248, 113, 113));
+  --ck-warning: var(--tone-warning, rgb(217, 119, 6));
+  --ck-warning-soft: rgba(217, 119, 6, 0.12);
+  --ck-warning-border: var(--tone-warning-border, rgb(251, 191, 36));
+  --ck-success: var(--tone-success, rgb(22, 163, 74));
+  --ck-success-soft: rgba(22, 163, 74, 0.12);
+  --ck-success-border: rgb(134, 239, 172);
+  --ck-radius-sm: var(--tone-radius-sm, 6px);
+  --ck-radius-md: var(--tone-radius-md, 8px);
+  --ck-radius-lg: var(--tone-radius-lg, 12px);
+}
+
+html[data-theme="dark"] {
+  --ck-bg: var(--tone-bg, rgb(18, 18, 20));
+  --ck-surface: var(--tone-bg-surface, rgb(24, 24, 27));
+  --ck-subtle: var(--tone-bg-subtle, rgb(34, 34, 38));
+  --ck-hover: var(--tone-bg-hover, rgb(44, 44, 50));
+  --ck-border: var(--tone-border, rgb(48, 48, 54));
+  --ck-border-strong: var(--tone-border-strong, rgb(68, 68, 76));
+  --ck-ink: var(--tone-ink, rgb(244, 244, 245));
+  --ck-ink-sec: var(--tone-ink-secondary, rgb(180, 180, 188));
+  --ck-ink-muted: var(--tone-ink-muted, rgb(148, 148, 158));
+  --ck-primary: var(--tone-primary, rgb(244, 244, 245));
+  --ck-primary-ink: var(--tone-ink-on-primary, rgb(24, 24, 27));
+  --ck-success-border: rgb(34, 197, 94);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Noto Sans SC", sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  background-color: var(--ck-bg);
+  color: var(--ck-ink);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
+
+.ck-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.ck-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  background-color: var(--ck-surface);
+  border-bottom: 1px solid var(--ck-border);
+}
+
+.ck-header-left,
+.ck-header-right,
+.ck-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ck-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.ck-select,
+.ck-input,
+.ck-textarea {
+  font-size: 13px;
+  padding: 6px 10px;
+  border-radius: var(--ck-radius-sm);
+  border: 1px solid var(--ck-border-strong);
+  background-color: var(--ck-surface);
+  color: var(--ck-ink);
+  font-family: inherit;
+}
+
+.ck-tab {
+  font-size: 13px;
+  font-weight: 500;
+  padding: 6px 12px;
+  border-radius: var(--ck-radius-sm);
+  border: 1px solid transparent;
+  background-color: transparent;
+  color: var(--ck-ink-sec);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.ck-tab:hover {
+  background-color: var(--ck-hover);
+  color: var(--ck-ink);
+}
+
+.ck-tab.is-active {
+  background-color: var(--ck-subtle);
+  color: var(--ck-ink);
+  border-color: var(--ck-border);
+}
+
+.ck-btn {
+  font-size: 13px;
+  font-weight: 500;
+  padding: 6px 12px;
+  border-radius: var(--ck-radius-sm);
+  border: 1px solid var(--ck-border-strong);
+  background-color: var(--ck-surface);
+  color: var(--ck-ink);
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+}
+
+.ck-btn:hover {
+  background-color: var(--ck-hover);
+}
+
+.ck-btn-primary {
+  background-color: var(--ck-primary);
+  color: var(--ck-primary-ink);
+  border-color: var(--ck-primary);
+}
+
+.ck-btn-primary:hover {
+  opacity: 0.92;
+  background-color: var(--ck-primary);
+}
+
+.ck-btn-sm {
+  font-size: 12px;
+  padding: 4px 10px;
+}
+
+.ck-banner {
+  margin: 12px 20px 0;
+  padding: 10px 14px;
+  font-size: 13px;
+  border-radius: var(--ck-radius-md);
+  border: 1px solid var(--ck-border);
+  background-color: var(--ck-surface);
+}
+
+.ck-banner.is-error {
+  border-color: var(--ck-danger-border);
+  color: var(--ck-danger);
+}
+
+.ck-banner.is-hidden {
+  display: none;
+}
+
+.ck-main {
+  flex: 1;
+  padding: 16px 20px 32px;
+  max-width: 1360px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.ck-hero {
+  padding: 16px 18px;
+  border-radius: var(--ck-radius-lg);
+  border: 1px solid var(--ck-border);
+  background-color: var(--ck-surface);
+  margin-bottom: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ck-hero.is-red {
+  border-color: var(--ck-danger-border);
+  background-color: var(--ck-danger-soft);
+}
+
+.ck-hero.is-yellow {
+  border-color: var(--ck-warning-border);
+  background-color: var(--ck-warning-soft);
+}
+
+.ck-hero.is-green {
+  border-color: var(--ck-success-border);
+  background-color: var(--ck-success-soft);
+}
+
+.ck-hero-title {
+  font-size: 16px;
+  font-weight: 600;
+  margin: 0 0 4px;
+}
+
+.ck-hero-sub {
+  font-size: 13px;
+  color: var(--ck-ink-sec);
+  margin: 0;
+}
+
+.ck-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.ck-kpi {
+  padding: 14px 16px;
+  border-radius: var(--ck-radius-lg);
+  border: 1px solid var(--ck-border);
+  background-color: var(--ck-surface);
+}
+
+.ck-kpi.is-red {
+  border-color: var(--ck-danger-border);
+}
+
+.ck-kpi.is-yellow {
+  border-color: var(--ck-warning-border);
+}
+
+.ck-kpi-label {
+  font-size: 12px;
+  color: var(--ck-ink-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ck-kpi-val {
+  font-size: 22px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  margin: 6px 0 4px;
+}
+
+.ck-kpi-sub {
+  font-size: 12px;
+  color: var(--ck-ink-sec);
+}
+
+.ck-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 14px;
+  margin-bottom: 16px;
+}
+
+.ck-card {
+  padding: 16px;
+  border-radius: var(--ck-radius-lg);
+  border: 1px solid var(--ck-border);
+  background-color: var(--ck-surface);
+  margin-bottom: 14px;
+}
+
+.ck-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.ck-card-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.ck-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  font-size: 12px;
+  border-radius: var(--ck-radius-sm);
+  border: 1px solid var(--ck-border);
+  background-color: var(--ck-subtle);
+  color: var(--ck-ink-sec);
+  white-space: nowrap;
+}
+
+.ck-badge-red {
+  border-color: var(--ck-danger-border);
+  background-color: var(--ck-danger-soft);
+  color: var(--ck-danger);
+}
+
+.ck-badge-yellow {
+  border-color: var(--ck-warning-border);
+  background-color: var(--ck-warning-soft);
+  color: var(--ck-warning);
+}
+
+.ck-badge-green {
+  border-color: var(--ck-success-border);
+  background-color: var(--ck-success-soft);
+  color: var(--ck-success);
+}
+
+.ck-action-list {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ck-bar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ck-bar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ck-bar-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.ck-bar-track {
+  height: 10px;
+  border-radius: 999px;
+  background-color: var(--ck-subtle);
+  overflow: hidden;
+}
+
+.ck-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background-color: var(--ck-accent);
+  transition: width 220ms ease;
+}
+
+.ck-bar-fill.is-red {
+  background-color: var(--ck-danger);
+}
+
+.ck-bar-fill.is-yellow {
+  background-color: var(--ck-warning);
+}
+
+.ck-bar-fill.is-green {
+  background-color: var(--ck-success);
+}
+
+.ck-table-wrap {
+  overflow-x: auto;
+}
+
+.ck-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.ck-table th,
+.ck-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--ck-border);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.ck-table th {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ck-ink-muted);
+  white-space: nowrap;
+}
+
+.ck-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ck-center {
+  text-align: center;
+}
+
+.ck-seg {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--ck-radius-md);
+  background-color: var(--ck-subtle);
+  border: 1px solid var(--ck-border);
+}
+
+.ck-seg-btn {
+  font-size: 13px;
+  padding: 5px 12px;
+  border: 0;
+  border-radius: var(--ck-radius-sm);
+  background-color: transparent;
+  color: var(--ck-ink-sec);
+  cursor: pointer;
+}
+
+.ck-seg-btn.is-active {
+  background-color: var(--ck-surface);
+  color: var(--ck-ink);
+  font-weight: 600;
+}
+
+.ck-alert-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ck-alert-item {
+  padding: 12px 14px;
+  border-radius: var(--ck-radius-md);
+  border: 1px solid var(--ck-border);
+  background-color: var(--ck-bg);
+}
+
+.ck-alert-item.is-critical {
+  border-color: var(--ck-danger-border);
+}
+
+.ck-alert-item.is-high {
+  border-color: var(--ck-warning-border);
+}
+
+.ck-alert-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.ck-muted {
+  color: var(--ck-ink-muted);
+  font-size: 13px;
+}
+
+.ck-empty {
+  padding: 36px 24px;
+  text-align: center;
+  border-radius: var(--ck-radius-lg);
+  border: 1px dashed var(--ck-border-strong);
+  background-color: var(--ck-surface);
+}
+
+.ck-empty h2 {
+  margin: 0 0 8px;
+  font-size: 18px;
+}
+
+.ck-empty-actions {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+/* Dialogs & Forms */
+.ck-dialog {
+  width: min(560px, 94vw);
+  border: 1px solid var(--ck-border-strong);
+  border-radius: var(--ck-radius-lg);
+  background-color: var(--ck-surface);
+  color: var(--ck-ink);
+  padding: 0;
+}
+
+.ck-form {
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ck-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ck-dialog-head h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.ck-icon-btn {
+  border: 0;
+  background-color: transparent;
+  color: var(--ck-ink-sec);
+  font-size: 18px;
+  cursor: pointer;
+}
+
+.ck-l0-fields,
+.ck-l2-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ck-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  flex: 1;
+}
+
+.ck-field input,
+.ck-field select,
+.ck-field textarea {
+  font-size: 14px;
+  padding: 7px 10px;
+  border-radius: var(--ck-radius-sm);
+  border: 1px solid var(--ck-border-strong);
+  background-color: var(--ck-surface);
+  color: var(--ck-ink);
+  font-family: inherit;
+}
+
+.ck-field-row {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.l2-disclosure {
+  border-top: 1px solid var(--ck-border);
+  padding-top: 10px;
+  font-size: 13px;
+}
+
+.l2-disclosure summary {
+  cursor: pointer;
+  color: var(--ck-ink-sec);
+  user-select: none;
+  margin-bottom: 8px;
+}
+
+.ck-dialog-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}

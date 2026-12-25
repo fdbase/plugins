@@ -14,6 +14,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/wireenv"
 )
 
 const internalTransparentHeader = "X-ExtPM-Wire-Body"
@@ -50,6 +51,9 @@ func NewPlugin(cfg PluginConfig) (*Plugin, error) {
 	if strings.TrimSpace(cfg.Version) == "" {
 		cfg.Version = DefaultPluginVersion
 	}
+	if strings.TrimSpace(cfg.Transport) == "" {
+		cfg.Transport = wireenv.InferTransport(cfg.Endpoint, cfg.SocketPath, wireenv.TransportReverseWS)
+	}
 	manifest, err := extsdk.ParseManifestV2(embeddedManifestJSON)
 	if err != nil {
 		return nil, fmt.Errorf("parse embedded ext-pm manifest: %w", err)
@@ -74,6 +78,9 @@ func NewPlugin(cfg PluginConfig) (*Plugin, error) {
 		Manifest:          manifest,
 		SearchProvider:    cfg.Slug,
 		ResourceProviders: []string{"ext:" + cfg.Slug, cfg.Slug},
+		Metadata: map[string]string{
+			"openapi_path": "/openapi.json",
+		},
 		Capabilities: []string{
 			wireclient.MethodPluginHealth,
 			wireclient.MethodRPCCancel,

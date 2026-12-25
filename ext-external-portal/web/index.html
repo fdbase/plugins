@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>免登录对账页 · FDBase</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="pt-shell">
+    <header class="pt-header">
+      <div class="pt-header-left">
+        <h1 class="pt-title">免登录对账页</h1>
+        <span class="pt-subtitle">自动隐藏成本底价 · 内外沟通物理隔离</span>
+      </div>
+      <nav class="pt-tabs" role="tablist" aria-label="对账工作台视图">
+        <button class="pt-tab is-active" role="tab" data-view="portals" aria-selected="true">发出的对账页</button>
+        <button class="pt-tab" role="tab" data-view="disputes" aria-selected="false">争议待处理</button>
+        <button class="pt-tab" role="tab" data-view="detail" aria-selected="false">单据详情与内部备注</button>
+      </nav>
+      <div class="pt-header-right">
+        <button id="btn-refresh" class="pt-btn" type="button">刷新</button>
+        <button id="btn-new-portal" class="pt-btn pt-btn-primary" type="button">发对账链接</button>
+      </div>
+    </header>
+
+    <div id="status-banner" class="pt-banner is-hidden" role="status" aria-live="polite"></div>
+
+    <main id="view-root" class="pt-main" tabindex="-1"></main>
+
+    <!-- L0 <= 4 fields Create Link Modal (Progressive Disclosure) -->
+    <dialog id="modal-new-portal" class="pt-dialog" aria-labelledby="modal-new-portal-title">
+      <form id="form-new-portal" method="dialog" class="pt-form">
+        <div class="pt-dialog-head">
+          <h2 id="modal-new-portal-title">发对账链接</h2>
+          <button type="button" class="pt-icon-btn" data-close-dialog="modal-new-portal" aria-label="关闭">×</button>
+        </div>
+        <p class="pt-muted">生成免登录安全对账页，成本底价与毛利等敏感信息会自动隐藏。</p>
+        <div class="portal-l0-fields">
+          <label class="pt-field">
+            <span>单据编号</span>
+            <input name="doc_no" type="text" required placeholder="例如：DZ-2026-12-001" autocomplete="off">
+          </label>
+          <label class="pt-field">
+            <span>对方公司名称</span>
+            <input name="partner_name" type="text" required placeholder="输入客户或供应商名称" autocomplete="off">
+          </label>
+          <div class="pt-field-row">
+            <label class="pt-field">
+              <span>对方身份</span>
+              <select name="partner_role">
+                <option value="customer" selected>客户</option>
+                <option value="supplier">供应商</option>
+              </select>
+            </label>
+            <label class="pt-field">
+              <span>有效期（天）</span>
+              <input name="ttl_days" type="number" min="1" max="365" value="7" required>
+            </label>
+          </div>
+        </div>
+        <details class="l2-disclosure">
+          <summary>更多设置（单据类型、金额、明细行、额外隐藏字段）</summary>
+          <div class="pt-l2-body">
+            <div class="pt-field-row">
+              <label class="pt-field">
+                <span>单据类型</span>
+                <select name="doc_type">
+                  <option value="monthly_statement" selected>月结对账单</option>
+                  <option value="quotation">报价单</option>
+                  <option value="purchase_order">采购单</option>
+                  <option value="delivery_note">发货单</option>
+                </select>
+              </label>
+              <label class="pt-field">
+                <span>发起方名称</span>
+                <input name="issuer_name" type="text" placeholder="选填：我方公司名称">
+              </label>
+            </div>
+            <label class="pt-field">
+              <span>页面展示标题</span>
+              <input name="title" type="text" placeholder="留空则默认使用单据编号">
+            </label>
+            <div class="pt-field-row">
+              <label class="pt-field">
+                <span>币种</span>
+                <select name="currency">
+                  <option value="CNY" selected>人民币 (CNY)</option>
+                  <option value="USD">美元 (USD)</option>
+                  <option value="EUR">欧元 (EUR)</option>
+                  <option value="HKD">港币 (HKD)</option>
+                </select>
+              </label>
+              <label class="pt-field">
+                <span>单据总金额</span>
+                <input name="total_amount" type="text" placeholder="例如：86500.00">
+              </label>
+            </div>
+            <label class="pt-field">
+              <span>单据明细行（每行一条：品名, 数量, 单价, 金额）</span>
+              <textarea name="line_items_text" rows="3" placeholder="精密伺服电机, 100, 865.00, 86500.00&#10;配套线束, 100, 0, 0"></textarea>
+            </label>
+            <label class="pt-field">
+              <span>额外需要隐藏的内部字段（用逗号分隔）</span>
+              <input name="extra_strip_fields" type="text" placeholder="例如：返点比例, 内部底价">
+            </label>
+          </div>
+        </details>
+        <div class="pt-dialog-foot">
+          <button type="button" class="pt-btn" data-close-dialog="modal-new-portal">取消</button>
+          <button type="submit" class="pt-btn pt-btn-primary">生成安全链接</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Created Link Share Modal -->
+    <dialog id="modal-share-result" class="pt-dialog" aria-labelledby="modal-share-title">
+      <div class="pt-form">
+        <div class="pt-dialog-head">
+          <h2 id="modal-share-title">安全对账链接已生成</h2>
+          <button type="button" class="pt-icon-btn" data-close-dialog="modal-share-result" aria-label="关闭">×</button>
+        </div>
+        <p id="share-result-meta" class="pt-muted"></p>
+        <div class="pt-link-box">
+          <input id="share-result-url" class="pt-input pt-mono" type="text" readonly aria-label="安全对账链接">
+          <button id="btn-copy-share-url" type="button" class="pt-btn pt-btn-primary">复制链接</button>
+        </div>
+        <p id="share-result-stripped" class="pt-safe-note"></p>
+        <div class="pt-dialog-foot">
+          <button type="button" class="pt-btn" data-close-dialog="modal-share-result">关闭</button>
+          <button id="btn-open-created-detail" type="button" class="pt-btn pt-btn-primary">查看单据详情</button>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- Revoke Link Modal -->
+    <dialog id="modal-revoke" class="pt-dialog" aria-labelledby="modal-revoke-title">
+      <form id="form-revoke" method="dialog" class="pt-form">
+        <div class="pt-dialog-head">
+          <h2 id="modal-revoke-title">撤销对账链接</h2>
+          <button type="button" class="pt-icon-btn" data-close-dialog="modal-revoke" aria-label="关闭">×</button>
+        </div>
+        <input type="hidden" name="portal_id" value="">
+        <p id="revoke-target-label" class="pt-muted"></p>
+        <label class="pt-field">
+          <span>撤销原因（选填）</span>
+          <input name="reason" type="text" placeholder="例如：已重新核对金额，改发新版对账单">
+        </label>
+        <div class="pt-dialog-foot">
+          <button type="button" class="pt-btn" data-close-dialog="modal-revoke">取消</button>
+          <button type="submit" class="pt-btn pt-btn-danger">确认立即撤销</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Resolve Dispute Modal -->
+    <dialog id="modal-resolve" class="pt-dialog" aria-labelledby="modal-resolve-title">
+      <form id="form-resolve" method="dialog" class="pt-form">
+        <div class="pt-dialog-head">
+          <h2 id="modal-resolve-title">标记争议已处理</h2>
+          <button type="button" class="pt-icon-btn" data-close-dialog="modal-resolve" aria-label="关闭">×</button>
+        </div>
+        <input type="hidden" name="portal_id" value="">
+        <input type="hidden" name="dispute_id" value="">
+        <p id="resolve-target-label" class="pt-muted"></p>
+        <label class="pt-field">
+          <span>处理说明</span>
+          <textarea name="note" rows="3" required placeholder="记录与客户或供应商核对一致的处理结论"></textarea>
+        </label>
+        <div class="pt-dialog-foot">
+          <button type="button" class="pt-btn" data-close-dialog="modal-resolve">取消</button>
+          <button type="submit" class="pt-btn pt-btn-primary">确认已解决</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Signoff Proof Verification Modal -->
+    <dialog id="modal-proof" class="pt-dialog pt-dialog-lg" aria-labelledby="modal-proof-title">
+      <div class="pt-form">
+        <div class="pt-dialog-head">
+          <h2 id="modal-proof-title">电子签认存证核验</h2>
+          <button type="button" class="pt-icon-btn" data-close-dialog="modal-proof" aria-label="关闭">×</button>
+        </div>
+        <div id="proof-body" class="pt-proof-content"></div>
+        <div class="pt-dialog-foot">
+          <button id="btn-copy-proof" type="button" class="pt-btn">复制存证摘要</button>
+          <button type="button" class="pt-btn pt-btn-primary" data-close-dialog="modal-proof">完成</button>
+        </div>
+      </div>
+    </dialog>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,578 @@
+/* FDBase ext-ai-exam-bench UI — Tone UI v1.3 strict tokens: zero hex literals, explicit transitions only, >= 12px text */
+:root {
+  color-scheme: light dark;
+  --ex-bg: var(--tone-bg, rgb(250, 250, 250));
+  --ex-surface: var(--tone-bg-surface, rgb(255, 255, 255));
+  --ex-subtle: var(--tone-bg-subtle, rgb(244, 244, 245));
+  --ex-hover: var(--tone-bg-hover, rgb(238, 238, 240));
+  --ex-border: var(--tone-border, rgb(228, 228, 231));
+  --ex-border-strong: var(--tone-border-strong, rgb(212, 212, 216));
+  --ex-ink: var(--tone-ink, rgb(24, 24, 27));
+  --ex-ink-sec: var(--tone-ink-secondary, rgb(82, 82, 91));
+  --ex-ink-muted: var(--tone-ink-muted, rgb(113, 113, 122));
+  --ex-primary: var(--tone-primary, rgb(24, 24, 27));
+  --ex-primary-ink: var(--tone-ink-on-primary, rgb(255, 255, 255));
+  --ex-accent: var(--tone-accent, rgb(37, 99, 235));
+  --ex-accent-soft: var(--tone-accent-soft, rgba(37, 99, 235, 0.1));
+  --ex-danger: var(--tone-danger, rgb(220, 38, 38));
+  --ex-danger-soft: rgba(220, 38, 38, 0.1);
+  --ex-danger-border: var(--tone-danger-border, rgb(248, 113, 113));
+  --ex-warning: var(--tone-warning, rgb(180, 83, 9));
+  --ex-warning-soft: rgba(217, 119, 6, 0.1);
+  --ex-warning-border: var(--tone-warning-border, rgb(251, 191, 36));
+  --ex-success: var(--tone-success, rgb(22, 163, 74));
+  --ex-success-soft: rgba(22, 163, 74, 0.11);
+  --ex-success-border: rgb(74, 222, 128);
+  --ex-radius-sm: var(--tone-radius-sm, 6px);
+  --ex-radius-md: var(--tone-radius-md, 8px);
+  --ex-radius-lg: var(--tone-radius-lg, 12px);
+}
+
+html[data-theme="dark"] {
+  --ex-bg: var(--tone-bg, rgb(18, 18, 20));
+  --ex-surface: var(--tone-bg-surface, rgb(24, 24, 27));
+  --ex-subtle: var(--tone-bg-subtle, rgb(34, 34, 38));
+  --ex-hover: var(--tone-bg-hover, rgb(44, 44, 50));
+  --ex-border: var(--tone-border, rgb(48, 48, 54));
+  --ex-border-strong: var(--tone-border-strong, rgb(68, 68, 76));
+  --ex-ink: var(--tone-ink, rgb(244, 244, 245));
+  --ex-ink-sec: var(--tone-ink-secondary, rgb(180, 180, 188));
+  --ex-ink-muted: var(--tone-ink-muted, rgb(148, 148, 158));
+  --ex-primary: var(--tone-primary, rgb(244, 244, 245));
+  --ex-primary-ink: var(--tone-ink-on-primary, rgb(24, 24, 27));
+  --ex-warning: var(--tone-warning, rgb(251, 191, 36));
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Noto Sans SC", sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  background-color: var(--ex-bg);
+  color: var(--ex-ink);
+}
+
+.ex-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.ex-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  background-color: var(--ex-surface);
+  border-bottom: 1px solid var(--ex-border);
+}
+
+.ex-header-left,
+.ex-header-right,
+.ex-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ex-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.ex-tab {
+  font-size: 13px;
+  font-weight: 500;
+  padding: 6px 12px;
+  border-radius: var(--ex-radius-sm);
+  border: 1px solid transparent;
+  background-color: transparent;
+  color: var(--ex-ink-sec);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.ex-tab:hover {
+  background-color: var(--ex-hover);
+  color: var(--ex-ink);
+}
+
+.ex-tab.is-active {
+  background-color: var(--ex-subtle);
+  color: var(--ex-ink);
+  border-color: var(--ex-border);
+}
+
+.ex-btn {
+  font-size: 13px;
+  font-weight: 500;
+  padding: 6px 12px;
+  border-radius: var(--ex-radius-sm);
+  border: 1px solid var(--ex-border-strong);
+  background-color: var(--ex-surface);
+  color: var(--ex-ink);
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+}
+
+.ex-btn:hover {
+  background-color: var(--ex-hover);
+}
+
+.ex-btn-primary {
+  background-color: var(--ex-primary);
+  color: var(--ex-primary-ink);
+  border-color: var(--ex-primary);
+}
+
+.ex-btn-primary:hover {
+  opacity: 0.9;
+  background-color: var(--ex-primary);
+}
+
+.ex-btn-danger {
+  border-color: var(--ex-danger-border);
+  color: var(--ex-danger);
+  background-color: var(--ex-danger-soft);
+}
+
+.ex-btn-sm {
+  font-size: 12px;
+  padding: 4px 9px;
+}
+
+.ex-banner {
+  margin: 12px 20px 0;
+  padding: 10px 14px;
+  font-size: 13px;
+  border-radius: var(--ex-radius-md);
+  border: 1px solid var(--ex-border);
+  background-color: var(--ex-surface);
+}
+
+.ex-banner.is-error {
+  border-color: var(--ex-danger-border);
+  background-color: var(--ex-danger-soft);
+  color: var(--ex-danger);
+}
+
+.ex-banner.is-success {
+  border-color: var(--ex-success);
+  background-color: var(--ex-success-soft);
+  color: var(--ex-success);
+}
+
+.ex-banner.is-hidden {
+  display: none;
+}
+
+.ex-main {
+  flex: 1;
+  padding: 16px 20px 32px;
+  max-width: 1220px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.ex-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.ex-kpi {
+  padding: 14px 16px;
+  border-radius: var(--ex-radius-lg);
+  border: 1px solid var(--ex-border);
+  background-color: var(--ex-surface);
+}
+
+.ex-kpi-label {
+  font-size: 12px;
+  color: var(--ex-ink-muted);
+}
+
+.ex-kpi-val {
+  font-size: 22px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  margin-top: 4px;
+}
+
+.ex-kpi-val.is-ok {
+  color: var(--ex-success);
+}
+
+.ex-kpi-val.is-danger {
+  color: var(--ex-danger);
+}
+
+.ex-kpi-val.is-warn {
+  color: var(--ex-warning);
+}
+
+.ex-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.ex-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ex-select,
+.ex-input {
+  font-size: 13px;
+  padding: 6px 10px;
+  border-radius: var(--ex-radius-sm);
+  border: 1px solid var(--ex-border-strong);
+  background-color: var(--ex-surface);
+  color: var(--ex-ink);
+}
+
+.ex-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ex-card {
+  border: 1px solid var(--ex-border);
+  border-radius: var(--ex-radius-lg);
+  background-color: var(--ex-surface);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ex-card.is-pass {
+  border-color: var(--ex-success-border);
+}
+
+.ex-card.is-blocked {
+  border-color: var(--ex-danger-border);
+}
+
+.ex-card.is-hold {
+  border-color: var(--ex-warning-border);
+}
+
+.ex-verdict-banner {
+  padding: 10px 14px;
+  border-radius: var(--ex-radius-md);
+  font-size: 14px;
+  font-weight: 600;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border: 1px solid var(--ex-border);
+}
+
+.ex-verdict-banner.is-pass {
+  background-color: var(--ex-success-soft);
+  border-color: var(--ex-success-border);
+  color: var(--ex-success);
+}
+
+.ex-verdict-banner.is-blocked {
+  background-color: var(--ex-danger-soft);
+  border-color: var(--ex-danger-border);
+  color: var(--ex-danger);
+}
+
+.ex-verdict-banner.is-hold {
+  background-color: var(--ex-warning-soft);
+  border-color: var(--ex-warning-border);
+  color: var(--ex-warning);
+}
+
+.ex-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ex-card-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ex-card-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.ex-score-big {
+  font-size: 20px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.ex-meta-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--ex-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.ex-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  font-size: 12px;
+  border-radius: var(--ex-radius-sm);
+  border: 1px solid var(--ex-border);
+  background-color: var(--ex-subtle);
+  color: var(--ex-ink-sec);
+  font-variant-numeric: tabular-nums;
+}
+
+.ex-badge-ok {
+  background-color: var(--ex-success-soft);
+  color: var(--ex-success);
+  border-color: transparent;
+}
+
+.ex-badge-danger {
+  background-color: var(--ex-danger-soft);
+  color: var(--ex-danger);
+  border-color: var(--ex-danger-border);
+}
+
+.ex-badge-warn {
+  background-color: var(--ex-warning-soft);
+  color: var(--ex-warning);
+  border-color: var(--ex-warning-border);
+}
+
+.ex-badge-accent {
+  background-color: var(--ex-accent-soft);
+  color: var(--ex-accent);
+  border-color: transparent;
+}
+
+.ex-cat-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ex-table-wrap {
+  overflow-x: auto;
+}
+
+.ex-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ex-table th,
+.ex-table td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--ex-border);
+  text-align: left;
+  vertical-align: top;
+}
+
+.ex-table th {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ex-ink-muted);
+  background-color: var(--ex-subtle);
+}
+
+.ex-table .num {
+  text-align: right;
+}
+
+.ex-details {
+  border: 1px solid var(--ex-border);
+  border-radius: var(--ex-radius-md);
+  background-color: var(--ex-subtle);
+  padding: 8px 12px;
+  font-size: 13px;
+}
+
+.ex-details summary {
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--ex-ink-sec);
+  user-select: none;
+}
+
+.ex-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ex-border);
+}
+
+.ex-action-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ex-empty {
+  padding: 36px 20px;
+  text-align: center;
+  border: 1px dashed var(--ex-border-strong);
+  border-radius: var(--ex-radius-lg);
+  background-color: var(--ex-surface);
+  color: var(--ex-ink-muted);
+}
+
+.ex-empty p {
+  margin: 0 0 12px;
+}
+
+.ex-muted {
+  color: var(--ex-ink-muted);
+  font-size: 13px;
+  margin: 0;
+}
+
+.ex-panel {
+  border: 1px solid var(--ex-border);
+  border-radius: var(--ex-radius-lg);
+  background-color: var(--ex-surface);
+  padding: 14px 16px;
+  margin-bottom: 14px;
+}
+
+.ex-pre {
+  margin: 0;
+  padding: 12px;
+  border-radius: var(--ex-radius-md);
+  background-color: var(--ex-subtle);
+  border: 1px solid var(--ex-border);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 400px;
+  overflow-y: auto;
+}
+
+.ex-dialog {
+  width: min(540px, 94vw);
+  border: 1px solid var(--ex-border-strong);
+  border-radius: var(--ex-radius-lg);
+  background-color: var(--ex-surface);
+  color: var(--ex-ink);
+  padding: 0;
+}
+
+.ex-dialog-wide {
+  width: min(780px, 95vw);
+}
+
+.ex-form {
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ex-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ex-dialog-head h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.ex-icon-btn {
+  border: 0;
+  background-color: transparent;
+  color: var(--ex-ink-sec);
+  font-size: 18px;
+  cursor: pointer;
+}
+
+.ex-l0-fields,
+.ex-l2-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ex-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  flex: 1;
+}
+
+.ex-field input,
+.ex-field select,
+.ex-field textarea {
+  font-size: 14px;
+  font-family: inherit;
+  padding: 7px 10px;
+  border-radius: var(--ex-radius-sm);
+  border: 1px solid var(--ex-border-strong);
+  background-color: var(--ex-surface);
+  color: var(--ex-ink);
+}
+
+.ex-field-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.l2-disclosure {
+  border-top: 1px solid var(--ex-border);
+  padding-top: 10px;
+  font-size: 13px;
+}
+
+.l2-disclosure summary {
+  cursor: pointer;
+  color: var(--ex-ink-sec);
+  user-select: none;
+}
+
+.ex-dialog-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}

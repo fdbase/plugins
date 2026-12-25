@@ -1,0 +1,93 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-conn-feishu-bitable",
+  "slug": "ext-conn-feishu-bitable",
+  "version": "0.9.0",
+  "name": {
+    "en": "Feishu Bitable",
+    "zh-CN": "飞书多维表格"
+  },
+  "description": {
+    "en": "Zero-downtime Feishu/Lark Bitable connector with schema discovery, incremental sync, controlled media transfer, and HITL-approved batch writeback.",
+    "zh-CN": "零停机接入飞书与 Lark 多维表格，支持自动 Schema 发现、增量同步、附件受控转存与 HITL 审批写回。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "required": [
+      "app_id",
+      "app_secret"
+    ],
+    "properties": {
+      "app_id": {
+        "type": "string",
+        "title": "Feishu App ID",
+        "description": "Feishu/Lark enterprise self-built application App ID (cli_xxx)."
+      },
+      "app_secret": {
+        "type": "string",
+        "title": "Feishu App Secret",
+        "description": "Feishu/Lark application App Secret managed exclusively by the FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "tenant_key": {
+        "type": "string",
+        "title": "Feishu Tenant Key",
+        "description": "Optional tenant_key used to align union_id mappings with user_identities."
+      },
+      "api_base_url": {
+        "type": "string",
+        "default": "https://open.feishu.cn",
+        "title": "OpenAPI Base URL",
+        "description": "Feishu (https://open.feishu.cn) or Lark (https://open.larksuite.com) API base URL."
+      },
+      "source_url": {
+        "type": "string",
+        "title": "Bitable or Wiki URL",
+        "description": "Optional Feishu/Lark Bitable (/base/{app_token}) or Wiki (/wiki/{node_token}) URL for schema discovery."
+      },
+      "max_media_size_bytes": {
+        "type": "integer",
+        "default": 52428800,
+        "minimum": 1024,
+        "title": "Max Attachment Size (Bytes)",
+        "description": "Per-file transfer quota in bytes (default 50 MiB). Oversized files are skipped with a structured warning."
+      },
+      "writeback_enabled": {
+        "type": "boolean",
+        "default": false,
+        "title": "Enable Controlled Writeback",
+        "description": "Enable approval-gated (HITL) bidirectional writeback to Feishu Bitable."
+      }
+    }
+  },
+  "provides": [
+    "cap.kb.connector/v1"
+  ],
+  "events": {
+    "emits": [
+      "resource.upserted",
+      "resource.deleted",
+      "ext.connectors.projection.synced"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read",
+      "tables:write"
+    ],
+    "egressDomains": [
+      "open.feishu.cn",
+      "open.larksuite.com"
+    ]
+  }
+}

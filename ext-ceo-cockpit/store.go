@@ -3,7 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
-	"sync"
+	"strings"
 	"time"
 )
 
@@ -93,59 +93,13 @@ type ThresholdPatch struct {
 	MaxHistoryRecords        *int    `json:"max_history_records,omitempty"`
 }
 
-// AnalysisRecord is an immutable audit summary of a completed cockpit analysis.
-type AnalysisRecord struct {
-	ID           string    `json:"id"`
-	ToolName     string    `json:"tool_name"`
-	AsOfDate     string    `json:"as_of_date,omitempty"`
-	HealthSignal string    `json:"health_signal,omitempty"`
-	Summary      string    `json:"summary"`
-	CreatedAt    time.Time `json:"created_at"`
-}
-
-// CockpitStore guards runtime configuration, analysis history, and the latest morning brief
-// with sync.RWMutex so concurrent wire tool & HTTP calls remain race-free.
-type CockpitStore struct {
-	mu          sync.RWMutex
-	thresholds  CockpitThresholds
-	history     []AnalysisRecord
-	latestBrief *MorningBriefResult
-	seq         uint64
-	now         func() time.Time
-}
-
-// NewCockpitStore initializes a concurrency-safe store with normalized thresholds.
-func NewCockpitStore(thresholds CockpitThresholds, now func() time.Time) *CockpitStore {
-	if now == nil {
-		now = time.Now
-	}
-	norm := thresholds.normalized()
-	return &CockpitStore{
-		thresholds: norm,
-		history:    make([]AnalysisRecord, 0, minInt(norm.MaxHistoryRecords, 64)),
-		now:        now,
-	}
-}
-
-// Thresholds returns a value copy of the current thresholds.
-func (s *CockpitStore) Thresholds() CockpitThresholds {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.thresholds
-}
-
-// UpdateThresholds applies a partial patch atomically after strict validation.
-func (s *CockpitStore) UpdateThresholds(patch ThresholdPatch) (CockpitThresholds, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	next := s.thresholds
+func applyThresholdPatch(base CockpitThresholds, patch ThresholdPatch) (CockpitThresholds, error) {
+	next := base
 	if patch.DefaultCurrency != nil {
-		if c := normalizeCurrency(*patch.DefaultCurrency); c == "" {
+		if strings.TrimSpace(*patch.DefaultCurrency) == "" {
 			return CockpitThresholds{}, errors.New("default_currency must not be empty")
-		} else {
-			next.DefaultCurrency = c
 		}
+		next.DefaultCurrency = normalizeCurrency(*patch.DefaultCurrency)
 	}
 	if patch.LowMarginThresholdBps != nil {
 		next.LowMarginThresholdBps = *patch.LowMarginThresholdBps
@@ -162,84 +116,57 @@ func (s *CockpitStore) UpdateThresholds(patch ThresholdPatch) (CockpitThresholds
 	if patch.MaxHistoryRecords != nil {
 		next.MaxHistoryRecords = *patch.MaxHistoryRecords
 	}
-
 	if err := next.Validate(); err != nil {
 		return CockpitThresholds{}, err
 	}
-	s.thresholds = next
-	if len(s.history) > next.MaxHistoryRecords {
-		s.history = append([]AnalysisRecord(nil), s.history[len(s.history)-next.MaxHistoryRecords:]...)
-	}
-	return s.thresholds, nil
+	return next, nil
 }
 
-// RecordAnalysis appends an immutable record to the bounded history buffer.
-func (s *CockpitStore) RecordAnalysis(toolName, asOfDate, healthSignal, summary string) AnalysisRecord {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.seq++
-	rec := AnalysisRecord{
-		ID:           fmt.Sprintf("run-%06d", s.seq),
-		ToolName:     toolName,
-		AsOfDate:     asOfDate,
-		HealthSignal: healthSignal,
-		Summary:      summary,
-		CreatedAt:    s.now().UTC(),
+func normalizeHealthSignal(sig string) string {
+	switch strings.ToLower(strings.TrimSpace(sig)) {
+	case "red":
+		return "red"
+	case "yellow":
+		return "yellow"
+	default:
+		return "green"
 	}
-	s.history = append(s.history, rec)
-	if maxN := s.thresholds.MaxHistoryRecords; maxN > 0 && len(s.history) > maxN {
-		s.history = append([]AnalysisRecord(nil), s.history[len(s.history)-maxN:]...)
-	}
-	return rec
 }
 
-// SaveLatestBrief stores the most recent generated morning brief.
-func (s *CockpitStore) SaveLatestBrief(brief *MorningBriefResult) {
-	if brief == nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cp := *brief
-	s.latestBrief = &cp
+// AnalysisRecord is an immutable audit summary of a completed cockpit analysis.
+type AnalysisRecord struct {
+	ID           string    `json:"id"`
+	ToolName     string    `json:"tool_name"`
+	AsOfDate     string    `json:"as_of_date,omitempty"`
+	HealthSignal string    `json:"health_signal,omitempty"`
+	Summary      string    `json:"summary"`
+	CreatedAt    time.Time `json:"created_at"`
 }
 
-// LatestBrief returns a copy of the latest morning brief, if one has been generated.
-func (s *CockpitStore) LatestBrief() (*MorningBriefResult, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.latestBrief == nil {
-		return nil, false
-	}
-	cp := *s.latestBrief
-	return &cp, true
+// BriefSummary describes one persisted morning brief snapshot for trend switching.
+type BriefSummary struct {
+	ID           string    `json:"id"`
+	AsOfDate     string    `json:"as_of_date"`
+	CompanyName  string    `json:"company_name"`
+	Currency     string    `json:"currency"`
+	HealthSignal string    `json:"health_signal"`
+	Headline     string    `json:"headline"`
+	CreatedAt    time.Time `json:"created_at"`
 }
 
-// History returns recent analysis records (newest first), capped by limit if > 0.
-func (s *CockpitStore) History(limit int) []AnalysisRecord {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	n := len(s.history)
-	if n == 0 {
-		return []AnalysisRecord{}
-	}
-	if limit <= 0 || limit > n {
-		limit = n
-	}
-	out := make([]AnalysisRecord, 0, limit)
-	for i := n - 1; i >= n-limit; i-- {
-		out = append(out, s.history[i])
-	}
-	return out
-}
-
-// Stats returns the current history length and whether a morning brief is cached.
-func (s *CockpitStore) Stats() (int, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return len(s.history), s.latestBrief != nil
+// CockpitStorage defines the dual-mode persistence contract (in-memory fallback and PG17 app_ceo_cockpit).
+type CockpitStorage interface {
+	StorageMode() string
+	Close()
+	Thresholds() CockpitThresholds
+	UpdateThresholds(patch ThresholdPatch) (CockpitThresholds, error)
+	RecordAnalysis(toolName, asOfDate, healthSignal, summary string) AnalysisRecord
+	SaveLatestBrief(brief *MorningBriefResult)
+	LatestBrief() (*MorningBriefResult, bool)
+	GetBrief(id string) (*MorningBriefResult, bool)
+	ListBriefs(limit int) []BriefSummary
+	History(limit int) []AnalysisRecord
+	Stats() (int, bool)
 }
 
 func minInt(a, b int) int {

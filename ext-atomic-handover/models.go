@@ -83,7 +83,7 @@ var (
 
 	reAuthSecret  = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*)?(bearer|basic)\s+[A-Za-z0-9._~+/=-]+`)
 	reQuerySecret = regexp.MustCompile(`(?i)([?&](?:token|access_token|secret|key|sig|signature|ticket)=)[^&\s"'<>]+`)
-	reURLUserInfo = regexp.MustCompile(`(?i)(https?://)([^/\s@]+)@`)
+	reURLUserInfo = regexp.MustCompile(`(?i)((?:https?|postgres(?:ql)?)://)([^/\s@]+)@`)
 )
 
 // EmployeeInfo describes a departing/transferring or receiving employee.
@@ -349,9 +349,17 @@ type AuditReportResult struct {
 	PlanID            string           `json:"plan_id,omitempty"`
 	Status            PlanStatus       `json:"status,omitempty"`
 	HandoverType      HandoverType     `json:"handover_type,omitempty"`
+	Reason            string           `json:"reason,omitempty"`
+	EffectiveDate     string           `json:"effective_date,omitempty"`
+	PlanHash          string           `json:"plan_hash,omitempty"`
+	CreatedBy         string           `json:"created_by,omitempty"`
+	CreatedAt         *time.Time       `json:"created_at,omitempty"`
+	UpdatedAt         *time.Time       `json:"updated_at,omitempty"`
 	FromEmployee      *EmployeeInfo    `json:"from_employee,omitempty"`
 	ToEmployee        *EmployeeInfo    `json:"to_employee,omitempty"`
 	Summary           *PlanSummary     `json:"summary,omitempty"`
+	Assets            []AssetItem      `json:"assets,omitempty"`
+	Actions           []HandoverAction `json:"actions,omitempty"`
 	Risks             []RiskFinding    `json:"risks,omitempty"`
 	Execution         *ExecutionRecord `json:"execution,omitempty"`
 	Rollback          *RollbackRecord  `json:"rollback,omitempty"`

@@ -1,0 +1,133 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.plugin-tables-pro",
+  "slug": "plugin-tables-pro",
+  "version": "1.0.0",
+  "name": {
+    "en": "Tables Pro Workbench",
+    "zh-CN": "多维表格旗舰工作台"
+  },
+  "description": {
+    "en": "Official Tier 1.5 Ed25519-signed Trusted ESM workbench for FDBase Tables featuring 60fps VisActor VTable canvas grid, 7 views, Tone UI v1.3 overlay editors, and 4 standard in-table extension slots.",
+    "zh-CN": "FDBase 官方 Tier 1.5 Ed25519 签名受信任 ESM 多维表格旗舰工作台插件，内置 VisActor VTable 60fps 画布、7 大视图、Tone UI v1.3 浮层编辑器与表内 4 大标准扩展槽。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "declarative",
+    "transport": "none"
+  },
+  "hostSdkRange": ">=1.0.0 <2.0.0",
+  "ui": {
+    "renderMode": "trusted_esm",
+    "hostSdkRange": ">=1.0.0 <2.0.0",
+    "entry": "./src/index.mjs",
+    "platforms": [
+      "web",
+      "desktop"
+    ],
+    "mobileFallback": "tone_ir_compact"
+  },
+  "provides": [
+    "cap.tables.workbench/v1",
+    "cap.tables.slot.field-renderer/v1",
+    "cap.tables.slot.view/v1",
+    "cap.tables.slot.record-sidebar/v1",
+    "cap.tables.slot.data-source/v1"
+  ],
+  "requires": [
+    "mod-tables"
+  ],
+  "declaredScopes": [
+    "space:read",
+    "table:read",
+    "table:write",
+    "approval:create"
+  ],
+  "uiSlots": [
+    {
+      "id": "tables-pro-workbench-route",
+      "slot": "view.route",
+      "renderMode": "trusted_esm",
+      "hostSdkRange": ">=1.0.0 <2.0.0",
+      "title": {
+        "en": "Tables Pro Workbench",
+        "zh-CN": "多维表格旗舰工作台"
+      },
+      "icon": "table-2",
+      "path": "/tables",
+      "entry": "./src/index.mjs",
+      "order": 20,
+      "required_role": "viewer",
+      "props": {
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": {
+          "mode": "tone_ir_compact",
+          "title_en": "Tables Compact View",
+          "title_zh": "多维表轻量视图",
+          "hint_en": "Full 60fps canvas grid and Gantt views are available on Web and Desktop.",
+          "hint_zh": "完整 60fps 画布与甘特图视图请在 Web 或桌面端打开。"
+        },
+        "table_extension_slots": [
+          "table.fieldRenderer",
+          "table.view",
+          "table.recordSidebar",
+          "table.dataSource"
+        ]
+      }
+    }
+  ],
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "default_view": {
+        "type": "string",
+        "enum": [
+          "grid",
+          "kanban",
+          "calendar",
+          "gallery",
+          "gantt",
+          "form",
+          "dashboard"
+        ],
+        "default": "grid",
+        "title": "Default Table View"
+      },
+      "enable_olap_sandbox": {
+        "type": "boolean",
+        "default": false,
+        "title": "Enable Cookie-less DuckDB-Wasm OLAP Sandbox"
+      },
+      "max_canvas_fps": {
+        "type": "integer",
+        "default": 60,
+        "minimum": 30,
+        "maximum": 120,
+        "title": "Canvas Target Frame Rate"
+      }
+    }
+  },
+  "events": {
+    "subscribes": [
+      "base.field_schema_changed",
+      "base.record.upserted",
+      "base.record.deleted"
+    ],
+    "emits": [
+      "ext.plugin-tables-pro.slot.registered"
+    ]
+  },
+  "permissions": {
+    "requiredRole": "viewer",
+    "scopes": [
+      "space:read",
+      "table:read",
+      "table:write",
+      "approval:create"
+    ],
+    "egressDomains": []
+  }
+}

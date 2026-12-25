@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>员工离职一键交接 · FDBase</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="ho-shell">
+    <header class="ho-header">
+      <div class="ho-header-left">
+        <h1 class="ho-title">员工离职一键交接</h1>
+        <span id="storage-pill" class="ho-badge">就绪</span>
+      </div>
+      <nav class="ho-tabs" role="tablist" aria-label="交接工作台视图">
+        <button class="ho-tab is-active" role="tab" data-view="overview" aria-selected="true">交接计划总览</button>
+        <button class="ho-tab" role="tab" data-view="detail" aria-selected="false">资产盘点与执行</button>
+        <button class="ho-tab" role="tab" data-view="playbook" aria-selected="false">客户交接手册</button>
+        <button class="ho-tab" role="tab" data-view="audit" aria-selected="false">防篡改审计链</button>
+      </nav>
+      <div class="ho-header-right">
+        <button id="btn-refresh" class="ho-btn" type="button">刷新</button>
+        <button id="btn-open-create" class="ho-btn ho-btn-primary" type="button">新建交接预演</button>
+      </div>
+    </header>
+
+    <div id="status-banner" class="ho-banner is-hidden" role="status" aria-live="polite"></div>
+
+    <main id="view-root" class="ho-main" tabindex="-1"></main>
+
+    <!-- Create Dry-Run Plan Modal (L0 <= 4 controls; advanced threshold & 6-category asset details inside l2-disclosure) -->
+    <dialog id="modal-create" class="ho-dialog ho-dialog-wide" aria-labelledby="modal-create-title">
+      <form id="form-create" method="dialog" class="ho-form">
+        <div class="ho-dialog-head">
+          <h2 id="modal-create-title">新建员工交接预演</h2>
+          <button type="button" class="ho-icon-btn" data-close-dialog="modal-create" aria-label="关闭">×</button>
+        </div>
+        <div class="ho-sample-bar">
+          <span class="ho-muted">先预演查漏再正式移交，不会直接改动现有客户与订单归属</span>
+          <button type="button" id="btn-fill-demo" class="ho-btn ho-btn-sm">填入 6 类资产演示</button>
+        </div>
+        <div class="ho-l0-fields">
+          <div class="ho-field-row">
+            <label class="ho-field">
+              <span>交接类型</span>
+              <select name="handover_type" required>
+                <option value="offboarding" selected>员工离职交接</option>
+                <option value="transfer">内部转岗交接</option>
+              </select>
+            </label>
+            <label class="ho-field">
+              <span>交接原因说明</span>
+              <input name="reason" type="text" placeholder="例如：个人原因离职 / 转岗至华南大区">
+            </label>
+          </div>
+          <div class="ho-field-row">
+            <label class="ho-field">
+              <span>离职 / 转岗员工（姓名或工号）</span>
+              <input name="from_employee" type="text" required placeholder="例如：林敏 (emp_lin)">
+            </label>
+            <label class="ho-field">
+              <span>默认接任同事（姓名或工号）</span>
+              <input name="to_employee" type="text" placeholder="例如：陈浩 (emp_chen)，留空可测试阻断预警">
+            </label>
+          </div>
+        </div>
+        <details id="create-l2-details" class="l2-disclosure">
+          <summary>高级选项与 6 类业务资产明细（部门、生效日期、风险阈值与逐项资产）</summary>
+          <div class="ho-l2-body">
+            <div class="ho-field-row">
+              <label class="ho-field">
+                <span>离职人部门</span>
+                <input name="from_department" type="text" placeholder="例如：海外销售部">
+              </label>
+              <label class="ho-field">
+                <span>接任人部门</span>
+                <input name="to_department" type="text" placeholder="例如：华东销售部">
+              </label>
+              <label class="ho-field">
+                <span>计划生效日期</span>
+                <input name="effective_date" type="date">
+              </label>
+            </div>
+            <div class="ho-field-row">
+              <label class="ho-field">
+                <span>待办审批兜底接任人（可选）</span>
+                <input name="fallback_approval" type="text" placeholder="例如：mgr_zhou（审批类自动转给主管）">
+              </label>
+              <div class="ho-field">
+                <span>当前高价值风险阈值</span>
+                <div id="threshold-hint" class="ho-hint-box">单笔 >= CNY 50,000.00 且逾期将触发高价值预警</div>
+              </div>
+            </div>
+            <div class="ho-edit-items-head">
+              <span class="ho-label-strong">待盘点资产清单（支持 6 类业务资产）</span>
+              <button type="button" id="btn-add-asset-row" class="ho-btn ho-btn-sm">添加一行资产</button>
+            </div>
+            <div id="create-assets-list" class="ho-edit-items"></div>
+          </div>
+        </details>
+        <div class="ho-dialog-foot">
+          <button type="button" class="ho-btn" data-close-dialog="modal-create">取消</button>
+          <button type="submit" class="ho-btn ho-btn-primary">生成交接预演计划</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- One-Click Atomic Rollback Modal -->
+    <dialog id="modal-rollback" class="ho-dialog" aria-labelledby="modal-rollback-title">
+      <form id="form-rollback" method="dialog" class="ho-form">
+        <div class="ho-dialog-head">
+          <h2 id="modal-rollback-title">误操作一键回滚确认</h2>
+          <button type="button" class="ho-icon-btn" data-close-dialog="modal-rollback" aria-label="关闭">×</button>
+        </div>
+        <input type="hidden" name="plan_id" value="">
+        <p id="rollback-target-desc" class="ho-muted"></p>
+        <label class="ho-field">
+          <span>回滚原因（必填，将写入不可变审计链）</span>
+          <input name="reason" type="text" required placeholder="例如：选错接任同事、员工暂缓离职或审批未最终确认">
+        </label>
+        <div class="ho-dialog-foot">
+          <button type="button" class="ho-btn" data-close-dialog="modal-rollback">取消</button>
+          <button type="submit" class="ho-btn ho-btn-danger">确认一键回滚</button>
+        </div>
+      </form>
+    </dialog>
+
+    <!-- Supplement Playbook Context Modal -->
+    <dialog id="modal-playbook-enrich" class="ho-dialog ho-dialog-wide" aria-labelledby="modal-pb-title">
+      <form id="form-playbook-enrich" method="dialog" class="ho-form">
+        <div class="ho-dialog-head">
+          <h2 id="modal-pb-title">补充客户背景并重新汇编《客户交接手册》</h2>
+          <button type="button" class="ho-icon-btn" data-close-dialog="modal-playbook-enrich" aria-label="关闭">×</button>
+        </div>
+        <input type="hidden" name="plan_id" value="">
+        <div class="ho-field-row">
+          <label class="ho-field">
+            <span>客户名称</span>
+            <input name="customer_name" type="text" required placeholder="例如：华晟精密贸易有限公司">
+          </label>
+          <label class="ho-field">
+            <span>关键联系人与电话</span>
+            <input name="contact_name" type="text" placeholder="例如：王总（采购总监）">
+          </label>
+          <label class="ho-field">
+            <span>客户健康状态</span>
+            <select name="health_status">
+              <option value="at_risk">高危需重点安抚</option>
+              <option value="attention" selected>需关注跟进</option>
+              <option value="healthy">稳健正常</option>
+            </select>
+          </label>
+        </div>
+        <label class="ho-field">
+          <span>近期邮件 / 会议纪要关键摘要</span>
+          <textarea name="interaction_summary" rows="3" placeholder="例如：客户要求下周二前确认首批发货进度，否则影响尾款回款"></textarea>
+        </label>
+        <div class="ho-field-row">
+          <label class="ho-field">
+            <span>原文来源标注</span>
+            <input name="source_ref" type="text" placeholder="例如：会议纪要 Q4 对账电话会">
+          </label>
+          <label class="ho-field">
+            <span>未兑现客户承诺（可选）</span>
+            <input name="promise_desc" type="text" placeholder="例如：月底前补发 10 套备件并附质检报告">
+          </label>
+          <label class="ho-field">
+            <span>承诺截止日期</span>
+            <input name="promise_due" type="date">
+          </label>
+        </div>
+        <div class="ho-dialog-foot">
+          <button type="button" class="ho-btn" data-close-dialog="modal-playbook-enrich">取消</button>
+          <button type="submit" class="ho-btn ho-btn-primary">重新汇编手册</button>
+        </div>
+      </form>
+    </dialog>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

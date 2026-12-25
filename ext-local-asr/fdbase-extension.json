@@ -1,0 +1,202 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-local-asr",
+  "slug": "ext-local-asr",
+  "version": "0.9.0",
+  "name": {
+    "en": "Local ASR & Speaker Diarization",
+    "zh-CN": "本地语音转写与声纹引擎"
+  },
+  "description": {
+    "en": "Privacy-first local speech-to-text, 192d CAM++ speaker diarization, 0.1s zero-GPU reprocessing, and vocabulary evolution plugin supporting Mac Tier C (zero resident VRAM) sidecars and Linux GPU Tier D OCI containers over ext/wire v2.",
+    "zh-CN": "隐私优先的本地语音转写、192 维 CAM++ 声纹分离、0.1 秒零 GPU 重处理与词库自进化插件，通过 ext/wire v2 双形态支持 Mac Tier C 零常驻显存 Sidecar 与 Linux GPU Tier D OCI 容器。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "deployment_mode": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "mac_sidecar",
+          "linux_gpu_oci"
+        ],
+        "default": "auto",
+        "title": "Deployment Mode",
+        "description": "Execution profile: auto (detect Apple Silicon vs Linux GPU), mac_sidecar (Tier C zero resident VRAM with MLX + CoreML/ANE), or linux_gpu_oci (Tier D OCI container with FireRedASR2S/Qwen3-ASR + 3D-Speaker CAM++)."
+      },
+      "wire_transport": {
+        "type": "string",
+        "enum": [
+          "reverse_ws",
+          "streamable_http"
+        ],
+        "default": "reverse_ws",
+        "title": "Wire v2 Transport",
+        "description": "FDBase ext/wire v2 transport protocol: reverse_ws (/api/v1/ext/wire/ws) or streamable_http (/api/v1/ext/wire/stream)."
+      },
+      "wire_endpoint": {
+        "type": "string",
+        "default": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+        "title": "FDBase Wire v2 Endpoint",
+        "description": "FDBase control plane ext/wire v2 endpoint URL."
+      },
+      "plugin_token": {
+        "type": "string",
+        "title": "FDBase Plugin Token",
+        "description": "Bearer secret sent via X-FDBase-Plugin-Token / Authorization for wire v2 and scoped VFS stream ticket fetches, managed exclusively by FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "allowed_host_origins": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "title": "Authorized FDBase Host Origins",
+        "description": "Strict SSRF allowlist of FDBase origins (e.g. https://fdbase.internal:8080) permitted for audio_ticket_url streaming; defaults to the origin derived from wire_endpoint."
+      },
+      "asr_model": {
+        "type": "string",
+        "default": "Qwen3-ASR-1.7B-8bit",
+        "title": "ASR Model Identifier",
+        "description": "Local ASR model identifier (e.g. Qwen3-ASR-1.7B-8bit on Mac MLX, or FireRedASR2S / Qwen3-ASR-1.7B on Linux GPU)."
+      },
+      "linux_gpu_engine": {
+        "type": "string",
+        "enum": [
+          "firered_asr2s",
+          "qwen3_asr_vllm",
+          "qwen3_asr_pytorch"
+        ],
+        "default": "firered_asr2s",
+        "title": "Linux GPU ASR Engine",
+        "description": "ASR inference engine used in linux_gpu_oci (Tier D) mode."
+      },
+      "diarizer_engine": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "senko_coreml",
+          "speaker3d_campp"
+        ],
+        "default": "auto",
+        "title": "Speaker Diarization Engine",
+        "description": "Isomorphic 192d CAM++ diarization backend: auto, senko_coreml (Mac ANE), or speaker3d_campp (Linux GPU)."
+      },
+      "idle_unload_sec": {
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 86400,
+        "title": "Idle VRAM Unload Timeout (Seconds)",
+        "description": "0 immediately unloads models after each transcription (Mac Tier C zero resident VRAM); >0 keeps GPU weights warm for N idle seconds before unloading (Linux Tier D)."
+      },
+      "batch_size": {
+        "type": "integer",
+        "default": 8,
+        "minimum": 1,
+        "maximum": 32,
+        "title": "Length-Bucketed Decode Batch Size",
+        "description": "Maximum batch size for length-bucketed ASR chunk decoding."
+      },
+      "max_audio_bytes": {
+        "type": "integer",
+        "default": 536870912,
+        "minimum": 1048576,
+        "maximum": 2147483648,
+        "title": "Max Streamed Audio Bytes",
+        "description": "Maximum allowed byte size when streaming audio from a scoped VFS ticket (default 512 MiB)."
+      },
+      "enable_http_compat": {
+        "type": "boolean",
+        "default": false,
+        "title": "Enable Local OpenAI-Compatible HTTP Probe",
+        "description": "Optional loopback HTTP server exposing /healthz and OpenAI-compatible POST /v1/audio/transcriptions."
+      },
+      "http_listen_addr": {
+        "type": "string",
+        "default": "127.0.0.1:18095",
+        "title": "Local HTTP Probe Address",
+        "description": "Loopback bind host:port when enable_http_compat is true."
+      },
+      "http_compat_api_token": {
+        "type": "string",
+        "title": "Local HTTP Probe API Token",
+        "description": "Optional Bearer token required by local POST /v1/audio/transcriptions requests, managed exclusively by FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      }
+    }
+  },
+  "provides": [
+    "fdb.tool.provider",
+    "cap.asr.provider/v1",
+    "fdbase.asr/v1",
+    "tool.asr.transcribe",
+    "tool.asr.reprocess",
+    "tool.asr.extract_voiceprint",
+    "tool.asr.evolve_diff"
+  ],
+  "tools": [
+    {
+      "name": "asr.transcribe",
+      "title": "Transcribe Audio with Diarization & Voiceprints",
+      "description": "Stream audio via an authorized FDBase scoped-ticket URL, run local ASR + 192d CAM++ speaker diarization + multi-prototype voiceprint matching + hotword/pinyin correction, and immediately delete temporary audio.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "asr.reprocess",
+      "title": "Zero-GPU Reprocess Transcript",
+      "description": "Re-match speaker centroids against updated multi-prototype voiceprints and re-apply glossary/pinyin corrections on CPU in ~0.06s with zero GPU or model loading.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "asr.extract_voiceprint",
+      "title": "Extract 192d CAM++ Voiceprint",
+      "description": "Stream an authorized audio clip via scoped-ticket URL and extract an L2-normalized 192-dimensional CAM++ speaker embedding with quality score.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "asr.evolve_diff",
+      "title": "Extract Vocabulary Evolution Candidates",
+      "description": "Diff raw ASR transcript text against human-edited text on CPU to mine homophone/near-homophone correction candidates for tenant glossary review.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    }
+  ],
+  "declaredScopes": [
+    "space:read"
+  ],
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read"
+    ],
+    "egressDomains": []
+  }
+}
