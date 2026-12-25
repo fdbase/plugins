@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FDBase 腾讯会议伴侣配置</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    body {
+      margin: 0;
+      padding: 14px;
+      width: 340px;
+      font-size: 13px;
+      line-height: 1.45;
+      background: #ffffff;
+      color: #18181b;
+    }
+    h1 {
+      margin: 0 0 4px;
+      font-size: 15px;
+      font-weight: 600;
+    }
+    .sub {
+      margin: 0 0 12px;
+      font-size: 12px;
+      color: #52525b;
+    }
+    .field {
+      margin-bottom: 10px;
+    }
+    label {
+      display: block;
+      font-size: 12px;
+      font-weight: 500;
+      margin-bottom: 4px;
+      color: #3f3f46;
+    }
+    input, select {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 7px 9px;
+      border: 1px solid #d4d4d8;
+      border-radius: 6px;
+      font-size: 12px;
+      background: #fff;
+      color: #18181b;
+    }
+    .hint {
+      font-size: 11px;
+      color: #71717a;
+      margin-top: 3px;
+    }
+    .actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    button {
+      flex: 1;
+      padding: 8px 10px;
+      border-radius: 7px;
+      border: 1px solid #18181b;
+      background: #18181b;
+      color: #fff;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.secondary {
+      background: #f4f4f5;
+      color: #18181b;
+      border-color: #d4d4d8;
+    }
+    .queue-bar {
+      margin-top: 12px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: #f4f4f5;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+    }
+    .status {
+      margin-top: 10px;
+      min-height: 18px;
+      font-size: 12px;
+      color: #15803d;
+      word-break: break-word;
+    }
+    .status.error {
+      color: #b91c1c;
+    }
+  </style>
+</head>
+<body>
+  <h1>FDBase 腾讯会议伴侣</h1>
+  <p class="sub">零腾讯 Cookie 出境 · 仅按需申请目标 FDBase 域名权限</p>
+
+  <form id="configForm">
+    <div class="field">
+      <label for="fdbaseUrl">FDBase 服务器地址</label>
+      <input id="fdbaseUrl" type="url" placeholder="https://box.fdbase.com" required />
+      <div class="hint">保存时将通过 optional_host_permissions 动态申请该域名权限。</div>
+    </div>
+
+    <div class="field">
+      <label for="pat">FDBase 最小权限 PAT</label>
+      <input id="pat" type="password" autocomplete="off" placeholder="输入新 PAT（留空保持已保存值）" />
+      <div class="hint" id="patHint">仅用于请求 FDBase 导入接口，不触碰任何腾讯会议凭据。</div>
+    </div>
+
+    <div class="field">
+      <label for="targetSpaceSlug">默认目标知识库 Space Slug</label>
+      <input id="targetSpaceSlug" type="text" placeholder="例如 team-kb" />
+    </div>
+
+    <div class="field">
+      <label for="consentMode">默认合规告知方式</label>
+      <select id="consentMode">
+        <option value="explicit_banner">界面横幅明确确认 (explicit_banner)</option>
+        <option value="announced_notice">已口头/聊天区告知参会者 (announced_notice)</option>
+        <option value="local_private">仅作个人私密速记 (local_private)</option>
+        <option value="none">纯文本归档 (none)</option>
+      </select>
+    </div>
+
+    <div class="field">
+      <label for="retentionPolicy">默认留存策略</label>
+      <select id="retentionPolicy">
+        <option value="keep">长期留存 (keep)</option>
+        <option value="burn_24h">24 小时后销毁 (burn_24h)</option>
+        <option value="burn_7d">7 天后销毁 (burn_7d)</option>
+      </select>
+    </div>
+
+    <div class="actions">
+      <button type="submit" id="saveBtn">保存并授权域名</button>
+      <button type="button" class="secondary" id="clearPatBtn">清除 PAT</button>
+    </div>
+  </form>
+
+  <div class="queue-bar">
+    <span id="queueLabel">离线重试队列：0 条</span>
+    <button type="button" class="secondary" id="flushBtn" style="flex:0 0 auto;padding:5px 10px;">立即重试</button>
+  </div>
+
+  <div class="status" id="statusMsg"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

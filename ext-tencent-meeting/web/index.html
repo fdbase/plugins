@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>腾讯会议导入 · FDBase</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div id="app" class="tm-shell">
+    <header class="tm-header">
+      <div class="tm-header-left">
+        <h1 class="tm-title">腾讯会议导入</h1>
+        <span id="status-pill" class="tm-badge">连接中</span>
+        <span id="space-pill" class="tm-badge is-hidden"></span>
+      </div>
+      <nav class="tm-tabs" role="tablist" aria-label="腾讯会议导入工作台视图">
+        <button id="tab-btn-import" class="tm-tab is-active" type="button" role="tab" data-tab="import" aria-selected="true" aria-controls="panel-import">导入会议</button>
+        <button id="tab-btn-companion" class="tm-tab" type="button" role="tab" data-tab="companion" aria-selected="false" aria-controls="panel-companion">伴侣与桌面端</button>
+        <button id="tab-btn-sync" class="tm-tab" type="button" role="tab" data-tab="sync" aria-selected="false" aria-controls="panel-sync">自动同步设置</button>
+      </nav>
+      <div class="tm-header-right">
+        <button id="btn-refresh" class="tm-btn" type="button" aria-label="刷新数据">刷新</button>
+      </div>
+    </header>
+
+    <div id="status-banner" class="tm-banner is-hidden" role="status" aria-live="polite"></div>
+
+    <main class="tm-main" tabindex="-1">
+      <!-- Tab 1: Import Meeting (L0 Default Screen) -->
+      <section id="panel-import" class="tm-panel-view" role="tabpanel" aria-labelledby="tab-btn-import">
+        <div class="tm-card tm-consent-bar">
+          <div class="tm-consent-row">
+            <label class="tm-check-label" for="consent-ack">
+              <input id="consent-ack" type="checkbox" required>
+              <span>我已确认具备本场会议的合规导入授权，且知晓系统严禁跨会议声纹采集</span>
+            </label>
+          </div>
+          <div class="tm-l0-fields">
+            <label class="tm-field" for="consent-mode">
+              <span>告知方式</span>
+              <select id="consent-mode" class="tm-select">
+                <option value="announced_notice" selected>已口头或群公告告知参会者</option>
+                <option value="explicit_banner">界面横幅已显式确认同意</option>
+                <option value="local_private">仅作个人本地私密速记</option>
+                <option value="none">无录音纯文本导出件</option>
+              </select>
+            </label>
+            <label class="tm-field" for="retention-policy">
+              <span>音频留存策略</span>
+              <select id="retention-policy" class="tm-select">
+                <option value="keep" selected>长期保留</option>
+                <option value="burn_24h">24 小时后自动销毁原始音频</option>
+                <option value="burn_7d">7 天后自动销毁原始音频</option>
+              </select>
+            </label>
+          </div>
+          <details class="tm-disclosure l2-disclosure">
+            <summary>更多导入选项（自定义标题、目标空间、覆盖策略）</summary>
+            <div class="tm-disclosure-body">
+              <div class="tm-field-row">
+                <label class="tm-field" for="import-title">
+                  <span>会议标题（可选）</span>
+                  <input id="import-title" class="tm-input" type="text" placeholder="留空自动从文件内容识别">
+                </label>
+                <label class="tm-field" for="import-space">
+                  <span>目标知识空间（可选）</span>
+                  <input id="import-space" class="tm-input" type="text" placeholder="留空使用当前或默认空间">
+                </label>
+              </div>
+              <label class="tm-check-label tm-check-subtle" for="import-force">
+                <input id="import-force" type="checkbox">
+                <span>允许低精来源强制覆盖已有高精官方记录</span>
+              </label>
+            </div>
+          </details>
+        </div>
+
+        <div class="tm-import-grid">
+          <!-- File Dropzone Card -->
+          <div class="tm-card tm-drop-card">
+            <div class="tm-card-head">
+              <div>
+                <h2 class="tm-card-title">本地文件导入</h2>
+                <p class="tm-muted">支持 .docx / .txt / .srt / .vtt / .pdf 及本地录音录像 .mp4 / .m4a</p>
+              </div>
+              <span class="tm-badge">大文件自动 2 MiB 分片</span>
+            </div>
+            <div id="dropzone" class="tm-dropzone" tabindex="0" role="button" aria-label="拖拽或点击选择会议文件">
+              <input id="file-input" class="tm-file-input" type="file" accept=".docx,.txt,.srt,.vtt,.pdf,.mp4,.m4a">
+              <p class="tm-drop-lead">拖拽会议导出文件到此处，或点击下方按钮选择</p>
+              <p id="selected-file-meta" class="tm-muted tm-num">超过 3.5 MiB 自动切片上传；超 64 MiB 音视频建议配合桌面端处理</p>
+              <div class="tm-drop-actions">
+                <button id="btn-pick-file" class="tm-btn tm-btn-primary" type="button">选择会议文件</button>
+                <button id="btn-start-upload" class="tm-btn is-hidden" type="button">开始导入</button>
+              </div>
+            </div>
+            <div id="upload-progress-wrap" class="tm-progress-wrap is-hidden" aria-live="polite">
+              <div class="tm-progress-head">
+                <span id="upload-progress-label" class="tm-muted">准备上传...</span>
+                <span id="upload-progress-pct" class="tm-num">0%</span>
+              </div>
+              <div class="tm-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="upload-progress-bar">
+                <div id="upload-progress-fill" class="tm-progress-fill"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Share URL Import Card -->
+          <div class="tm-card">
+            <div class="tm-card-head">
+              <div>
+                <h2 class="tm-card-title">分享链接导入</h2>
+                <p class="tm-muted">粘贴腾讯会议云录制或纪要分享链（cw/*、crm/*、ct/*）</p>
+              </div>
+            </div>
+            <form id="form-share-url" class="tm-stack">
+              <label class="tm-field" for="share-url-input">
+                <span>分享链接</span>
+                <input id="share-url-input" class="tm-input" type="text" placeholder="meeting.tencent.com/cw/... 或 crm/... 或 ct/..." required>
+              </label>
+              <label class="tm-field" for="share-passcode-input">
+                <span>访问密码（如有）</span>
+                <input id="share-passcode-input" class="tm-input" type="text" placeholder="无密码请留空">
+              </label>
+              <div class="tm-row-end">
+                <button id="btn-import-url" class="tm-btn" type="submit">导入分享链接</button>
+              </div>
+            </form>
+            <div id="share-companion-hint" class="tm-notice is-hidden">
+              <span>当前账号未启用 tmeet CLI 或页面为仅查看链接，推荐使用浏览器伴侣一键采集（零 Cookie 出境）。</span>
+              <button id="btn-jump-companion" class="tm-btn tm-btn-sm" type="button">前往伴侣与桌面端</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Recent Imports -->
+        <div class="tm-section-head">
+          <div class="tm-row">
+            <h2 class="tm-section-title">最近导入记录</h2>
+            <span id="meetings-count" class="tm-badge tm-num">0</span>
+          </div>
+          <span class="tm-muted">低精记录在导入官方云录制或伴侣数据后将自动无损升级</span>
+        </div>
+        <div id="meetings-list" class="tm-list"></div>
+      </section>
+
+      <!-- Tab 2: Companion & Desktop -->
+      <section id="panel-companion" class="tm-panel-view is-hidden" role="tabpanel" aria-labelledby="tab-btn-companion">
+        <div class="tm-two-col">
+          <div class="tm-card">
+            <div class="tm-card-head">
+              <div>
+                <h2 class="tm-card-title">浏览器伴侣（零腾讯 Cookie 出境）</h2>
+                <p class="tm-muted">复用本机已登录会话，一键采集他人分享页（cw/*、crm/*、ct/*）与个人免费版云录制</p>
+              </div>
+              <span class="tm-badge tm-badge-ok">合规正向</span>
+            </div>
+            <div class="tm-stack">
+              <div class="tm-subbox">
+                <div class="tm-subbox-head">
+                  <span class="tm-label-strong">油猴脚本（Tampermonkey / Violentmonkey）</span>
+                  <div class="tm-row">
+                    <button id="btn-download-userscript" class="tm-btn tm-btn-primary tm-btn-sm" type="button">下载 .user.js</button>
+                    <button id="btn-copy-userscript" class="tm-btn tm-btn-sm" type="button">复制脚本</button>
+                  </div>
+                </div>
+                <p class="tm-muted">安装油猴扩展后直接导入单文件脚本，打开腾讯会议云录制页面即可点击浮标推送。</p>
+              </div>
+              <div class="tm-subbox">
+                <span class="tm-label-strong">Chrome MV3 扩展安装步骤</span>
+                <ol class="tm-steps">
+                  <li>在浏览器扩展管理页开启「开发者模式」，加载插件目录 <code>companion/chrome-mv3</code>。</li>
+                  <li>扩展仅申请 <code>meeting.tencent.com/*</code> 最小权限，绝不读取 Cookie 或授权头。</li>
+                  <li>点击扩展图标粘贴右侧配置串，打开云录制页即可一键推送到 FDBase。</li>
+                </ol>
+              </div>
+            </div>
+          </div>
+
+          <div class="tm-card">
+            <div class="tm-card-head">
+              <div>
+                <h2 class="tm-card-title">一键复制伴侣配置串</h2>
+                <p class="tm-muted">请先在 FDBase 个人设置中创建最小权限 PAT（仅勾选 space:read、space:write）</p>
+              </div>
+            </div>
+            <div class="tm-stack">
+              <div class="tm-field-row">
+                <label class="tm-field" for="companion-base-url">
+                  <span>FDBase 服务地址</span>
+                  <input id="companion-base-url" class="tm-input" type="text" placeholder="例如：box.fdbase.com">
+                </label>
+                <label class="tm-field" for="companion-space-slug">
+                  <span>目标空间标识</span>
+                  <input id="companion-space-slug" class="tm-input" type="text" placeholder="例如：team-space">
+                </label>
+              </div>
+              <pre id="companion-snippet" class="tm-pre" aria-label="伴侣配置 JSON 片段"></pre>
+              <div class="tm-row-end">
+                <button id="btn-copy-snippet" class="tm-btn tm-btn-sm" type="button">一键复制配置串</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="tm-card">
+          <div class="tm-card-head">
+            <div>
+              <h2 class="tm-card-title">fdbase-desktop 桌面端联动（热目录与双轨录音）</h2>
+              <p class="tm-muted">自动监听本地录制目录并支持未开云录制时的 OS 级双轨音频采集（L=本人 / R=远端）</p>
+            </div>
+            <span id="desktop-status-pill" class="tm-badge">待连接</span>
+          </div>
+          <div class="tm-kv-grid">
+            <div class="tm-kv">
+              <span class="tm-muted">默认热目录</span>
+              <code>~/Documents/TencentMeeting/Recordings</code>
+            </div>
+            <div class="tm-kv">
+              <span class="tm-muted">服务端音频瘦身（ffmpeg）</span>
+              <span id="ffmpeg-status-val" class="tm-label-strong">检测中</span>
+            </div>
+            <div class="tm-kv">
+              <span class="tm-muted">合规保护红线</span>
+              <span>禁止静默开录 · 严禁跨会议声纹</span>
+            </div>
+          </div>
+          <div class="tm-row-between">
+            <span class="tm-muted">会前可一键复制合规告知话术并贴入腾讯会议聊天区：</span>
+            <button id="btn-copy-notice" class="tm-btn tm-btn-sm" type="button">复制合规告知话术</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Auto-Sync Settings (Progressive Disclosure) -->
+      <section id="panel-sync" class="tm-panel-view is-hidden" role="tabpanel" aria-labelledby="tab-btn-sync">
+        <form id="form-sync-config" class="tm-stack">
+          <div class="tm-mode-grid" role="radiogroup" aria-label="自动同步接入模式">
+            <label class="tm-mode-card" data-mode-card="tmeet_cli">
+              <div class="tm-mode-head">
+                <input type="radio" name="auth_mode" value="tmeet_cli">
+                <span class="tm-card-title">个人版 / 团队成员（tmeet CLI）</span>
+              </div>
+              <p class="tm-muted">官方 OAuth2 扫码登录 + WSS 事件总线实时同步，免公网域名与企业管理员权限。</p>
+              <div class="tm-row">
+                <span id="pill-tmeet-bin" class="tm-badge">CLI 状态未知</span>
+                <span id="pill-tmeet-wss" class="tm-badge">WSS 未连接</span>
+              </div>
+            </label>
+
+            <label class="tm-mode-card" data-mode-card="enterprise_aksk">
+              <div class="tm-mode-head">
+                <input type="radio" name="auth_mode" value="enterprise_aksk">
+                <span class="tm-card-title">商业版 / 企业版（API + Webhook）</span>
+              </div>
+              <p class="tm-muted">企业自建应用 AK/SK 签名 + 回调秒级归档全组织会议录制、逐字稿与 AI 纪要。</p>
+              <div class="tm-row">
+                <span id="pill-ent-ready" class="tm-badge">待配置</span>
+              </div>
+            </label>
+
+            <label class="tm-mode-card" data-mode-card="manual_only">
+              <div class="tm-mode-head">
+                <input type="radio" name="auth_mode" value="manual_only" checked>
+                <span class="tm-card-title">仅手动导入</span>
+              </div>
+              <p class="tm-muted">无需后台同步凭据，按需通过拖拽文件、分享链接或浏览器伴侣导入会议。</p>
+              <div class="tm-row">
+                <span class="tm-badge">零后台轮询</span>
+              </div>
+            </label>
+          </div>
+
+          <!-- Progressive Section: tmeet CLI -->
+          <div id="sync-section-tmeet" class="tm-card is-hidden">
+            <div class="tm-card-head">
+              <div>
+                <h2 class="tm-card-title">个人版 tmeet CLI 与配额保护</h2>
+                <p class="tm-muted">在宿主或容器执行 <code>tmeet auth login --no-browser</code> 完成扫码授权即可启用 WSS 实时监听。</p>
+              </div>
+              <button id="btn-trigger-tmeet" class="tm-btn tm-btn-sm" type="button">手动触发一次同步</button>
+            </div>
+            <div id="quota-warning-box" class="tm-alert tm-alert-warn">
+              <strong>500246 配额保护已开启：</strong>个人免费版严禁后台定时轮询。插件仅使用 WSS 被动事件或手动单次拉取，一旦命中 <code>500246</code> 配额上限将自动熔断冷却，避免账号锁死。
+              <span id="quota-cooldown-text"></span>
+            </div>
+          </div>
+
+          <!-- Progressive Section: Enterprise AK/SK + Webhook -->
+          <div id="sync-section-enterprise" class="tm-card is-hidden">
+            <div class="tm-card-head">
+              <div>
+                <h2 class="tm-card-title">企业自建应用凭据与 Webhook 自检</h2>
+                <p class="tm-muted">所有密钥均采用只写模式保存（留空则保持原值不变），界面绝不回显明文密钥。</p>
+              </div>
+              <button id="btn-check-enterprise" class="tm-btn tm-btn-sm" type="button">连通性自检</button>
+            </div>
+            <div class="tm-field-row">
+              <label class="tm-field" for="cfg-app-id">
+                <span>AppID</span>
+                <input id="cfg-app-id" name="app_id" class="tm-input" type="text" placeholder="腾讯会议企业应用 AppID">
+              </label>
+              <label class="tm-field" for="cfg-sdk-id">
+                <span>SdkID</span>
+                <input id="cfg-sdk-id" name="sdk_id" class="tm-input" type="text" placeholder="企业应用 SdkID（可选）">
+              </label>
+            </div>
+            <div class="tm-field-row">
+              <label class="tm-field" for="cfg-secret-id">
+                <span>SecretID <em id="hint-secret-id" class="tm-secret-tag">未配置</em></span>
+                <input id="cfg-secret-id" name="secret_id" class="tm-input" type="password" autocomplete="new-password" placeholder="只写不回显，留空保持不变">
+              </label>
+              <label class="tm-field" for="cfg-secret-key">
+                <span>SecretKey <em id="hint-secret-key" class="tm-secret-tag">未配置</em></span>
+                <input id="cfg-secret-key" name="secret_key" class="tm-input" type="password" autocomplete="new-password" placeholder="只写不回显，留空保持不变">
+              </label>
+            </div>
+            <div class="tm-field-row">
+              <label class="tm-field" for="cfg-webhook-token">
+                <span>Webhook Token <em id="hint-webhook-token" class="tm-secret-tag">未配置</em></span>
+                <input id="cfg-webhook-token" name="webhook_token" class="tm-input" type="password" autocomplete="new-password" placeholder="只写不回显，留空保持不变">
+              </label>
+              <label class="tm-field" for="cfg-encoding-aes-key">
+                <span>EncodingAESKey <em id="hint-encoding-aes-key" class="tm-secret-tag">未配置</em></span>
+                <input id="cfg-encoding-aes-key" name="encoding_aes_key" class="tm-input" type="password" autocomplete="new-password" placeholder="43 位回调加密密钥，留空保持不变">
+              </label>
+            </div>
+            <details class="tm-disclosure">
+              <summary>高级企业选项（STS-Token 与 Webhook 回调路径）</summary>
+              <div class="tm-disclosure-body">
+                <label class="tm-field" for="cfg-sts-token">
+                  <span>STS-Token（可选） <em id="hint-sts-token" class="tm-secret-tag">未配置</em></span>
+                  <input id="cfg-sts-token" name="sts_token" class="tm-input" type="password" autocomplete="new-password" placeholder="仅企业高密逐字稿接口需要">
+                </label>
+                <div class="tm-row-between tm-webhook-box">
+                  <div>
+                    <span class="tm-muted">企业管理后台 Webhook 回调路径：</span>
+                    <code id="webhook-endpoint-code">/webhooks/ext-tencent-meeting/wemeet</code>
+                  </div>
+                  <button id="btn-copy-webhook" class="tm-btn tm-btn-sm" type="button">复制路径</button>
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <!-- Dual-Sink & Permissions -->
+          <div class="tm-card">
+            <div class="tm-card-head">
+              <div>
+                <h2 class="tm-card-title">落点写入与权限策略</h2>
+                <p class="tm-muted">配置会议导入后的知识库镜像、会议中心写入与受限分享页策略</p>
+              </div>
+            </div>
+            <div class="tm-field-row">
+              <label class="tm-field" for="cfg-target-space">
+                <span>默认目标空间标识</span>
+                <input id="cfg-target-space" name="target_space_slug" class="tm-input" type="text" placeholder="例如：engineering">
+              </label>
+              <label class="tm-field" for="cfg-fdbase-pat">
+                <span>回写 PAT（仅写不回显） <em id="hint-fdbase-pat" class="tm-secret-tag">未配置</em></span>
+                <input id="cfg-fdbase-pat" name="fdbase_pat" class="tm-input" type="password" autocomplete="new-password" placeholder="用于写入知识库 VFS 与会议中心">
+              </label>
+            </div>
+            <div class="tm-stack-sm">
+              <label class="tm-check-label" for="cfg-vfs-mirror">
+                <input id="cfg-vfs-mirror" name="enable_vfs_markdown_mirror" type="checkbox" checked>
+                <span>同步写入知识库 Markdown（自动触发活知识库整理与语义向量检索）</span>
+              </label>
+              <label class="tm-check-label" for="cfg-meetings-sink">
+                <input id="cfg-meetings-sink" name="enable_meetings_center_sink" type="checkbox" checked>
+                <span>同步写入会议中心（生成毫秒级时间轴、发言人占比与可定位引用）</span>
+              </label>
+              <label class="tm-check-label" for="cfg-allow-disabled">
+                <input id="cfg-allow-disabled" name="allow_download_disabled_companion" type="checkbox">
+                <span>允许浏览器伴侣导入标记为「禁止下载」的仅查看分享页（默认关闭）</span>
+              </label>
+            </div>
+            <div class="tm-row-between tm-foot-bar">
+              <span id="sync-last-info" class="tm-muted tm-num"></span>
+              <button id="btn-save-config" class="tm-btn tm-btn-primary" type="submit">保存同步设置</button>
+            </div>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

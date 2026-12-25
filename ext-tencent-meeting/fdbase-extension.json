@@ -1,0 +1,193 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-tencent-meeting",
+  "slug": "ext-tencent-meeting",
+  "version": "0.1.0",
+  "name": {
+    "en": "Tencent Meeting Importer",
+    "zh-CN": "腾讯会议导入插件"
+  },
+  "description": {
+    "en": "Import Tencent Meeting transcripts, AI minutes, and recordings into Spaces and Meetings.",
+    "zh-CN": "多通道导入腾讯会议逐字稿、AI 纪要与录制到知识库及会议中心。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "healthcheck": "/healthz"
+  },
+  "storage": {
+    "pgIsolation": "app_schema",
+    "schemaName": "app_tencent_meeting",
+    "migrationsDir": "./migrations"
+  },
+  "provides": [
+    "cap.kb.connector/v1",
+    "http.invoke",
+    "http.assets",
+    "fdb.tool.provider",
+    "fdb.search.provider",
+    "fdb.resource.resolver"
+  ],
+  "declaredScopes": [
+    "space:read",
+    "space:write"
+  ],
+  "permissions": {
+    "requiredRole": "member",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": [
+      "api.meeting.qq.com",
+      "meeting.tencent.com",
+      "work.medialab.qq.com",
+      "*.meeting.qq.com",
+      "*.cos.ap-guangzhou.myqcloud.com",
+      "*.cos.ap-shanghai.myqcloud.com",
+      "*.cos.ap-beijing.myqcloud.com",
+      "*.myqcloud.com"
+    ]
+  },
+  "uiSlots": [
+    {
+      "id": "tencent-meeting-nav",
+      "slot": "nav.workspace",
+      "title": {
+        "en": "Tencent Meeting",
+        "zh-CN": "腾讯会议"
+      },
+      "icon": "video",
+      "path": "/apps/ext-tencent-meeting",
+      "order": 45,
+      "required_role": "member",
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "id": "tencent-meeting-workspace",
+      "slot": "view.route",
+      "title": {
+        "en": "Tencent Meeting Importer",
+        "zh-CN": "腾讯会议导入工作台"
+      },
+      "icon": "video",
+      "path": "/apps/ext-tencent-meeting",
+      "entry": "/apps/ext-tencent-meeting/index.html",
+      "order": 45,
+      "required_role": "member",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "api_base": "/api/v1/ext/routes/ext-tencent-meeting",
+        "static_base": "/apps/ext-tencent-meeting"
+      }
+    }
+  ],
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "auth_mode": {
+        "type": "string",
+        "title": "Sync Mode",
+        "description": "Select enterprise OpenAPI/Webhook, official tmeet CLI WSS event bus, or manual file/companion import.",
+        "enum": [
+          "enterprise_aksk",
+          "tmeet_cli",
+          "manual_only"
+        ],
+        "default": "manual_only"
+      },
+      "app_id": {
+        "type": "string",
+        "title": "Enterprise App ID",
+        "description": "Tencent Meeting self-built enterprise application AppId."
+      },
+      "sdk_id": {
+        "type": "string",
+        "title": "Enterprise SDK ID",
+        "description": "Optional Tencent Meeting SdkId for enterprise API requests."
+      },
+      "secret_id": {
+        "type": "string",
+        "title": "API SecretId",
+        "description": "Tencent Meeting API SecretId stored exclusively in FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "secret_key": {
+        "type": "string",
+        "title": "API SecretKey",
+        "description": "Tencent Meeting API SecretKey stored exclusively in FDBase L1 Vault.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "webhook_token": {
+        "type": "string",
+        "title": "Webhook Token",
+        "description": "Enterprise Webhook signature verification token.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "encoding_aes_key": {
+        "type": "string",
+        "title": "Webhook EncodingAESKey",
+        "description": "43-character Base64 AES-256-CBC key for decrypting Tencent Meeting webhook events.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "sts_token": {
+        "type": "string",
+        "title": "Optional STS Token",
+        "description": "Optional enterprise STS-Token for restricted transcript detail endpoints.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "fdbase_pat": {
+        "type": "string",
+        "title": "FDBase Space PAT",
+        "description": "Minimum-scope Personal Access Token for optional VFS Markdown mirror and Meetings Center writes.",
+        "format": "password",
+        "writeOnly": true,
+        "x-secret": true
+      },
+      "target_space_slug": {
+        "type": "string",
+        "title": "Default Target Space",
+        "description": "Default Space slug for imported meetings and VFS Markdown mirrors."
+      },
+      "enable_vfs_markdown_mirror": {
+        "type": "boolean",
+        "title": "Enable VFS Markdown Mirror",
+        "description": "Also mirror normalized Markdown to Space VFS to trigger Living KB Gardener P1 and RAG indexing.",
+        "default": true
+      },
+      "enable_meetings_center_sink": {
+        "type": "boolean",
+        "title": "Enable Meetings Center Sink",
+        "description": "Write millisecond-indexed transcripts and AI minutes to the built-in FDBase Meetings Center.",
+        "default": true
+      },
+      "allow_download_disabled_companion": {
+        "type": "boolean",
+        "title": "Allow Companion Import on View-Only Pages",
+        "description": "Tenant policy toggle controlling whether browser companion imports are accepted when download_allowed is false.",
+        "default": false
+      }
+    }
+  }
+}

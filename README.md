@@ -26,6 +26,7 @@ Sync documents, cloud drives, structured tables, and permissions from external w
 - [`ext-conn-notion`](ext-conn-notion/) — Notion
 - [`ext-conn-confluence`](ext-conn-confluence/) — Confluence
 - [`ext-conn-m365`](ext-conn-m365/) — Microsoft 365 (OneDrive & SharePoint)
+- [`ext-tencent-meeting`](ext-tencent-meeting/) — Tencent Meeting Importer (multi-channel enterprise OpenAPI/Webhook, official `tmeet` CLI WSS, browser companion, multi-format file/audio parser, dual sinks into Space KB + Meetings Center, and embedded Tone UI v1.3 workbench)
 
 ### Office Suite & Adapters (5)
 Preview, collaboratively edit, and AI-generate Office documents (Word, Excel, PowerPoint, PDF, OFD, UOF) inside FDBase spaces:
@@ -119,6 +120,7 @@ Every plugin folder follows the same layout so FDBase and the website store can 
   - `ghcr.io/fdbase/ext-ai-exam-bench:<version>`
   - `ghcr.io/fdbase/ext-ai-ledger:<version>`
   - `ghcr.io/fdbase/ext-erp-sync:<version>`
+  - `ghcr.io/fdbase/ext-tencent-meeting:<version>`
 - **Tier D Linux GPU container (`ext-local-asr`)**: Built from [`ext-local-asr/Dockerfile`](ext-local-asr/Dockerfile) with [`ext-local-asr/compose.local-asr-gpu.yml`](ext-local-asr/compose.local-asr-gpu.yml) (`USER 10002:10002`, `cap_drop: [ALL]`, `no-new-privileges:true`).
 - **Release tags**:
   - Full release (all 38 sidecar plugins + 1 Tier 1.5 ESM): `v<semver>` (e.g. `v0.10.0`)
