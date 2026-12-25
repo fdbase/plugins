@@ -33,7 +33,6 @@ const (
 	MethodChannelInbound  = "channel.inbound"
 	MethodChannelOutbound = "channel.outbound"
 	MethodChannelUpdate   = "channel.update"
-	MethodChannelHealth   = "channel.health"
 )
 
 // Config configures the standalone Enterprise Email (SMTP/IMAP & XOAUTH2) channel sidecar.
@@ -200,7 +199,6 @@ type rawEventEnvelope struct {
 // Plugin implements the standalone Enterprise Email sidecar over ext/wire v2.
 type Plugin struct {
 	cfg         Config
-	manifest    *extsdk.Manifest
 	manifestV2  *extsdk.ManifestV2
 	client      *wireclient.Client
 	httpClient  *http.Client
@@ -214,7 +212,7 @@ type Plugin struct {
 
 // NewPlugin validates the embedded manifest and constructs an Enterprise Email channel sidecar.
 func NewPlugin(cfg Config) (*Plugin, error) {
-	m, err := extsdk.ParseManifest(embeddedManifest)
+	m, err := extsdk.ParseManifestV2(embeddedManifest)
 	if err != nil {
 		return nil, fmt.Errorf("parse embedded channel-email manifest: %w", err)
 	}
@@ -235,13 +233,12 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
 
-	mCopy := *m
-	mCopy.Slug = cfg.Slug
-	mCopy.Version = cfg.Version
+	mv2 := *m
+	mv2.Slug = cfg.Slug
+	mv2.Version = cfg.Version
 	if cfg.Endpoint != "" {
-		mCopy.Runtime.Endpoint = cfg.Endpoint
+		mv2.Runtime.Endpoint = cfg.Endpoint
 	}
-	mv2 := extsdk.FromManifestV1(&mCopy)
 	switch cfg.Transport {
 	case string(extsdk.TransportUnixSocket):
 		mv2.Runtime.Transport = extsdk.TransportUnixSocket
@@ -251,12 +248,12 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		mv2.Runtime.Transport = extsdk.TransportReverseWS
 	}
 
-	hc := newHardenedHTTPClient(cfg.AllowCustomBase, mCopy.Permissions.EgressDomains, cfg.HTTPClient)
+	hc := newHardenedHTTPClient(cfg.AllowCustomBase, mv2.Permissions.EgressDomains, cfg.HTTPClient)
 
 	var ts *OAuth2TokenSource
 	if strings.EqualFold(cfg.AuthMode, "xoauth2") &&
 		(strings.TrimSpace(cfg.OAuthRefreshToken) != "" || strings.TrimSpace(cfg.OAuthAccessToken) != "") {
-		ts, err = newOAuth2TokenSource(cfg, mCopy.Permissions.EgressDomains, hc)
+		ts, err = newOAuth2TokenSource(cfg, mv2.Permissions.EgressDomains, hc)
 		if err != nil {
 			return nil, err
 		}
@@ -264,8 +261,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 
 	p := &Plugin{
 		cfg:         cfg,
-		manifest:    &mCopy,
-		manifestV2:  mv2,
+		manifestV2:  &mv2,
 		httpClient:  hc,
 		tokenSource: ts,
 		nowFn:       cfg.Now,
@@ -280,11 +276,10 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		SocketPath:        cfg.SocketPath,
 		Token:             cfg.Token,
 		HeartbeatInterval: cfg.HeartbeatInterval,
-		Manifest:          mv2,
+		Manifest:          &mv2,
 		Capabilities: []string{
 			MethodChannelOutbound,
 			MethodChannelUpdate,
-			MethodChannelHealth,
 			MethodChannelInbound,
 			wireclient.MethodPluginHealth,
 		},
@@ -301,8 +296,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 			CheckedAt: p.nowFn(),
 		}
 	}).HandleMethod(MethodChannelOutbound, p.handleOutboundRPC).
-		HandleMethod(MethodChannelUpdate, p.handleUpdateRPC).
-		HandleMethod(MethodChannelHealth, p.handleChannelHealthRPC)
+		HandleMethod(MethodChannelUpdate, p.handleUpdateRPC)
 
 	return p, nil
 }
@@ -617,17 +611,6 @@ func (p *Plugin) handleUpdateRPC(ctx context.Context, raw json.RawMessage) (json
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInternalError, Message: scrubSecrets(err.Error(), p.secrets()...)}
 	}
 	b, _ := json.Marshal(res)
-	return b, nil
-}
-
-func (p *Plugin) handleChannelHealthRPC(_ context.Context, _ json.RawMessage) (json.RawMessage, error) {
-	b, _ := json.Marshal(map[string]any{
-		"ok":        true,
-		"slug":      p.cfg.Slug,
-		"version":   p.cfg.Version,
-		"driver":    "email",
-		"connected": true,
-	})
 	return b, nil
 }
 

@@ -147,6 +147,40 @@ class PackageTier2VersionTest(unittest.TestCase):
             errs = vm.verify_dist_packages(out_dir)
             self.assertTrue(any("drifts from embedded manifest" in e for e in errs), f"got: {errs}")
 
+    def test_05_channel_plugins_package_standalone_binaries_and_v2_manifests(self) -> None:
+        selected = ["channel-slack", "channel-dingtalk", "channel-feishu"]
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "dist"
+            res = subprocess.run(
+                [
+                    "bash",
+                    str(SCRIPTS_DIR / "package-tier2.sh"),
+                    "--plugins",
+                    ",".join(selected),
+                    "--targets",
+                    "linux/amd64",
+                    "--version",
+                    "0.0.0-ci",
+                    "--out-dir",
+                    str(out_dir),
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"stderr:\n{res.stderr}\nstdout:\n{res.stdout}")
+            for slug in selected:
+                pkg = out_dir / f"{slug}-0.0.0-ci-linux-amd64.fdbpkg"
+                self.assertTrue(pkg.is_file(), f"expected {pkg.name}")
+                with tarfile.open(pkg, "r:gz") as tf:
+                    names = set(tf.getnames())
+                    self.assertIn(f"sidecar/bin/{slug}", names)
+                    self.assertNotIn("sidecar/bin/fdbase-channel-plugin", names)
+                    embedded = json.loads(tf.extractfile("fdbase-extension.json").read().decode("utf-8"))
+                    self.assertEqual(embedded["schemaVersion"], "fdbase.ext/v2")
+                    self.assertEqual(embedded["runtime"]["endpoint"], "ws://127.0.0.1:8080/api/v1/ext/wire/ws")
+            self.assertEqual(vm.verify_dist_packages(out_dir), [])
+
 
 if __name__ == "__main__":
     unittest.main()

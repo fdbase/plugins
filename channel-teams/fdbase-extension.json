@@ -1,5 +1,5 @@
 {
-  "schemaVersion": "fdbase.ext/v1",
+  "schemaVersion": "fdbase.ext/v2",
   "id": "fdbase.channel-teams",
   "slug": "channel-teams",
   "version": "0.9.0",
@@ -15,9 +15,20 @@
   "runtime": {
     "tier": "sidecar",
     "transport": "reverse_ws",
-    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/channels/channel-teams/ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
     "healthcheck": "/healthz"
   },
+  "provides": [
+    "cap.channel.driver/v1",
+    "ext.channel.channel-teams",
+    "ext.channel.adapter.teams"
+  ],
+  "declaredScopes": [
+    "channel:send",
+    "channel:receive",
+    "approval:decide",
+    "conv:write"
+  ],
   "configSchema": {
     "type": "object",
     "required": [

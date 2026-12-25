@@ -294,6 +294,30 @@ jobs:
                   "bin": "ext-webhook-ingest",
                   "target": "ext-webhook-ingest",
               },
+              "ext-slides": {
+                  "image": "ext-slides",
+                  "pkg": "./ext-slides",
+                  "bin": "ext-slides",
+                  "target": "ext-slides",
+              },
+              "ext-doc": {
+                  "image": "ext-doc",
+                  "pkg": "./ext-doc",
+                  "bin": "ext-doc",
+                  "target": "ext-doc",
+              },
+              "ext-whiteboard": {
+                  "image": "ext-whiteboard",
+                  "pkg": "./ext-whiteboard",
+                  "bin": "ext-whiteboard",
+                  "target": "ext-whiteboard",
+              },
+              "ext-sheet": {
+                  "image": "ext-sheet",
+                  "pkg": "./ext-sheet",
+                  "bin": "ext-sheet",
+                  "target": "ext-sheet",
+              },
           }
           for entry in all_oci.values():
               entry.setdefault("context", ".")

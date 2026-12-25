@@ -8,8 +8,8 @@
     "zh-CN": "富块文档工作台"
   },
   "description": {
-    "en": "Feishu/Notion-grade pure Apache-2.0 rich block document plugin with flat Block Map, Base62 Fractional Indexing, lossless .fdbdoc.md sync, block-level three-way merge, and zero-WebView mobile Tone IR.",
-    "zh-CN": "纯 Apache-2.0 飞书/Notion 级富块文档插件：支持扁平 Block Map、Base62 Fractional Indexing、.fdbdoc.md 双向无损同步、块级乐观锁三方合并与移动端零 WebView Tone IR 渲染。"
+    "en": "Feishu/Notion-grade pure Apache-2.0 rich block document plugin with flat Block Map, Base62 Fractional Indexing, lossless .fdbdoc.md sync, pure Go y-protocols binary relay realtime collaboration (Hot CRDT / Cold .fdbdoc.md), block-level three-way merge, and zero-WebView mobile Tone IR.",
+    "zh-CN": "纯 Apache-2.0 飞书/Notion 级富块文档插件：支持扁平 Block Map、Base62 Fractional Indexing、.fdbdoc.md 双向无损同步、纯 Go y-protocols 二进制帧透明中继实时协同（Hot CRDT / Cold .fdbdoc.md 状态机）、块级乐观锁三方合并与移动端零 WebView Tone IR 渲染。"
   },
   "license": "Apache-2.0",
   "runtime": {
@@ -44,11 +44,21 @@
         "maximum": 10000,
         "title": "Max Blocks Per Document",
         "description": "Upper limit on blocks allowed in a single rich block document."
+      },
+      "collab_idle_timeout_sec": {
+        "type": "integer",
+        "default": 30,
+        "minimum": 5,
+        "maximum": 300,
+        "title": "Collaboration Room Cold Eviction Timeout (Seconds)",
+        "description": "Idle duration after all members leave a HOT collaboration room before automatically flushing and releasing room memory to COLD state."
       }
     }
   },
   "provides": [
     "cap.doc.blocks/v1",
+    "cap.doc.collab/v1",
+    "collab.channel",
     "fdb.tool.provider",
     "http.invoke",
     "http.assets"
@@ -150,6 +160,10 @@
         "tone_ir_endpoint": "/api/v1/ext/routes/ext-doc/mobile-view",
         "api_base": "/api/v1/ext/routes/ext-doc",
         "static_base": "/apps/ext-doc",
+        "collab_status_endpoint": "/api/v1/ext/routes/ext-doc/collab/status",
+        "collab_frame_endpoint": "/api/v1/ext/routes/ext-doc/collab/frame",
+        "collab_ws_endpoint": "/api/v1/ext/routes/ext-doc/collab/ws",
+        "collab_materialize_endpoint": "/api/v1/ext/routes/ext-doc/collab/materialize",
         "modes": [
           "view",
           "edit"
@@ -180,7 +194,11 @@
         "mobile_fallback": "tone_ir",
         "tone_ir_endpoint": "/api/v1/ext/routes/ext-doc/mobile-view",
         "api_base": "/api/v1/ext/routes/ext-doc",
-        "static_base": "/apps/ext-doc"
+        "static_base": "/apps/ext-doc",
+        "collab_status_endpoint": "/api/v1/ext/routes/ext-doc/collab/status",
+        "collab_frame_endpoint": "/api/v1/ext/routes/ext-doc/collab/frame",
+        "collab_ws_endpoint": "/api/v1/ext/routes/ext-doc/collab/ws",
+        "collab_materialize_endpoint": "/api/v1/ext/routes/ext-doc/collab/materialize"
       }
     }
   ]

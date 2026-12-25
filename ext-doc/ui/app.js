@@ -4,7 +4,19 @@
 // nested containers (Callout, Toggle, Columns), drag handle reordering, TOC outline,
 // and mod-collab block-anchor comment linkage via MessageChannel.
 
-import { DocHostClient } from "./rpc.js";
+import {
+  DocHostClient,
+  Y_MSG_AWARENESS,
+  Y_MSG_AUTH,
+  Y_MSG_SYNC,
+  Y_SYNC_STEP1,
+  Y_SYNC_STEP2,
+  Y_SYNC_UPDATE,
+  base64ToBytes,
+  bytesToBase64,
+  decodeYFrame,
+  encodeYFrame,
+} from "./rpc.js";
 import {
   buildBlockAnchorURI,
   countBlocks,
@@ -122,11 +134,29 @@ const state = {
   slashActiveIdx: 0,
   conflicts: [],
   sourceTimer: null,
+  collab: {
+    mode: "mode_a", // "mode_a" | "channel" | "http_relay"
+    roomId: "default",
+    channelId: "",
+    clientId: `cli_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    userId: "local",
+    displayName: "You",
+    role: "editor",
+    isLeader: false,
+    members: [],
+    updateSeq: 0,
+    applyingRemote: false,
+    broadcastTimer: null,
+    materializeTimer: null,
+    pollTimer: null,
+  },
 };
 
 const els = {
   titleInput: document.getElementById("doc-title-input"),
   versionPill: document.getElementById("doc-version-pill"),
+  collabModePill: document.getElementById("collab-mode-pill"),
+  collabPresence: document.getElementById("collab-presence"),
   syncStatus: document.getElementById("doc-sync-status"),
   workspace: document.getElementById("doc-workspace"),
   visualPane: document.getElementById("visual-pane"),
@@ -165,10 +195,13 @@ function setStatus(msg) {
   els.syncStatus.textContent = msg;
 }
 
-function syncSourceFromModel() {
+function syncSourceFromModel({ broadcast = true } = {}) {
   const md = serializeFdbDocMarkdown(state.doc);
   if (els.sourceEditor.value !== md) els.sourceEditor.value = md;
   els.sourceError.textContent = "";
+  if (broadcast && !state.collab.applyingRemote) {
+    scheduleCollabBroadcast(md);
+  }
 }
 
 function renderTOC() {
@@ -199,12 +232,12 @@ function scrollToBlock(blkID) {
   setTimeout(() => target.classList.remove("highlight"), 1100);
 }
 
-function renderAll({ skipSource = false } = {}) {
+function renderAll({ skipSource = false, broadcast = true } = {}) {
   els.titleInput.value = state.doc.title || "";
   els.versionPill.textContent = `v${state.doc.version || 1}`;
   els.canvas.replaceChildren(...renderBlockList(state.doc.blocks, state.doc.blocks));
   renderTOC();
-  if (!skipSource) syncSourceFromModel();
+  if (!skipSource) syncSourceFromModel({ broadcast });
 }
 
 function renderBlockList(list) {
@@ -881,13 +914,356 @@ document.getElementById("btn-save-doc").addEventListener("click", async () => {
   }
 });
 
+// --- Realtime Collaboration (L2 collab_channel + graceful Mode A fallback) ---
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+function renderPresence() {
+  if (!els.collabModePill || !els.collabPresence) return;
+  const c = state.collab;
+  const isHot = c.mode === "channel" || c.mode === "http_relay";
+  const count = c.members.length;
+  els.collabModePill.classList.toggle("doc-mode-hot", isHot);
+  if (isHot) {
+    const roleTag = c.isLeader ? "Leader" : c.role;
+    els.collabModePill.textContent = `HOT · ${count || 1} online (${roleTag})`;
+  } else {
+    els.collabModePill.textContent = "Mode A";
+  }
+
+  els.collabPresence.replaceChildren();
+  const visible = c.members.slice(0, 5);
+  for (const m of visible) {
+    const label = String(m.display_name || m.user_id || "U").trim();
+    const initial = label.slice(0, 2).toUpperCase();
+    const roleCls = m.is_leader ? "doc-avatar-leader" : m.role === "viewer" ? "doc-avatar-viewer" : "";
+    els.collabPresence.appendChild(
+      el("span", {
+        class: `doc-avatar ${roleCls}`.trim(),
+        title: `${label} · ${m.is_leader ? "Leader (editor)" : m.role}`,
+        text: initial,
+      })
+    );
+  }
+  if (c.members.length > 5) {
+    els.collabPresence.appendChild(
+      el("span", { class: "doc-meta-pill", text: `+${c.members.length - 5}` })
+    );
+  }
+}
+
+function updateRoomPresenceFromStatus(status) {
+  if (!status || typeof status !== "object") return;
+  const c = state.collab;
+  if (Array.isArray(status.members)) c.members = status.members;
+  if (typeof status.update_seq === "number") c.updateSeq = status.update_seq;
+  c.isLeader = Boolean(status.leader_id && status.leader_id === c.clientId);
+  renderPresence();
+}
+
+function encodeDocSyncFrame(syncSub, markdown) {
+  const payload = textEncoder.encode(JSON.stringify({
+    v: 1,
+    client_id: state.collab.clientId,
+    doc_id: state.doc.doc_id || "default",
+    version: state.doc.version || 1,
+    markdown,
+  }));
+  return encodeYFrame(Y_MSG_SYNC, syncSub, payload);
+}
+
+function encodeAwarenessFrame(activeBlockId) {
+  const payload = textEncoder.encode(JSON.stringify({
+    client_id: state.collab.clientId,
+    user_id: state.collab.userId,
+    display_name: state.collab.displayName,
+    role: state.collab.role,
+    block_id: activeBlockId || "",
+  }));
+  return encodeYFrame(Y_MSG_AWARENESS, null, payload);
+}
+
+async function sendCollabBytes(bytes) {
+  const c = state.collab;
+  if (c.mode === "channel" && c.channelId) {
+    await host.sendCollabFrame(c.channelId, bytes);
+    return;
+  }
+  if (c.mode === "http_relay" && host.isConnected()) {
+    const res = await host.api("POST", "/collab/frame", {
+      body: {
+        room_id: c.roomId,
+        doc_id: state.doc.doc_id || "default",
+        client_id: c.clientId,
+        display_name: c.displayName,
+        action: "frame",
+        frame_base64: bytesToBase64(bytes),
+      },
+    });
+    if (res && res.status) updateRoomPresenceFromStatus(res.status);
+    if (res && Array.isArray(res.frames_base64)) {
+      for (const b64 of res.frames_base64) handleIncomingYFrame(base64ToBytes(b64));
+    }
+  }
+}
+
+function scheduleCollabBroadcast(markdown) {
+  const c = state.collab;
+  if (c.mode === "mode_a" || c.role !== "editor") return;
+  clearTimeout(c.broadcastTimer);
+  c.broadcastTimer = setTimeout(async () => {
+    try {
+      await sendCollabBytes(encodeDocSyncFrame(Y_SYNC_UPDATE, markdown));
+      if (c.isLeader) scheduleLeaderMaterialize();
+    } catch (err) {
+      if (err && err.status === 403) {
+        c.role = "viewer";
+        renderPresence();
+        setStatus("Read-only viewer: edits not broadcast");
+      }
+    }
+  }, 240);
+}
+
+function scheduleLeaderMaterialize() {
+  const c = state.collab;
+  if (!c.isLeader || !host.isConnected()) return;
+  clearTimeout(c.materializeTimer);
+  c.materializeTimer = setTimeout(async () => {
+    try {
+      const md = serializeFdbDocMarkdown(state.doc);
+      const res = await host.api("POST", "/collab/materialize", {
+        body: {
+          room_id: c.roomId,
+          doc_id: state.doc.doc_id || "default",
+          client_id: c.clientId,
+          require_leader: true,
+          base_version: state.doc.version || 1,
+          base_markdown: state.baseMarkdown,
+          markdown: md,
+        },
+      });
+      if (res && res.document) {
+        state.doc.version = res.document.version || state.doc.version;
+        state.baseMarkdown = res.markdown || md;
+        els.versionPill.textContent = `v${state.doc.version}`;
+        if (res.collab_status) updateRoomPresenceFromStatus(res.collab_status);
+        setStatus(`Materialized v${state.doc.version}`);
+      }
+    } catch (_) {
+      // Leader may have rotated or optimistic lock changed; Mode A manual Save remains available.
+    }
+  }, 2400);
+}
+
+function handleIncomingYFrame(bytes) {
+  const parsed = decodeYFrame(bytes);
+  if (!parsed) return;
+  const c = state.collab;
+
+  if (parsed.msgType === Y_MSG_AUTH) {
+    setStatus("Permission notice: read-only collaboration session");
+    return;
+  }
+
+  if (parsed.msgType === Y_MSG_AWARENESS) {
+    try {
+      const info = JSON.parse(textDecoder.decode(parsed.payload));
+      if (info && info.client_id && info.client_id !== c.clientId) {
+        const idx = c.members.findIndex((m) => m.client_id === info.client_id);
+        const entry = {
+          client_id: info.client_id,
+          user_id: info.user_id || info.client_id,
+          display_name: info.display_name || info.user_id || "Peer",
+          role: info.role || "editor",
+          is_leader: false,
+        };
+        if (idx >= 0) c.members[idx] = { ...c.members[idx], ...entry };
+        else c.members.push(entry);
+        renderPresence();
+      }
+    } catch (_) {
+      // Non-JSON opaque Yjs Awareness frame from another client: ignore gracefully.
+    }
+    return;
+  }
+
+  if (parsed.msgType === Y_MSG_SYNC) {
+    if (parsed.syncSub === Y_SYNC_STEP1) {
+      if (c.isLeader && c.role === "editor") {
+        const md = serializeFdbDocMarkdown(state.doc);
+        sendCollabBytes(encodeDocSyncFrame(Y_SYNC_STEP2, md)).catch(() => {});
+      }
+      return;
+    }
+    if (parsed.syncSub === Y_SYNC_UPDATE || parsed.syncSub === Y_SYNC_STEP2) {
+      try {
+        const msg = JSON.parse(textDecoder.decode(parsed.payload));
+        if (!msg || msg.client_id === c.clientId || typeof msg.markdown !== "string") return;
+        const nextDoc = parseFdbDocMarkdown(msg.markdown);
+        nextDoc.version = Math.max(state.doc.version || 1, Number(msg.version || 1));
+        c.applyingRemote = true;
+        state.doc = nextDoc;
+        renderAll({ broadcast: false });
+        c.applyingRemote = false;
+        setStatus(`Live synced (v${state.doc.version})`);
+      } catch (_) {
+        // Opaque raw Yjs CRDT binary update (handled by native Yjs runtime when attached).
+      }
+    }
+  }
+}
+
+function degradeToModeA(reason) {
+  const c = state.collab;
+  clearInterval(c.pollTimer);
+  c.pollTimer = null;
+  c.mode = "mode_a";
+  c.channelId = "";
+  c.isLeader = false;
+  c.members = [];
+  renderPresence();
+  if (reason) setStatus(reason);
+}
+
+async function connectCollab(roomId) {
+  const c = state.collab;
+  c.roomId = roomId || "default";
+
+  // 1. Prefer FDBase Host L2 MessageChannel collab_channel (zero-cookie WS proxy).
+  try {
+    const ticket = await host.requestCollabTicket("auto");
+    if (ticket && (ticket.channel_url || ticket.ticket)) {
+      const opened = await host.openCollabChannel({
+        ticket: ticket.ticket,
+        channel_url: ticket.channel_url,
+        encoding: "binary",
+      });
+      const chanId = opened && (opened.channelId || opened.channel_id);
+      if (chanId) {
+        c.mode = "channel";
+        c.channelId = chanId;
+        c.roomId = ticket.room_id || opened.roomId || c.roomId;
+        c.role = (ticket.role || opened.role) === "viewer" ? "viewer" : "editor";
+        c.members = [{
+          client_id: c.clientId,
+          user_id: c.userId,
+          display_name: c.displayName,
+          role: c.role,
+          is_leader: c.role === "editor",
+        }];
+        c.isLeader = c.role === "editor";
+        renderPresence();
+        setStatus(`Realtime collab (${c.role})`);
+        return;
+      }
+    }
+  } catch (_) {
+    // Host has not enabled L2 collab_channel yet: fall through cleanly to HTTP relay or Mode A.
+  }
+
+  // 2. Fallback: HTTP frame relay via api_proxy (/collab/frame) if available.
+  try {
+    const joined = await host.api("POST", "/collab/frame", {
+      body: {
+        room_id: c.roomId,
+        doc_id: state.doc.doc_id || "default",
+        client_id: c.clientId,
+        display_name: c.displayName,
+        action: "join",
+      },
+    });
+    if (joined && joined.status) {
+      c.mode = "http_relay";
+      c.role = joined.role === "viewer" ? "viewer" : "editor";
+      updateRoomPresenceFromStatus(joined.status);
+      if (Array.isArray(joined.frames_base64)) {
+        for (const b64 of joined.frames_base64) handleIncomingYFrame(base64ToBytes(b64));
+      }
+      sendCollabBytes(encodeAwarenessFrame("")).catch(() => {});
+      c.pollTimer = setInterval(async () => {
+        if (!host.isConnected() || c.mode !== "http_relay") return;
+        try {
+          const polled = await host.api("POST", "/collab/frame", {
+            body: {
+              room_id: c.roomId,
+              client_id: c.clientId,
+              action: "poll",
+              since_seq: c.updateSeq,
+            },
+          });
+          if (polled && polled.status) updateRoomPresenceFromStatus(polled.status);
+          if (polled && Array.isArray(polled.frames_base64)) {
+            for (const b64 of polled.frames_base64) handleIncomingYFrame(base64ToBytes(b64));
+          }
+        } catch (_) {
+          degradeToModeA("Mode A · Snapshot sync");
+        }
+      }, 3000);
+      setStatus(`Collab room active (${c.role})`);
+      return;
+    }
+  } catch (_) {
+    // Clean silent fallback to Mode A snapshot + three-way merge.
+  }
+
+  degradeToModeA("Synced · Mode A");
+}
+
+host.onCollabEvent((eventName, params) => {
+  // Align with host L2 IFRAME_RPC_COLLAB_EVENT ("collab_channel_event") + legacy per-type event names.
+  if (eventName === "collab_channel_event") {
+    if (params.type === "open") {
+      sendCollabBytes(encodeAwarenessFrame("")).catch(() => {});
+      return;
+    }
+    if (params.type === "frame") {
+      if (params.data instanceof Uint8Array) {
+        handleIncomingYFrame(params.data);
+      } else if (params.data instanceof ArrayBuffer) {
+        handleIncomingYFrame(new Uint8Array(params.data));
+      } else if (typeof params.base64 === "string") {
+        handleIncomingYFrame(base64ToBytes(params.base64));
+      } else if (params.encoding === "base64" && typeof params.data === "string") {
+        handleIncomingYFrame(base64ToBytes(params.data));
+      }
+      return;
+    }
+    if (params.type === "close" || params.type === "error") {
+      degradeToModeA(params.code === 4403 ? "Access revoked · Mode A" : "Mode A · Snapshot fallback");
+    }
+    return;
+  }
+  if (eventName === "collab_channel_frame") {
+    if (params.frame_base64) {
+      handleIncomingYFrame(base64ToBytes(params.frame_base64));
+    } else if (params.frame instanceof Uint8Array) {
+      handleIncomingYFrame(params.frame);
+    }
+    return;
+  }
+  if (eventName === "collab_channel_close" || eventName === "collab_channel_error") {
+    degradeToModeA("Mode A · Snapshot fallback");
+  }
+});
+
+window.addEventListener("pagehide", () => {
+  const c = state.collab;
+  clearInterval(c.pollTimer);
+  if (c.mode === "channel" && c.channelId && host.isConnected()) {
+    host.closeCollabChannel(c.channelId).catch(() => {});
+  }
+});
+
 // --- Host Bridge Bootstrap ---
 
 async function init() {
-  renderAll();
+  renderPresence();
+  renderAll({ broadcast: false });
   const port = await host.waitForPort(400);
   if (!port) {
-    setStatus("Offline Preview (Standalone)");
+    degradeToModeA("Offline Preview (Mode A)");
     return;
   }
   setStatus("Connected to FDBase Host");
@@ -896,17 +1272,20 @@ async function init() {
     const ctx = await host.getContext();
     if (ctx && ctx.space) state.space = ctx.space;
     if (ctx && ctx.rel_path) state.relPath = ctx.rel_path;
+    if (ctx && ctx.user_id) state.collab.userId = ctx.user_id;
+    if (ctx && ctx.user_name) state.collab.displayName = ctx.user_name;
     const docId = (ctx && ctx.doc_id) || "default";
     const remote = await host.api("GET", `/docs/${encodeURIComponent(docId)}`);
     if (remote && remote.markdown) {
       state.doc = parseFdbDocMarkdown(remote.markdown);
       state.doc.version = (remote.document && remote.document.version) || 1;
       state.baseMarkdown = remote.markdown;
-      renderAll();
+      renderAll({ broadcast: false });
       setStatus(`Synced v${state.doc.version}`);
     }
+    await connectCollab(docId);
   } catch (err) {
-    setStatus(`Host ready (${err.message})`);
+    degradeToModeA(`Host ready (${err.message})`);
   }
 }
 

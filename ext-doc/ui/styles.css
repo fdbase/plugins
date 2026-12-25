@@ -107,6 +107,45 @@ body {
   color: var(--doc-ink-muted);
 }
 
+.doc-mode-hot {
+  background-color: var(--doc-success-soft);
+  color: var(--doc-success);
+  border-color: var(--doc-success);
+  font-weight: 600;
+}
+
+.doc-presence {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.doc-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  background-color: var(--doc-accent-soft);
+  color: var(--doc-accent);
+  border: 1px solid var(--doc-border-strong);
+}
+
+.doc-avatar-leader {
+  background-color: var(--doc-success-soft);
+  color: var(--doc-success);
+  border-color: var(--doc-success);
+}
+
+.doc-avatar-viewer {
+  background-color: var(--doc-subtle);
+  color: var(--doc-ink-sec);
+}
+
 .doc-title-input {
   font-size: 15px;
   font-weight: 600;
