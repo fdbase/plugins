@@ -146,6 +146,92 @@ body {
   color: var(--doc-ink-sec);
 }
 
+.doc-collab-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 16px;
+  background-color: var(--doc-subtle);
+  border-bottom: 1px solid var(--doc-border);
+  font-size: 12px;
+}
+
+.doc-collab-bar-left,
+.doc-collab-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.doc-collab-bar-text {
+  color: var(--doc-ink-sec);
+  font-weight: 500;
+}
+
+.doc-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background-color: var(--doc-ink-muted);
+  flex-shrink: 0;
+}
+
+.doc-dot[data-state="connected"] {
+  background-color: var(--doc-success);
+}
+
+.doc-dot[data-state="reconnecting"] {
+  background-color: var(--doc-warning);
+}
+
+.doc-dot[data-state="revoked"] {
+  background-color: var(--doc-danger);
+}
+
+.doc-block-remote-active {
+  border-color: var(--doc-accent);
+  background-color: var(--doc-accent-soft);
+}
+
+.doc-peer-cursors {
+  position: absolute;
+  top: -10px;
+  right: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.doc-peer-tag {
+  font-size: 12px;
+  line-height: 1.2;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--doc-accent);
+  background-color: var(--doc-surface);
+  color: var(--doc-accent);
+}
+
+.doc-peer-slot-1 {
+  border-color: var(--doc-success);
+  color: var(--doc-success);
+}
+
+.doc-peer-slot-2 {
+  border-color: var(--doc-warning);
+  color: var(--doc-warning);
+}
+
+.doc-peer-slot-3 {
+  border-color: var(--doc-danger);
+  color: var(--doc-danger);
+}
+
 .doc-title-input {
   font-size: 15px;
   font-weight: 600;

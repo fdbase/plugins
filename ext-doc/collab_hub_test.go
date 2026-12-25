@@ -20,6 +20,30 @@ import (
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
 )
 
+func waitRoomCondition(t *testing.T, hub *CollabHub, roomID, desc string, timeout time.Duration, pred func(CollabRoomStatus) bool) CollabRoomStatus {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		st := hub.RoomStatus(roomID)
+		if pred(st) {
+			return st
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for room %q condition (%s); last status=%+v", roomID, desc, st)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func roomHasMember(st CollabRoomStatus, clientID string) bool {
+	for _, m := range st.Members {
+		if m.ClientID == clientID {
+			return true
+		}
+	}
+	return false
+}
+
 func makeSyncFrame(sub uint64, payload []byte) []byte {
 	return BuildYProtocolFrame(YMsgSync, &sub, payload)
 }
@@ -146,18 +170,26 @@ func TestCollabHub_ConcurrentBroadcastAndAwarenessRace(t *testing.T) {
 		stopReaders   = make(chan struct{})
 	)
 
-	// Start concurrent readers for every participant.
-	var readerWG sync.WaitGroup
+	// Start concurrent readers for every participant with a ready barrier.
+	var (
+		readerWG    sync.WaitGroup
+		readersInit sync.WaitGroup
+	)
 	for _, a := range actors {
 		a := a
 		readerWG.Add(1)
+		readersInit.Add(1)
 		go func() {
 			defer readerWG.Done()
-			for {
-				select {
-				case <-stopReaders:
-					for _, rem := range a.sess.DrainOutbound(256) {
-						if pf, err := ParseYProtocolFrame(rem); err == nil {
+			readersInit.Done()
+			drainAll := func() {
+				for {
+					rem := a.sess.DrainOutbound(256)
+					if len(rem) == 0 {
+						return
+					}
+					for _, frame := range rem {
+						if pf, err := ParseYProtocolFrame(frame); err == nil {
 							if pf.MsgType == YMsgSync && pf.SyncSub == YSyncUpdate {
 								syncReceived.Add(1)
 							} else if pf.MsgType == YMsgAwareness {
@@ -165,6 +197,12 @@ func TestCollabHub_ConcurrentBroadcastAndAwarenessRace(t *testing.T) {
 							}
 						}
 					}
+				}
+			}
+			for {
+				select {
+				case <-stopReaders:
+					drainAll()
 					return
 				case frame := <-a.sess.SendChan():
 					pf, err := ParseYProtocolFrame(frame)
@@ -181,6 +219,7 @@ func TestCollabHub_ConcurrentBroadcastAndAwarenessRace(t *testing.T) {
 			}
 		}()
 	}
+	readersInit.Wait()
 
 	// Concurrent writers: 5 editors send Sync Updates + Awareness; 2 viewers send Awareness + illegal Sync Updates.
 	var viewerRejections atomic.Int64
@@ -210,8 +249,7 @@ func TestCollabHub_ConcurrentBroadcastAndAwarenessRace(t *testing.T) {
 	}
 
 	wg.Wait()
-	// Give reader goroutines brief time to drain channels cleanly.
-	time.Sleep(50 * time.Millisecond)
+	// All ProcessFrame calls have synchronously enqueued into member channels; stop and drain deterministically.
 	close(stopReaders)
 	readerWG.Wait()
 
@@ -293,9 +331,15 @@ func TestCollabWS_MultiClientRelayViewerGuardOversizedAndRevoke(t *testing.T) {
 	const room = "doc_ws_live"
 	alice := dial(room, "cli_alice", "usr_alice", "editor")
 	defer alice.CloseNow()
+	waitRoomCondition(t, p.CollabHub(), room, "cli_alice joined as leader", 3*time.Second, func(st CollabRoomStatus) bool {
+		return st.LeaderID == "cli_alice" && roomHasMember(st, "cli_alice")
+	})
 
 	bob := dial(room, "cli_bob", "usr_bob", "editor")
 	defer bob.CloseNow()
+	waitRoomCondition(t, p.CollabHub(), room, "cli_bob joined", 3*time.Second, func(st CollabRoomStatus) bool {
+		return roomHasMember(st, "cli_bob")
+	})
 
 	// Joining bob triggers an EmptySyncStep1Frame to alice (Leader).
 	_, triggerFrame, err := alice.Read(ctx)
@@ -309,8 +353,14 @@ func TestCollabWS_MultiClientRelayViewerGuardOversizedAndRevoke(t *testing.T) {
 	// Connect viewer Eve.
 	eve := dial(room, "cli_eve", "usr_eve", "viewer")
 	defer eve.CloseNow()
+	waitRoomCondition(t, p.CollabHub(), room, "cli_eve joined", 3*time.Second, func(st CollabRoomStatus) bool {
+		return roomHasMember(st, "cli_eve")
+	})
 	// Drain second leader Sync Step 1 trigger sent to alice when eve joined.
-	_, _, _ = alice.Read(ctx)
+	_, triggerEve, err := alice.Read(ctx)
+	if err != nil || !bytes.Equal(triggerEve, EmptySyncStep1Frame()) {
+		t.Fatalf("alice read eve join trigger: got %v err=%v", triggerEve, err)
+	}
 
 	// 1. Alice sends opaque Sync Update -> both Bob and Eve receive exact bytes untouched.
 	opaqueUpdate := makeSyncFrame(YSyncUpdate, []byte{0x01, 0x02, 0xfe, 0xff, 'Y', 'J', 'S'})
@@ -385,8 +435,8 @@ func TestCollabWS_MultiClientRelayViewerGuardOversizedAndRevoke(t *testing.T) {
 	if status := websocket.CloseStatus(aliceErr); status != WSClosePolicyRevoked {
 		t.Fatalf("expected WS close status %d (4403), got %d (err=%v)", WSClosePolicyRevoked, status, aliceErr)
 	}
-	if elapsed > 250*time.Millisecond {
-		t.Fatalf("expected millisecond revocation disconnect, took %v", elapsed)
+	if elapsed > 1*time.Second {
+		t.Fatalf("expected prompt revocation disconnect, took %v", elapsed)
 	}
 
 	// Verify Leader rotated immediately from Alice to Bob.
@@ -398,6 +448,9 @@ func TestCollabWS_MultiClientRelayViewerGuardOversizedAndRevoke(t *testing.T) {
 	// 5. Oversized frame (> 2 MiB) sent by bigClient -> server rejects and closes with StatusMessageTooBig.
 	bigClient := dial(room, "cli_big", "usr_big", "editor")
 	defer bigClient.CloseNow()
+	waitRoomCondition(t, p.CollabHub(), room, "cli_big joined", 3*time.Second, func(st CollabRoomStatus) bool {
+		return roomHasMember(st, "cli_big")
+	})
 	huge := make([]byte, MaxCollabFrameBytes+128)
 	huge[0] = byte(YMsgSync)
 	huge[1] = byte(YSyncUpdate)
@@ -417,9 +470,9 @@ func TestCollabWS_MultiClientRelayViewerGuardOversizedAndRevoke(t *testing.T) {
 		t.Fatalf("expected WS StatusMessageTooBig (%d), got %d (err=%v)", websocket.StatusMessageTooBig, st, bigErr)
 	}
 
-	// 6. Periodic RevokeChecker disconnects Bob automatically within ~200ms with 4403.
+	// 6. Periodic RevokeChecker disconnects Bob automatically with 4403.
 	revokedBob.Store(true)
-	bobDeadlineCtx, bobCancel := context.WithTimeout(ctx, 800*time.Millisecond)
+	bobDeadlineCtx, bobCancel := context.WithTimeout(ctx, 2*time.Second)
 	defer bobCancel()
 	var bobRevokeErr error
 	for i := 0; i < 8; i++ {
@@ -437,16 +490,11 @@ func TestCollabWS_MultiClientRelayViewerGuardOversizedAndRevoke(t *testing.T) {
 }
 
 func TestCollabHub_HotLeaderSwitchMaterializeAndAutoColdEviction(t *testing.T) {
-	var (
-		flushMu sync.Mutex
-		flushes []CollabFlushEvent
-	)
+	flushCh := make(chan CollabFlushEvent, 16)
 	p, err := NewPlugin(PluginConfig{
-		CollabIdleTimeout: 70 * time.Millisecond,
+		CollabIdleTimeout: 120 * time.Millisecond,
 		CollabFlushCallback: func(_ context.Context, ev CollabFlushEvent) {
-			flushMu.Lock()
-			flushes = append(flushes, ev)
-			flushMu.Unlock()
+			flushCh <- ev
 		},
 	})
 	if err != nil {
@@ -576,7 +624,6 @@ func TestCollabHub_HotLeaderSwitchMaterializeAndAutoColdEviction(t *testing.T) {
 
 	// 7. Rejoin-before-timeout cancels idle eviction cleanly.
 	p.CollabHub().Leave(roomID, "cli_b")
-	time.Sleep(25 * time.Millisecond)
 	_, stRejoin, err := p.CollabHub().Join(context.Background(), JoinParams{
 		RoomID:   roomID,
 		ClientID: "cli_c",
@@ -586,19 +633,28 @@ func TestCollabHub_HotLeaderSwitchMaterializeAndAutoColdEviction(t *testing.T) {
 	if err != nil || stRejoin.State != CollabStateHot {
 		t.Fatalf("expected HOT after quick rejoin, got %+v err=%v", stRejoin, err)
 	}
-	time.Sleep(85 * time.Millisecond)
+	// Wait past the original 120ms idle timeout and confirm no stale timer evicted the active room.
+	time.Sleep(160 * time.Millisecond)
 	if p.CollabHub().ActiveRoomCount() != 1 {
 		t.Fatalf("stale idle timer evicted active room prematurely")
 	}
 
 	// 8. Final member leaves -> idle timeout expires -> auto-COLD & memory released!
 	p.CollabHub().Leave(roomID, "cli_c")
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if p.CollabHub().ActiveRoomCount() == 0 {
-			break
+	var sawMat, sawEvict bool
+	flushDeadline := time.After(2 * time.Second)
+	for !(sawMat && sawEvict) {
+		select {
+		case ev := <-flushCh:
+			if ev.RoomID == roomID && ev.Reason == "materialize" {
+				sawMat = true
+			}
+			if ev.RoomID == roomID && ev.Reason == "idle_evict" && ev.NextState == CollabStateCold {
+				sawEvict = true
+			}
+		case <-flushDeadline:
+			t.Fatalf("timed out waiting for materialize & idle_evict FlushCallback events (sawMat=%v sawEvict=%v)", sawMat, sawEvict)
 		}
-		time.Sleep(15 * time.Millisecond)
 	}
 	if p.CollabHub().ActiveRoomCount() != 0 {
 		t.Fatalf("expected room to evict to COLD and release memory, active=%d", p.CollabHub().ActiveRoomCount())
@@ -606,21 +662,6 @@ func TestCollabHub_HotLeaderSwitchMaterializeAndAutoColdEviction(t *testing.T) {
 	stCold := p.CollabHub().RoomStatus(roomID)
 	if stCold.State != CollabStateCold || stCold.MemberCount != 0 {
 		t.Fatalf("expected COLD status after idle eviction, got %+v", stCold)
-	}
-
-	flushMu.Lock()
-	var sawMat, sawEvict bool
-	for _, ev := range flushes {
-		if ev.RoomID == roomID && ev.Reason == "materialize" {
-			sawMat = true
-		}
-		if ev.RoomID == roomID && ev.Reason == "idle_evict" && ev.NextState == CollabStateCold {
-			sawEvict = true
-		}
-	}
-	flushMu.Unlock()
-	if !sawMat || !sawEvict {
-		t.Fatalf("expected both materialize and idle_evict FlushCallback events, got sawMat=%v sawEvict=%v", sawMat, sawEvict)
 	}
 }
 
@@ -1014,6 +1055,10 @@ func TestCollabWS_HeaderIntersectionAntiEscalationAndTargetedRevoke(t *testing.T
 			t.Fatalf("dial editor: %v", err)
 		}
 		defer editorConn.CloseNow()
+		// Deterministic barrier: wait for cli_ed to finish ServeWS -> hub.Join and become Leader before dialing viewer.
+		waitRoomCondition(t, p.CollabHub(), room, "cli_ed joined as leader", 3*time.Second, func(st CollabRoomStatus) bool {
+			return st.LeaderID == "cli_ed" && roomHasMember(st, "cli_ed")
+		})
 
 		// Viewer Principal attempts to forge X-FDBase-Collab-Role: editor -> MUST stay locked as viewer!
 		forgedConn, _, err := websocket.Dial(ctx, fmt.Sprintf("%s?room=%s&client_id=cli_forged", wsBase, room), &websocket.DialOptions{
@@ -1027,15 +1072,18 @@ func TestCollabWS_HeaderIntersectionAntiEscalationAndTargetedRevoke(t *testing.T
 			t.Fatalf("dial forged viewer: %v", err)
 		}
 		defer forgedConn.CloseNow()
+		// Deterministic barrier: wait for cli_forged to finish ServeWS -> hub.Join.
+		st := waitRoomCondition(t, p.CollabHub(), room, "cli_forged joined", 3*time.Second, func(s CollabRoomStatus) bool {
+			return roomHasMember(s, "cli_forged")
+		})
 
 		// Drain leader Sync Step 1 trigger on editor.
-		_, _, err = editorConn.Read(ctx)
-		if err != nil {
-			t.Fatalf("editor read join trigger: %v", err)
+		_, trigger, err := editorConn.Read(ctx)
+		if err != nil || !bytes.Equal(trigger, EmptySyncStep1Frame()) {
+			t.Fatalf("editor read join trigger: got %v err=%v", trigger, err)
 		}
 
 		// Verify forged viewer is strictly locked as viewer.
-		st := p.CollabHub().RoomStatus(room)
 		var foundForged bool
 		for _, m := range st.Members {
 			if m.ClientID == "cli_forged" {

@@ -42,6 +42,8 @@ type PluginConfig struct {
 	Token               string
 	HeartbeatInterval   time.Duration
 	Dialer              func(ctx context.Context) (wireclient.Transport, error)
+	CollabNodeID        string
+	CollabClusterBus    CollabClusterBus
 	CollabIdleTimeout   time.Duration
 	CollabRevokeChecker func(ctx context.Context, roomID, userID string) (allowed bool, role CollabRole)
 	CollabFlushCallback func(ctx context.Context, ev CollabFlushEvent)
@@ -100,6 +102,8 @@ func NewPlugin(cfg PluginConfig) (*Plugin, error) {
 		cfg:      cfg,
 		manifest: &mCopy,
 		collab: NewCollabHub(CollabHubConfig{
+			NodeID:        cfg.CollabNodeID,
+			ClusterBus:    cfg.CollabClusterBus,
 			IdleTimeout:   cfg.CollabIdleTimeout,
 			RevokeChecker: cfg.CollabRevokeChecker,
 			FlushCallback: cfg.CollabFlushCallback,
