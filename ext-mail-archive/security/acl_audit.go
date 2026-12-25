@@ -191,10 +191,10 @@ func EvaluateMailAccess(
 
 	// 3. Vault-isolated messages forbid manager/handover delegation (only explicit compliance audit allowed).
 	for _, g := range grants {
-		if !grantMatches(g, p, msg, now) {
+		if !grantMatches(g, p, msg, acl, now) {
 			continue
 		}
-		if msg.DelegationForbidden && g.GrantKind != "ediscovery_audit" {
+		if (msg.DelegationForbidden || msg.VisibilityScope == "vault_isolated") && g.GrantKind != "ediscovery_audit" {
 			continue
 		}
 
@@ -274,11 +274,8 @@ func bestDirectParticipantRole(p extsdk.Principal, msg MailAccessTarget, acl []A
 	return best, bestRank > 0
 }
 
-func grantMatches(g DelegatedGrant, p extsdk.Principal, msg MailAccessTarget, now time.Time) bool {
+func grantMatches(g DelegatedGrant, p extsdk.Principal, msg MailAccessTarget, acl []ACLEntry, now time.Time) bool {
 	if g.OrgID != msg.OrgID || g.GranteeUserID != p.UserID {
-		return false
-	}
-	if g.SourceUserID != "" && msg.MailboxOwnerID != "" && g.SourceUserID != msg.MailboxOwnerID {
 		return false
 	}
 	if g.Status != "active" || strings.TrimSpace(g.ApprovalID) == "" {
@@ -286,6 +283,23 @@ func grantMatches(g DelegatedGrant, p extsdk.Principal, msg MailAccessTarget, no
 	}
 	if now.Before(g.StartsAt) || !now.Before(g.ExpiresAt) {
 		return false
+	}
+	// Fail-Closed source subject check for non-eDiscovery grants:
+	// SourceUserID MUST be non-empty and MUST actually be an active direct participant in this message's ACL
+	// (prevents fail-open leaks on single-copy multi-principal or Journal messages where MailboxOwnerID is empty).
+	if g.GrantKind != "ediscovery_audit" {
+		srcID := strings.TrimSpace(g.SourceUserID)
+		if srcID == "" {
+			return false
+		}
+		if !isDirectParticipantInACL(msg.OrgID, msg.MessageID, srcID, acl, now) {
+			return false
+		}
+	} else if srcID := strings.TrimSpace(g.SourceUserID); srcID != "" {
+		// If an eDiscovery grant targets a specific custodian, enforce custodian participation.
+		if !isDirectParticipantInACL(msg.OrgID, msg.MessageID, srcID, acl, now) {
+			return false
+		}
 	}
 	switch g.ScopeType {
 	case "bound_customer_domains":
@@ -305,6 +319,25 @@ func grantMatches(g DelegatedGrant, p extsdk.Principal, msg MailAccessTarget, no
 	default:
 		return false
 	}
+}
+
+func isDirectParticipantInACL(orgID, messageID, userID string, acl []ACLEntry, now time.Time) bool {
+	for _, entry := range acl {
+		if entry.OrgID != orgID || entry.MessageID != messageID {
+			continue
+		}
+		if entry.PrincipalType != "user" || entry.PrincipalID != userID {
+			continue
+		}
+		if entry.ExpiresAt != nil && !entry.ExpiresAt.After(now) {
+			continue
+		}
+		switch entry.ParticipantRole {
+		case RoleFrom, RoleTo, RoleCc, RoleBcc, RoleMailboxOwner:
+			return true
+		}
+	}
+	return false
 }
 
 func slicesIntersectIgnoreCase(a, b []string) bool {
@@ -556,8 +589,16 @@ type AllowedInternalEndpoint struct {
 	RequireTLS bool         // MUST be true for internal self-hosted mail servers
 }
 
+var (
+	ssrfCGNATPrefix     = netip.MustParsePrefix("100.64.0.0/10")
+	ssrfBenchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
+	ssrfMetadataIPv4    = netip.MustParseAddr("169.254.169.254")
+	ssrfMetadataIPv6AWS = netip.MustParseAddr("fd00:ec2::254")
+)
+
 // IsBlockedIP reports whether ip falls into loopback, link-local (incl. 169.254.169.254),
-// private RFC1918/ULA, multicast, or unspecified space.
+// private RFC1918/ULA (incl. fd00:ec2::254), CGNAT 100.64.0.0/10, benchmark 198.18.0.0/15,
+// multicast, or unspecified space.
 func IsBlockedIP(ip netip.Addr) bool {
 	if !ip.IsValid() {
 		return true
@@ -567,9 +608,7 @@ func IsBlockedIP(ip netip.Addr) bool {
 		ip.IsPrivate() || ip.IsMulticast() || ip.IsUnspecified() {
 		return true
 	}
-	// CGNAT 100.64.0.0/10
-	cgnat := netip.MustParsePrefix("100.64.0.0/10")
-	return cgnat.Contains(ip)
+	return ssrfCGNATPrefix.Contains(ip) || ssrfBenchmarkPrefix.Contains(ip)
 }
 
 // ValidateOutboundIP enforces SSRF blocking unless explicitly matched by an admin-configured
@@ -579,9 +618,11 @@ func ValidateOutboundIP(host string, ip netip.Addr, allowlist []AllowedInternalE
 		return ErrSSRFBlocked
 	}
 	ip = ip.Unmap()
-	// Cloud metadata endpoint 169.254.169.254 and loopback are ALWAYS blocked, even with allowlists.
-	metadataIP := netip.MustParseAddr("169.254.169.254")
-	if ip == metadataIP || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+	// Cloud metadata endpoints (169.254.169.254 & AWS IPv6 fd00:ec2::254), loopback, link-local,
+	// benchmark (198.18.0.0/15), and unspecified addresses are ALWAYS blocked, even with allowlists.
+	if ip == ssrfMetadataIPv4 || ip == ssrfMetadataIPv6AWS ||
+		ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() ||
+		ssrfBenchmarkPrefix.Contains(ip) {
 		return ErrSSRFBlocked
 	}
 	if !IsBlockedIP(ip) {

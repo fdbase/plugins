@@ -62,6 +62,7 @@ type SanitizeResult struct {
 	BlockedTrackingPixels int      `json:"blocked_tracking_pixels"`
 	InlinedCIDBitmaps     int      `json:"inlined_cid_bitmaps"`
 	ProxiedCIDBitmaps     []string `json:"proxied_cid_bitmaps,omitempty"`
+	ProxiedExternalImages []string `json:"proxied_external_images,omitempty"`
 	BlockedSVGInline      int      `json:"blocked_svg_inline"`
 }
 
@@ -279,25 +280,39 @@ func renderSanitizedImage(n *html.Node, opts SanitizeOptions, res *SanitizeResul
 		return
 	}
 
-	// 2. Reject javascript:, vbscript:, and SVG data: URIs.
+	// 2. Reject javascript:, vbscript:, and SVG/forged data: URIs by decoding & magic-bytes sniffing.
 	if strings.HasPrefix(lowerSrc, "data:") {
 		if strings.HasPrefix(lowerSrc, "data:image/svg") {
 			res.BlockedSVGInline++
 			return
 		}
-		// Only allow verified raster data URIs (< 64 KiB).
-		if strings.HasPrefix(lowerSrc, "data:image/png;base64,") ||
-			strings.HasPrefix(lowerSrc, "data:image/jpeg;base64,") ||
-			strings.HasPrefix(lowerSrc, "data:image/gif;base64,") ||
-			strings.HasPrefix(lowerSrc, "data:image/webp;base64,") {
-			if len(src) <= MaxInlineCIDBitmapBytes*2 {
-				out.WriteString(`<img alt="`)
-				out.WriteString(stdhtml.EscapeString(alt))
-				out.WriteString(`" src="`)
-				out.WriteString(stdhtml.EscapeString(src))
-				out.WriteString(`">`)
-			}
+		commaIdx := strings.IndexByte(src, ',')
+		if commaIdx <= 5 || len(src) > MaxInlineCIDBitmapBytes*2 {
+			return
 		}
+		meta := strings.ToLower(src[5:commaIdx])
+		if !strings.HasSuffix(meta, ";base64") {
+			return
+		}
+		declaredMIME := strings.TrimSuffix(meta, ";base64")
+		decoded, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(src[commaIdx+1:]))
+		if decErr != nil || len(decoded) == 0 || len(decoded) >= MaxInlineCIDBitmapBytes {
+			return
+		}
+		safeMIME, allowed := SniffSafeBitmapMIME(decoded, declaredMIME)
+		if !allowed {
+			if looksLikeSVG(decoded) || strings.Contains(declaredMIME, "svg") {
+				res.BlockedSVGInline++
+			}
+			return
+		}
+		out.WriteString(`<img alt="`)
+		out.WriteString(stdhtml.EscapeString(alt))
+		out.WriteString(`" src="data:`)
+		out.WriteString(safeMIME)
+		out.WriteString(`;base64,`)
+		out.WriteString(base64.StdEncoding.EncodeToString(decoded))
+		out.WriteString(`">`)
 		return
 	}
 
@@ -321,9 +336,13 @@ func renderSanitizedImage(n *html.Node, opts SanitizeOptions, res *SanitizeResul
 		return
 	}
 
+	// Even when the user opts in to display external images, NEVER emit direct src="https://..."
+	// (which would conflict with inner CSP img-src data: blob: and leak client IP/Referer).
+	// Route through cookie-free server image proxy hydrated by the outer workbench into safe raster data: URIs.
+	res.ProxiedExternalImages = append(res.ProxiedExternalImages, src)
 	out.WriteString(`<img alt="`)
 	out.WriteString(stdhtml.EscapeString(alt))
-	out.WriteString(`" src="`)
+	out.WriteString(`" data-proxy-external-src="`)
 	out.WriteString(stdhtml.EscapeString(src))
 	out.WriteString(`">`)
 }
@@ -623,7 +642,7 @@ func inspectZipRecursive(data []byte, depth int, limits AttachmentLimits) (bool,
 	}
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return false, nil
+		return false, fmt.Errorf("malformed zip archive: %w", err)
 	}
 
 	var totalUncompressed int64
@@ -679,7 +698,7 @@ func inspectZipRecursive(data []byte, depth int, limits AttachmentLimits) (bool,
 func inspectGzipBomb(data []byte, limits AttachmentLimits) error {
 	gr, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
-		return nil
+		return fmt.Errorf("malformed gzip archive: %w", err)
 	}
 	defer gr.Close()
 

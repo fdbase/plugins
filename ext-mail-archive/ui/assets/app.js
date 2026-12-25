@@ -15,21 +15,36 @@ const SAFE_BITMAP_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "imag
 const SAFE_BASE64_RE = /^[A-Za-z0-9+/=\r\n]+$/;
 const MAX_HYDRATED_B64_CHARS = 6 * 1024 * 1024;
 
-async function hydrateProxiedCIDBitmaps(srcdoc, proxyIds) {
-  if (!srcdoc || !Array.isArray(proxyIds) || proxyIds.length === 0) return srcdoc;
-  let hydrated = srcdoc;
-  for (const id of proxyIds) {
-    if (typeof id !== "string" || !/^[a-zA-Z0-9._:-]{1,128}$/.test(id)) continue;
-    try {
-      const res = await rpc.api("GET", `/cid-bitmaps/${encodeURIComponent(id)}`);
-      if (!res || !SAFE_BITMAP_MIMES.has(res.mime) || typeof res.base64 !== "string") continue;
-      if (res.base64.length === 0 || res.base64.length > MAX_HYDRATED_B64_CHARS || !SAFE_BASE64_RE.test(res.base64)) continue;
-      // Use verified raster data: URI so inner opaque-origin srcdoc iframe renders reliably under img-src data:.
-      const safeDataUrl = `data:${res.mime};base64,${res.base64.replace(/[\r\n]/g, "")}`;
-      const marker = `data-cid-proxy-id="${id}"`;
-      hydrated = hydrated.replaceAll(marker, `src="${safeDataUrl}"`);
-    } catch {
-      // Fail closed: skip any cid asset that fails validation or download.
+async function hydrateProxiedImages(srcdoc, cidProxyIds, externalProxyUrls) {
+  let hydrated = srcdoc || "";
+  if (!hydrated) return "";
+  if (Array.isArray(cidProxyIds)) {
+    for (const id of cidProxyIds) {
+      if (typeof id !== "string" || !/^[a-zA-Z0-9._:-]{1,128}$/.test(id)) continue;
+      try {
+        const res = await rpc.api("GET", `/cid-bitmaps/${encodeURIComponent(id)}`);
+        if (!res || !SAFE_BITMAP_MIMES.has(res.mime) || typeof res.base64 !== "string") continue;
+        if (res.base64.length === 0 || res.base64.length > MAX_HYDRATED_B64_CHARS || !SAFE_BASE64_RE.test(res.base64)) continue;
+        // Use verified raster data: URI so inner opaque-origin srcdoc iframe renders reliably under img-src data:.
+        const safeDataUrl = `data:${res.mime};base64,${res.base64.replace(/[\r\n]/g, "")}`;
+        hydrated = hydrated.replaceAll(`data-cid-proxy-id="${id}"`, `src="${safeDataUrl}"`);
+      } catch {
+        // Fail closed: skip any cid asset that fails validation or download.
+      }
+    }
+  }
+  if (Array.isArray(externalProxyUrls)) {
+    for (const url of externalProxyUrls) {
+      if (typeof url !== "string" || !(url.startsWith("https://") || url.startsWith("http://"))) continue;
+      try {
+        const res = await rpc.api("POST", "/proxy-image", { body: { url } });
+        if (!res || !SAFE_BITMAP_MIMES.has(res.mime) || typeof res.base64 !== "string") continue;
+        if (res.base64.length === 0 || res.base64.length > MAX_HYDRATED_B64_CHARS || !SAFE_BASE64_RE.test(res.base64)) continue;
+        const safeDataUrl = `data:${res.mime};base64,${res.base64.replace(/[\r\n]/g, "")}`;
+        hydrated = hydrated.replaceAll(`data-proxy-external-src="${url}"`, `src="${safeDataUrl}"`);
+      } catch {
+        // Fail closed: leave external image unrendered if proxy rejects or fails.
+      }
     }
   }
   return hydrated;
@@ -160,8 +175,12 @@ async function openMessage(messageId, allowExternalImages = false) {
     }
 
     el("reader-image-banner").hidden = !(res.blocked_external_images > 0 && !allowExternalImages);
-    // Hydrate >=64 KiB safe bitmaps via api_proxy -> blob: URLs, then render inside zero-script srcdoc iframe.
-    const hydratedSrcdoc = await hydrateProxiedCIDBitmaps(res.safe_srcdoc || "", res.proxied_cid_bitmaps || []);
+    // Hydrate >=64 KiB cid bitmaps & opt-in proxied external images via cookie-free api_proxy -> verified raster data: URIs.
+    const hydratedSrcdoc = await hydrateProxiedImages(
+      res.safe_srcdoc || "",
+      res.proxied_cid_bitmaps || [],
+      allowExternalImages ? (res.proxied_external_images || []) : []
+    );
     el("mail-body-frame").srcdoc = hydratedSrcdoc;
 
     renderAttachments(res.attachments || []);

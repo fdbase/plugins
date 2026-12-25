@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/netip"
@@ -243,12 +244,38 @@ func TestGSEC02_03_ACLPulicChannel_AuditBeforeRead_LegalHold_AndExclusion(t *tes
 		t.Fatalf("expected 1 immutable audit record, got %+v", okAuditor.records)
 	}
 
-	// Vault-isolated mail blocks manager/handover delegation.
+	// Vault-isolated mail blocks manager/handover delegation even if DelegationForbidden bool was omitted.
 	vaultMsg := privateMsg
 	vaultMsg.VisibilityScope = "vault_isolated"
-	vaultMsg.DelegationForbidden = true
+	vaultMsg.DelegationForbidden = false
 	if _, err := EvaluateMailAccess(context.Background(), manager, vaultMsg, acl, []DelegatedGrant{grant}, okAuditor, "read_delegated", now); !errors.Is(err, ErrMailNotFound) {
-		t.Fatalf("vault_isolated mail must block manager delegation, got %v", err)
+		t.Fatalf("vault_isolated mail must block manager delegation even when DelegationForbidden=false, got %v", err)
+	}
+
+	// Blocker-C1 regression: Journal mail with empty MailboxOwnerID between CEO & acme.de (Alice NOT in ACL)
+	// MUST NOT be accessible via a manager grant scoped to Alice!
+	journalCEOMsg := MailAccessTarget{
+		OrgID:           orgID,
+		MessageID:       "msg-journal-ceo",
+		ThreadID:        "thr-ceo",
+		MailboxOwnerID:  "", // SMTP Journal archive has no single mailbox owner
+		VisibilityScope: "private_participants",
+		ExternalDomains: []string{"acme.de"},
+		SentAt:          now.Add(-time.Hour),
+	}
+	journalACL := []ACLEntry{
+		{OrgID: orgID, MessageID: journalCEOMsg.MessageID, PrincipalType: "user", PrincipalID: "user-ceo", ParticipantRole: RoleFrom},
+	}
+	if _, err := EvaluateMailAccess(context.Background(), manager, journalCEOMsg, journalACL, []DelegatedGrant{grant}, okAuditor, "read_delegated", now); !errors.Is(err, ErrMailNotFound) {
+		t.Fatalf("manager grant on Alice MUST NOT access CEO-only Journal mail with empty MailboxOwnerID, got %v", err)
+	}
+	// When Alice IS a direct participant in the Journal mail ACL, the grant succeeds and audits.
+	journalACLWithAlice := append(journalACL, ACLEntry{
+		OrgID: orgID, MessageID: journalCEOMsg.MessageID, PrincipalType: "user", PrincipalID: "user-alice", ParticipantRole: RoleCc,
+	})
+	decJournal, err := EvaluateMailAccess(context.Background(), manager, journalCEOMsg, journalACLWithAlice, []DelegatedGrant{grant}, okAuditor, "read_delegated", now)
+	if err != nil || !decJournal.Allowed || !decJournal.Audited {
+		t.Fatalf("manager grant on Alice should access Journal mail where Alice is Cc, got dec=%+v err=%v", decJournal, err)
 	}
 
 	// 4. Legal Hold 409 guard.
@@ -408,6 +435,39 @@ func TestGSEC05_HTMLSanitizer_CIDBitmaps_AndDangerousAttachments(t *testing.T) {
 		t.Fatalf("srcdoc missing strict CSP: %s", srcdoc)
 	}
 
+	// Blocker-C2 regression: forged data:image/png;base64 carrying <svg> payload MUST be rejected & counted as BlockedSVGInline.
+	forgedDataHTML := `<img src="data:image/png;base64,` + base64.StdEncoding.EncodeToString(maliciousSVG) + `">`
+	forgedSan, err := SanitizeEmailHTML(forgedDataHTML, SanitizeOptions{})
+	if err != nil {
+		t.Fatalf("SanitizeEmailHTML(forgedData): %v", err)
+	}
+	if strings.Contains(forgedSan.HTML, "<img") || forgedSan.BlockedSVGInline != 1 {
+		t.Fatalf("forged SVG inside data:image/png MUST be stripped and counted, got %+v", forgedSan)
+	}
+
+	// Major-C1 regression: AllowExternalImages=true emits data-proxy-external-src (zero direct src="https://..."),
+	// compatible with inner CSP img-src data: blob: and never leaking client IP/Referer.
+	optInSan, err := SanitizeEmailHTML(dirtyHTML, SanitizeOptions{CIDResolver: resolver, AllowExternalImages: true})
+	if err != nil {
+		t.Fatalf("SanitizeEmailHTML(AllowExternalImages=true): %v", err)
+	}
+	if strings.Contains(optInSan.HTML, ` src="https://`) {
+		t.Fatalf("AllowExternalImages=true must route via data-proxy-external-src, not direct src=https: %s", optInSan.HTML)
+	}
+	if !strings.Contains(optInSan.HTML, `data-proxy-external-src="https://cdn.acme.de/banner.jpg"`) || len(optInSan.ProxiedExternalImages) != 1 {
+		t.Fatalf("expected proxied external image marker, got %+v", optInSan)
+	}
+
+	// Blocker-C2 regression: malformed/corrupted .zip and .gz archives MUST fail closed (never silently safe).
+	badZipRep := InspectAttachment("corrupt.zip", []byte("PK\x03\x04corrupted_garbage_header"), AttachmentLimits{})
+	if badZipRep.Status != AttachmentArchiveBombSuspect || !badZipRep.BlockDownloadUI {
+		t.Fatalf("malformed zip MUST fail closed, got %+v", badZipRep)
+	}
+	badGzRep := InspectAttachment("corrupt.gz", []byte{0x1F, 0x8B, 0x00, 0x00, 0xFF, 0xFF}, AttachmentLimits{})
+	if badGzRep.Status != AttachmentArchiveBombSuspect || !badGzRep.BlockDownloadUI {
+		t.Fatalf("malformed gzip MUST fail closed, got %+v", badGzRep)
+	}
+
 	// Executable attachment disguised as .pdf (MZ magic header).
 	peAsPDF := InspectAttachment("invoice.pdf", append([]byte("MZ"), bytes.Repeat([]byte{0x90}, 64)...), AttachmentLimits{})
 	if peAsPDF.Status != AttachmentBlockedExecutable || !peAsPDF.BlockDownloadUI {
@@ -464,11 +524,12 @@ func TestGSEC05_HTMLSanitizer_CIDBitmaps_AndDangerousAttachments(t *testing.T) {
 
 // G-SEC-06: SSRF blocking (metadata, loopback, RFC1918) + explicit TLS internal allowlist + secret scrubbing.
 func TestGSEC06_SSRFBlocking_AndSecretScrubbing(t *testing.T) {
-	// 1. Metadata & loopback ALWAYS blocked, even with internal allowlist.
+	// 1. Metadata (IPv4 169.254.169.254 & AWS IPv6 fd00:ec2::254), loopback, benchmark (198.18.0.0/15) ALWAYS blocked.
 	allowInternal := []AllowedInternalEndpoint{
 		{Host: "mail.corp.local", CIDR: netip.MustParsePrefix("10.20.0.0/16"), RequireTLS: true},
+		{Host: "ula-net", CIDR: netip.MustParsePrefix("fd00::/8"), RequireTLS: true},
 	}
-	for _, bad := range []string{"169.254.169.254", "127.0.0.1", "::1", "192.168.1.10", "10.99.1.5"} {
+	for _, bad := range []string{"169.254.169.254", "fd00:ec2::254", "198.18.0.1", "127.0.0.1", "::1", "192.168.1.10", "10.99.1.5"} {
 		ip := netip.MustParseAddr(bad)
 		if err := ValidateOutboundIP(bad, ip, allowInternal); !errors.Is(err, ErrSSRFBlocked) {
 			t.Fatalf("IP %s MUST be blocked by SSRF guard, got %v", bad, err)
