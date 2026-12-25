@@ -1,6 +1,12 @@
 # 老板真实毛利驾驶舱（`ext-ceo-cockpit`）
 
-专为外贸、工贸与制造业老板打造的纯离线经营核算与风险雷达插件。不看“好看但虚胖”的账面毛利，直接把海运物流、退货退款、客户返点、汇率损益、委外包材杂费逐笔扣透，用**纯整数分精确算账（零小数点误差）**帮老板一眼看清：到底哪个客户、哪款产品、哪位业务员、哪一笔订单真赚钱，哪笔在偷偷亏钱；同时盯紧超期应收、呆滞库存、延期交货与超额放行，每天一键生成 **60 秒老板晨报**和可直接展示的经营看板数据。
+专为外贸、工贸与制造业老板打造的 FDBase L2 独立应用插件（纯离线经营核算与风险雷达）。不看“好看但虚胖”的账面毛利，直接把海运物流、退货退款、客户返点、汇率损益、委外包材杂费逐笔扣透，用**纯整数分精确算账（零小数点误差）**帮老板一眼看清：到底哪个客户、哪款产品、哪位业务员、哪一笔订单真赚钱，哪笔在偷偷亏钱；同时盯紧超期应收、呆滞库存、延期交货与超额放行，每天一键生成 **60 秒老板晨报**，并在工作台直接提供可视化经营驾驶舱页面。
+
+## L2 独立应用能力
+
+- **独立数据库隔离（PG17 `app_ceo_cockpit`）**：通过宿主注入的 `FDBASE_PLUGIN_DATABASE_URL`（兼容 `FDBASE_APP_DSN`）在独立 `app_ceo_cockpit` Schema 内持久化警戒线配置、分析记录与历史晨报快照；未配置数据库地址时自动退回内存模式，零依赖即可本地运行与测试。
+- **内置 Tone UI 老板驾驶舱工作台（`/apps/ext-ceo-cockpit`）**：内置「今日晨报」「毛利与风控」「应收与库存」「警戒线设置」四大视图，支持一键加载示例账本、快速录单核算真实毛利、历史晨报切换与一键复制 60 秒老板晨报，零外部 CDN 依赖。
+- **默认本地通信**：默认采用 `unix_socket` 传输，通过安全 `api_proxy` 通道与宿主通信。
 
 ## 五大核心工具
 
@@ -10,11 +16,11 @@
 | `cockpit.receivables_aging` | `L0` | 只读 | **逾期应收账龄分析**：按指定基准日自动把未收款切成「未到期、1-30天、31-60天、61-90天、90天以上」五档，自动排出高危逾期客户 Top 榜与资金占用总额。 |
 | `cockpit.stagnant_inventory` | `L0` | 只读 | **呆滞库存与延期交付扫描**：找出超过设定天数（默认 90 天）没动销的呆滞料一共压了多少钱，并列出已超约定交期和临期高风险订单清单。 |
 | `cockpit.anomaly_alerts` | `L0` | 只读 | **低毛利与反常放行风控告警**：自动揪出亏损单、毛利率跌破警戒线的订单、连续多单亏损的客户、以及超过信用额度或拖欠超 90 天却仍被放行发货的异常单，每条预警都附具体订单号与证据数据。 |
-| `cockpit.morning_brief` | `L0` | 只读 | **老板 60 秒晨报与经营看板**：一次跑完毛利、应收、库存、交付和风控扫描，直接生成 60 秒可读完的大白话 Markdown 晨报，以及包含指标卡、图表和明细表的结构化看板 JSON。 |
+| `cockpit.morning_brief` | `L0` | 只读 | **老板 60 秒晨报与经营看板**：一次跑完毛利、应收、库存、交付和风控扫描，直接生成 60 秒可读完的大白话 Markdown 晨报，以及包含指标卡、图表和明细表的结构化看板数据。 |
 
 ## 真实毛利怎么算（账面毛利 vs 真实到手毛利）
 
-所有金额均采用**整数分（`int64`）**精确核算，彻底杜绝普通表格或浮点计算带来的几分钱漂移：
+所有金额均采用**整数分（`int64` / 数据库 `BIGINT`）**精确核算，彻底杜绝普通表格或浮点计算带来的几分钱漂移：
 
 - **单票净收入** = 订单毛收入 − 退货退款 − 客户返点
 - **穿透总成本** = 采购/制造成本 + 海运/物流费 + 汇率损益（汇损为正、汇兑收益为负）+ 委外/包材杂费
@@ -23,80 +29,26 @@
 
 每个金额字段既支持传入精确的整数分（如 `gross_revenue_cents: 10000000` 表示 10 万元），也支持传入字符串/数字金额（如 `gross_revenue: "100000.00"`），内部会自动按整数分无损换算。
 
-## 使用示例
+## 内置 HTTP 接口与静态工作台
 
-### 1. 真实毛利穿透核算（`cockpit.profit_breakdown`）
+通过 `/api/v1/ext/routes/ext-ceo-cockpit/*` 与 `/apps/ext-ceo-cockpit/*` 提供完整服务：
 
-**入参**
-```json
-{
-  "currency": "CNY",
-  "low_margin_threshold_bps": 1500,
-  "group_by": "all",
-  "orders": [
-    {
-      "order_id": "SO-2026-1001",
-      "order_date": "2026-12-01",
-      "customer_id": "C-001",
-      "customer_name": "华东机电贸易有限公司",
-      "sku": "MTR-400",
-      "product_name": "400W 工业无刷电机",
-      "salesperson_id": "S-01",
-      "salesperson_name": "林伟",
-      "gross_revenue_cents": 10000000,
-      "procurement_cost_cents": 6800000,
-      "freight_cost_cents": 1600000,
-      "return_refund_cents": 800000,
-      "customer_rebate_cents": 500000,
-      "fx_loss_cents": 450000,
-      "misc_cost_cents": 200000
-    }
-  ]
-}
-```
-
-该订单账面毛利看似有 `¥32,000.00`（32%），但穿透扣除退货、返点、海运、汇损与杂费后，**单票净收入为 `¥87,000.00`，真实净毛利为 `-¥3,500.00`（-4.02%）**，系统会立即打上红灯标记并指出主要失血点为「海运/物流费」。
-
-### 2. 逾期应收账龄分析（`cockpit.receivables_aging`）
-
-**入参**
-```json
-{
-  "as_of_date": "2026-12-25",
-  "currency": "CNY",
-  "high_risk_overdue_days": 60,
-  "invoices": [
-    {
-      "invoice_id": "INV-2026-081",
-      "order_id": "SO-2026-081",
-      "customer_id": "C-002",
-      "customer_name": "鼎盛五金出口公司",
-      "due_date": "2026-09-10",
-      "total_amount_cents": 18000000,
-      "paid_amount_cents": 3000000
-    }
-  ]
-}
-```
-
-### 3. 老板 60 秒晨报与看板（`cockpit.morning_brief`）
-
-将订单、应收发票、库存明细、在途交付单及客户信用额度一次传入 `cockpit.morning_brief`，即可同时获得：
-- `markdown_brief`：60 秒可读完的老板晨报（总评信号灯、核心经营数字、今日必盯风险、催收 Top 榜、建议拍板事项）。
-- `dashboard`：包含 `kpi_cards`（指标卡）、`charts`（客户毛利对比、成本构成、五档账龄、呆滞时长）与 `tables`（异常订单、逾期客户、呆滞料、风控告警台账）的结构化看板数据。
-
-## 内置 HTTP 接口
-
-除工具调用外，插件还提供可直接对接经营看板页面的 HTTP 路由：
-
-- `GET /healthz`：查看运行状态与历史分析条数。
+- `GET /apps/ext-ceo-cockpit` / `GET /apps/ext-ceo-cockpit/*`：内置老板驾驶舱工作台静态资源。
+- `GET /healthz`：查看运行状态、隔离 Schema（`app_ceo_cockpit`）、存储模式（`pg17` / `memory`）与历史条数。
 - `GET /config` / `POST /config`：查看或在线调整默认币种、低毛利警戒线、呆滞天数、高危逾期天数、连续亏损触发单数。
 - `GET /history?limit=50`：查看近期核算与晨报记录。
 - `GET /brief/latest`：获取最近一次生成的 60 秒老板晨报与看板数据。
+- `GET /briefs?limit=20` / `GET /briefs/{id}`：列出与按 ID 切换历史晨报快照。
 - `POST /profit-breakdown`、`POST /receivables-aging`、`POST /stagnant-inventory`、`POST /anomaly-alerts`、`POST /morning-brief`：直接触发对应核算引擎。
+
+## 运行环境变量
+
+- `FDBASE_WIRE_TRANSPORT`（默认 `unix_socket`）与 `FDBASE_WIRE_SOCKET`
+- `FDBASE_PLUGIN_TOKEN`
+- `FDBASE_PLUGIN_DATABASE_URL`（兼容 `FDBASE_APP_DSN`，未设置时自动使用内存模式）
 
 ## 安全与联网说明
 
-- **纯离线零外网（`egressDomains: []`）**：所有财务与风控核算均在本地完成，不上传企业经营数据，不连接任何外部域名。
+- **纯离线零外网（`egressDomains: []`）**：所有财务与风控核算均在本地完成，不上传企业经营数据，不连接任何外部域名或前端 CDN。
 - **只读不改账（`L0`）**：所有分析工具均为只读核算，绝不擅自修改业务单据或财务账套。
 - **开源协议**：Apache-2.0。
