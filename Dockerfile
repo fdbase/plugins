@@ -610,3 +610,25 @@ COPY --from=builder-ext-conn-feishu-drive /etc/ssl/certs/ca-certificates.crt /et
 COPY --from=builder-ext-conn-feishu-drive /out/fdbase-plugin /usr/local/bin/fdbase-plugin
 USER 10002:10002
 ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-tencent-meeting
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.1.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-tencent-meeting && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM alpine:3.21 AS ext-tencent-meeting
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-tencent-meeting sidecar plugin with ffmpeg audio slimming (UID 10002)"
+RUN apk add --no-cache ca-certificates ffmpeg && \
+    addgroup -g 10002 -S plugin && \
+    adduser -u 10002 -S -G plugin -H plugin
+COPY --from=builder-ext-tencent-meeting /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]

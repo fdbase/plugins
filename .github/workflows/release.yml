@@ -270,6 +270,12 @@ jobs:
                   "bin": "ext-conn-feishu-drive",
                   "target": "ext-conn-feishu-drive",
               },
+              "ext-tencent-meeting": {
+                  "image": "ext-tencent-meeting",
+                  "pkg": "./ext-tencent-meeting",
+                  "bin": "ext-tencent-meeting",
+                  "target": "ext-tencent-meeting",
+              },
           }
 
           if event == "workflow_dispatch":

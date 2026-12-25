@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "FDBase Tencent Meeting Companion",
+  "version": "0.1.0",
+  "description": "Zero-cookie dual-channel capture of Tencent Meeting cloud recording transcripts, AI minutes, and chapters to FDBase.",
+  "permissions": [
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://meeting.tencent.com/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "FDBase 腾讯会议伴侣",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://meeting.tencent.com/*"
+      ],
+      "js": [
+        "inject-main.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://meeting.tencent.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "world": "ISOLATED"
+    }
+  ]
+}
