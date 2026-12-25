@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>客户邮件档案</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="mail-shell">
+    <header class="mail-header">
+      <h1 class="mail-title">客户邮件档案</h1>
+      <nav class="mail-tabs" role="tablist" aria-label="邮件档案工作台视图">
+        <button class="mail-tab is-active" role="tab" aria-selected="true" data-tab="timeline" data-label="往来时间轴"><span>往来时间轴</span></button>
+        <button class="mail-tab" role="tab" aria-selected="false" data-tab="search" data-label="全局检索"><span>全局检索</span></button>
+        <button class="mail-tab" role="tab" aria-selected="false" data-tab="approvals" data-label="AI 回复审批"><span>AI 回复审批</span></button>
+        <button class="mail-tab" role="tab" aria-selected="false" data-tab="connect" data-label="接入邮箱"><span>接入邮箱</span></button>
+      </nav>
+    </header>
+
+    <main class="mail-main">
+      <div id="global-alert" class="mail-alert" hidden role="status">
+        <span id="global-alert-text"></span>
+        <details id="global-alert-l2" class="l2-disclosure" hidden>
+          <summary>查看技术详情</summary>
+          <pre id="global-alert-diag"></pre>
+        </details>
+      </div>
+
+      <!-- 场景 1：客户 / 订单实体侧边往来时间轴 -->
+      <section id="panel-timeline" class="mail-panel is-active" role="tabpanel">
+        <div class="mail-toolbar">
+          <input id="entity-filter-input" class="mail-input is-grow" type="search" placeholder="按关联客户或订单筛选往来记录">
+          <button id="btn-refresh-timeline" class="mail-btn" type="button">刷新记录</button>
+        </div>
+        <div class="mail-split">
+          <div id="timeline-list" class="mail-list" aria-label="客户往来记录列表">
+            <div class="mail-empty">暂无客户往来记录</div>
+          </div>
+          <article id="mail-reader" class="mail-reader">
+            <div class="mail-reader-head">
+              <div>
+                <h2 id="reader-subject" class="mail-reader-title">选择左侧一条往来记录查看详情</h2>
+                <div id="reader-meta" class="mail-meta"></div>
+              </div>
+              <div>
+                <button id="btn-draft-reply" class="mail-btn is-primary" type="button" hidden>拟定 AI 回复草稿</button>
+              </div>
+            </div>
+
+            <div id="reader-security-banner" class="mail-alert is-danger" hidden>
+              <span id="reader-security-text"></span>
+            </div>
+
+            <div id="reader-image-banner" class="mail-alert is-warning" hidden>
+              <span>已阻止外部图片以保护隐私</span>
+              <button id="btn-load-images" class="mail-btn" type="button">显示此邮件图片</button>
+            </div>
+
+            <iframe id="mail-body-frame" class="mail-body-frame" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" title="邮件正文安全预览"></iframe>
+
+            <div id="reader-attachments" class="mail-attachments"></div>
+
+            <details id="reader-l2" class="l2-disclosure">
+              <summary>查看原始凭证与技术详情</summary>
+              <div id="reader-l2-body" class="mail-hint">
+                包含原始 RFC 5322 凭证指纹（SHA-256）、Message-ID、DKIM/SPF/DMARC 验签状态与 fdb:// 证据锚点。
+              </div>
+            </details>
+          </article>
+        </div>
+      </section>
+
+      <!-- 场景 2：统一全局语义与全文检索 -->
+      <section id="panel-search" class="mail-panel" role="tabpanel">
+        <form id="search-form" class="mail-toolbar">
+          <input id="search-query" class="mail-input is-grow" type="search" placeholder="搜索历史报价、客户承诺或附件内容，例如：去年德国客户 304 含税价">
+          <button class="mail-btn is-primary" type="submit">搜索档案</button>
+        </form>
+        <div id="search-results" class="mail-list">
+          <div class="mail-empty">输入客户名称、单号或自然语言问题开始检索</div>
+        </div>
+      </section>
+
+      <!-- 场景 3：一键生成 AI 回复审批卡（支持行内改价与新增外域二次确认） -->
+      <section id="panel-approvals" class="mail-panel" role="tabpanel">
+        <div id="approval-list" class="mail-list"></div>
+        <form id="approval-editor" class="mail-form-grid" hidden>
+          <div class="mail-reader-head">
+            <h2 class="mail-reader-title">待确认发送 · AI 回复草稿</h2>
+            <span id="approval-domain-badge" class="mail-badge is-warning" hidden>包含新增外部收件域</span>
+          </div>
+
+          <div class="mail-field">
+            <label for="apr-to">收件人（多个用逗号分隔）</label>
+            <input id="apr-to" class="mail-input" type="text" autocomplete="off">
+          </div>
+
+          <div class="mail-field">
+            <label for="apr-cc">抄送</label>
+            <input id="apr-cc" class="mail-input" type="text" autocomplete="off">
+          </div>
+
+          <div class="mail-field">
+            <label for="apr-price">报价金额（可直接在审批前微调）</label>
+            <input id="apr-price" class="mail-input" type="text" placeholder="例如：FOB $18,400">
+          </div>
+
+          <div class="mail-field">
+            <label for="apr-body">回复正文（确认后将锁定终态内容发出）</label>
+            <textarea id="apr-body" class="mail-textarea"></textarea>
+            <span class="mail-hint">为防误发，不支持单按回车直接发送，请核对后点击下方批准按钮。</span>
+          </div>
+
+          <div id="apr-evidence" class="mail-hint"></div>
+
+          <div class="mail-toolbar">
+            <button id="btn-approve-send" class="mail-btn is-primary" type="button">批准并发送</button>
+            <button id="btn-reject-draft" class="mail-btn is-danger" type="button">退回修改</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- 邮箱接入向导：L0 严格 <= 4 项，技术参数 100% 折入 L2 -->
+      <section id="panel-connect" class="mail-panel" role="tabpanel">
+        <form id="connect-form" class="mail-form-grid">
+          <h2 class="mail-reader-title">接入企业邮箱</h2>
+          <div class="mail-l0-fields">
+            <div class="mail-field">
+              <label for="cfg-provider">邮箱服务商</label>
+              <select id="cfg-provider" class="mail-select">
+                <option value="microsoft365">Microsoft 365</option>
+                <option value="gmail">Google Workspace</option>
+                <option value="tencent">腾讯企业邮</option>
+                <option value="aliyun">阿里企业邮</option>
+                <option value="netease">网易企业邮</option>
+                <option value="custom">自建企业邮</option>
+              </select>
+            </div>
+            <div class="mail-field">
+              <label for="cfg-email">企业邮箱账号</label>
+              <input id="cfg-email" class="mail-input" type="email" required placeholder="sales@company.com">
+            </div>
+            <div class="mail-field">
+              <label for="cfg-scope">归档范围</label>
+              <select id="cfg-scope" class="mail-select">
+                <option value="customer_only">仅同步客户业务往来（推荐）</option>
+                <option value="all_business">同步全部业务邮件</option>
+              </select>
+            </div>
+            <div class="mail-field">
+              <label for="cfg-exclusion">敏感邮件自动排除</label>
+              <select id="cfg-exclusion" class="mail-select">
+                <option value="standard">自动排除 HR 薪酬、体检与银行验证码（推荐）</option>
+                <option value="strict_vault">排除薪酬验证码并将法务邮件隔离至受限空间</option>
+                <option value="custom_only">仅使用管理员自定义规则</option>
+              </select>
+            </div>
+          </div>
+
+          <details class="l2-disclosure">
+            <summary>高级连接与同步设置</summary>
+            <div class="l2-grid">
+              <div class="mail-field">
+                <label for="l2-auth-mode">认证模式（XOAUTH2 / 应用专用密码）</label>
+                <select id="l2-auth-mode" class="mail-select">
+                  <option value="xoauth2">XOAUTH2 授权登录</option>
+                  <option value="app_password">应用专用密码</option>
+                  <option value="journaling">企业归档抄送箱（Journaling）</option>
+                </select>
+              </div>
+              <div class="mail-field">
+                <label for="l2-imap-host">IMAP 主机与端口（默认 993 TLS）</label>
+                <input id="l2-imap-host" class="mail-input" type="text" placeholder="imap.exmail.qq.com:993">
+              </div>
+              <div class="mail-field">
+                <label for="l2-sent-folder">已发送文件夹名称覆盖（自动探测）</label>
+                <input id="l2-sent-folder" class="mail-input" type="text" placeholder="Sent / 已发送 / Sent Messages">
+              </div>
+              <div class="mail-field">
+                <label for="l2-internal-allowlist">内网自建邮局精确白名单（强制 TLS）</label>
+                <input id="l2-internal-allowlist" class="mail-input" type="text" placeholder="mail.corp.local">
+              </div>
+            </div>
+          </details>
+
+          <div class="mail-toolbar">
+            <button class="mail-btn is-primary" type="submit">保存并开始同步</button>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <!-- 新增外部收件域高危二次确认弹窗 -->
+  <div id="external-domain-modal" class="mail-modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="ext-modal-title">
+    <div class="mail-modal">
+      <h3 id="ext-modal-title" class="mail-reader-title">确认向新增外部收件人发送</h3>
+      <p id="ext-modal-desc" class="mail-meta"></p>
+      <div class="mail-modal-actions">
+        <button id="btn-cancel-ext-send" class="mail-btn" type="button">返回检查</button>
+        <button id="btn-confirm-ext-send" class="mail-btn is-primary" type="button">确认无误并发送</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
