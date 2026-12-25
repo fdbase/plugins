@@ -563,7 +563,7 @@ func (r *PluginRuntime) ManifestV2(transportName string) *extsdk.ManifestV2 {
 	}
 	ver := strings.TrimSpace(Version)
 	if ver == "" {
-		ver = "0.8.1"
+		ver = "0.8.2"
 	}
 	provides := []string{"ext.channel." + r.slug}
 	for _, adp := range r.adapterOrder {
@@ -595,7 +595,7 @@ func (r *PluginRuntime) ManifestV2(transportName string) *extsdk.ManifestV2 {
 	}
 	if m.Validate() != nil {
 		// Ensure non-semver dev build strings (e.g. "dev") never break runtime mounting.
-		m.Version = "0.8.1"
+		m.Version = "0.8.2"
 	}
 	return m
 }

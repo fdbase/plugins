@@ -42,8 +42,8 @@ Every plugin folder follows the same layout so FDBase and the website store can 
   - `ghcr.io/fdbase/ext-conn-notion:<version>`
   - `ghcr.io/fdbase/ext-conn-confluence:<version>`
 - **Release tags**:
-  - Full release (all 10 plugins): `v<semver>` (e.g. `v0.8.1`)
-  - Single-plugin release: `<slug>/v<semver>` (e.g. `channel-dingtalk/v0.8.1`, `ext-conn-feishu-docs/v0.8.1`)
+  - Full release (all 10 plugins): `v<semver>` (e.g. `v0.8.2`)
+  - Single-plugin release: `<slug>/v<semver>` (e.g. `channel-dingtalk/v0.8.2`, `ext-conn-feishu-docs/v0.8.2`)
 
 ## Local Development & Verification
 
@@ -56,7 +56,7 @@ GOPROXY=https://proxy.golang.org,direct go test -race -count=1 ./...
 python3 scripts/validate_manifests.py
 
 # Build .fdbpkg packages locally into dist/
-bash scripts/package-tier2.sh --plugins all --targets linux/amd64,linux/arm64,darwin/arm64 --version 0.8.1
+bash scripts/package-tier2.sh --plugins all --targets linux/amd64,linux/arm64,darwin/arm64 --version 0.8.2
 ```
 
 ## FDBase Repositories

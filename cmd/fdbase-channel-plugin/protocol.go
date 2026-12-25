@@ -16,8 +16,8 @@ import (
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 )
 
-// Version is the semantic version of fdbase-channel-plugin; override via -ldflags "-X main.Version=0.8.1".
-var Version = "0.8.1"
+// Version is the semantic version of fdbase-channel-plugin; override via -ldflags "-X main.Version=0.8.2".
+var Version = "0.8.2"
 
 const (
 	// JSONRPCVersion is the wire protocol version for Reverse WebSocket communication.

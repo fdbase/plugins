@@ -2,7 +2,7 @@
   "schemaVersion": "fdbase.ext/v2",
   "id": "fdbase.ext-conn-confluence",
   "slug": "ext-conn-confluence",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "name": {
     "en": "Confluence",
     "zh-CN": "Confluence"

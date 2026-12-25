@@ -7,7 +7,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${REPO_ROOT}/dist"
-VERSION="0.8.1"
+VERSION="0.8.2"
 TARGETS="linux/amd64,linux/arm64,darwin/arm64"
 PLUGINS="all"
 MAX_TIER2_BYTES=$((50 * 1024 * 1024))
@@ -21,7 +21,7 @@ Usage: $(basename "$0") [options]
                         channel-whatsapp-cloud, channel-teams,
                         ext-conn-feishu-docs, ext-conn-notion, ext-conn-confluence
   --targets <csv>       OS/Arch targets (default: linux/amd64,linux/arm64,darwin/arm64)
-  --version <semver>    Package version without leading v (default: 0.8.1)
+  --version <semver>    Package version without leading v (default: 0.8.2)
   --out-dir <path>      Output directory (default: ./dist)
 EOF
 }

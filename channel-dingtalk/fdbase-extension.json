@@ -2,7 +2,7 @@
   "schemaVersion": "fdbase.ext/v1",
   "id": "fdbase.channel-dingtalk",
   "slug": "channel-dingtalk",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "name": {
     "en": "DingTalk",
     "zh-CN": "钉钉"

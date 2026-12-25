@@ -2,7 +2,7 @@
   "schemaVersion": "fdbase.ext/v1",
   "id": "fdbase.channel-teams",
   "slug": "channel-teams",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "name": {
     "en": "Microsoft Teams",
     "zh-CN": "Microsoft Teams"
