@@ -34,21 +34,25 @@ const (
 
 // PluginConfig configures the ext-doc sidecar plugin.
 type PluginConfig struct {
-	Slug              string
-	Version           string
-	Transport         string // "unix_socket" | "reverse_ws" | "streamable_http"
-	SocketPath        string
-	Endpoint          string
-	Token             string
-	HeartbeatInterval time.Duration
-	Dialer            func(ctx context.Context) (wireclient.Transport, error)
+	Slug                string
+	Version             string
+	Transport           string // "unix_socket" | "reverse_ws" | "streamable_http"
+	SocketPath          string
+	Endpoint            string
+	Token               string
+	HeartbeatInterval   time.Duration
+	Dialer              func(ctx context.Context) (wireclient.Transport, error)
+	CollabIdleTimeout   time.Duration
+	CollabRevokeChecker func(ctx context.Context, roomID, userID string) (allowed bool, role CollabRole)
+	CollabFlushCallback func(ctx context.Context, ev CollabFlushEvent)
 }
 
-// Plugin wires ext-doc AI tools, embedded UI assets, and REST endpoints into FDBase ext/wire v2.
+// Plugin wires ext-doc AI tools, embedded UI assets, realtime collaboration hub, and REST endpoints into FDBase ext/wire v2.
 type Plugin struct {
 	cfg      PluginConfig
 	manifest *extsdk.ManifestV2
 	client   *wireclient.Client
+	collab   *CollabHub
 
 	mu   sync.RWMutex
 	docs map[string]*DocDocument
@@ -95,6 +99,11 @@ func NewPlugin(cfg PluginConfig) (*Plugin, error) {
 	p := &Plugin{
 		cfg:      cfg,
 		manifest: &mCopy,
+		collab: NewCollabHub(CollabHubConfig{
+			IdleTimeout:   cfg.CollabIdleTimeout,
+			RevokeChecker: cfg.CollabRevokeChecker,
+			FlushCallback: cfg.CollabFlushCallback,
+		}),
 		docs: map[string]*DocDocument{
 			"default":    sample,
 			sample.DocID: sample,
@@ -114,6 +123,8 @@ func NewPlugin(cfg PluginConfig) (*Plugin, error) {
 		Dialer:            p.wrapDialer(cfg),
 		Capabilities: []string{
 			"cap.doc.blocks/v1",
+			"cap.doc.collab/v1",
+			"collab.channel",
 			wireclient.MethodPluginHealth,
 			wireclient.MethodRPCCancel,
 			wireclient.MethodHTTPInvoke,
@@ -134,11 +145,17 @@ func NewPlugin(cfg PluginConfig) (*Plugin, error) {
 // Client returns the underlying wireclient.Client.
 func (p *Plugin) Client() *wireclient.Client { return p.client }
 
+// CollabHub returns the plugin's realtime y-protocols collaboration hub.
+func (p *Plugin) CollabHub() *CollabHub { return p.collab }
+
 // Run connects to the FDBase host and serves until ctx is canceled.
 func (p *Plugin) Run(ctx context.Context) error { return p.client.Run(ctx) }
 
-// Close shuts down the wire client.
+// Close shuts down the collaboration hub and wire client.
 func (p *Plugin) Close() error {
+	if p.collab != nil {
+		p.collab.Close()
+	}
 	if p.client != nil {
 		return p.client.Close()
 	}
@@ -146,15 +163,20 @@ func (p *Plugin) Close() error {
 }
 
 func (p *Plugin) handleHealth(_ context.Context) extsdk.HealthStatus {
+	hotRooms := 0
+	if p.collab != nil {
+		hotRooms = p.collab.ActiveRoomCount()
+	}
 	return extsdk.HealthStatus{
 		Healthy:   true,
 		State:     "ready",
-		Message:   "ext-doc rich block document engine ready",
+		Message:   "ext-doc rich block document & realtime collab engine ready",
 		CheckedAt: time.Now().UTC(),
 		Details: map[string]string{
-			"slug":    p.cfg.Slug,
-			"version": p.cfg.Version,
-			"schema":  DocIRSchemaV2,
+			"slug":             p.cfg.Slug,
+			"version":          p.cfg.Version,
+			"schema":           DocIRSchemaV2,
+			"collab_hot_rooms": fmt.Sprintf("%d", hotRooms),
 		},
 	}
 }
@@ -966,14 +988,521 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 			return apiErrResponse(http.StatusUnprocessableEntity, "TONE_IR_FAILED", err.Error()), nil
 		}
 		return wireclient.JSONResponse(http.StatusOK, ir), nil
+
+	case len(segs) == 2 && segs[0] == "collab" && segs[1] == "status" && method == http.MethodGet:
+		return p.handleCollabStatusHTTP(q), nil
+
+	case len(segs) == 2 && segs[0] == "collab" && segs[1] == "frame" && method == http.MethodPost:
+		return p.handleCollabFrameHTTP(ctx, req, q), nil
+
+	case len(segs) == 2 && segs[0] == "collab" && segs[1] == "ws" && method == http.MethodGet:
+		return wireclient.JSONResponse(http.StatusUpgradeRequired, map[string]any{
+			"error": map[string]string{
+				"code":    "WEBSOCKET_UPGRADE_REQUIRED",
+				"message": "connect via WebSocket upgrade or use POST /api/v1/ext/routes/ext-doc/collab/frame HTTP relay fallback",
+			},
+			"frame_endpoint": "/api/v1/ext/routes/ext-doc/collab/frame",
+			"ws_endpoint":    "/api/v1/ext/routes/ext-doc/collab/ws",
+		}), nil
+
+	case len(segs) == 2 && segs[0] == "collab" && segs[1] == "materialize" && method == http.MethodPost:
+		return p.handleCollabMaterializeHTTP(ctx, req, ""), nil
+
+	case len(segs) == 4 && segs[0] == "collab" && segs[1] == "rooms" && segs[3] == "materialize" && method == http.MethodPost:
+		return p.handleCollabMaterializeHTTP(ctx, req, segs[2]), nil
+
+	case len(segs) == 2 && segs[0] == "collab" && segs[1] == "revoke" && method == http.MethodPost:
+		return p.handleCollabRevokeHTTP(req), nil
 	}
 
 	return apiErrResponse(http.StatusNotFound, "NOT_FOUND", "route not found"), nil
 }
 
+func (p *Plugin) handleCollabStatusHTTP(q url.Values) wireclient.HTTPInvokeResult {
+	roomParam := strings.TrimSpace(q.Get("room"))
+	if roomParam == "" {
+		roomParam = strings.TrimSpace(q.Get("room_id"))
+	}
+	if roomParam == "" {
+		roomParam = strings.TrimSpace(q.Get("doc_id"))
+	}
+	roomID, err := NormalizeRoomID(roomParam)
+	if err != nil {
+		return apiErrResponse(http.StatusBadRequest, "INVALID_ROOM_ID", err.Error())
+	}
+	status := p.collab.RoomStatus(roomID)
+	docVer := 0
+	if d, ok := p.getDoc(status.DocID); ok {
+		docVer = d.Version
+	} else if d, ok := p.getDoc(roomID); ok {
+		docVer = d.Version
+	}
+	return wireclient.JSONResponse(http.StatusOK, map[string]any{
+		"room_id":                   status.RoomID,
+		"doc_id":                    status.DocID,
+		"state":                     status.State,
+		"leader_id":                 status.LeaderID,
+		"leader_user_id":            status.LeaderUserID,
+		"member_count":              status.MemberCount,
+		"members":                   status.Members,
+		"buffered_updates":          status.BufferedUpdates,
+		"buffered_bytes":            status.BufferedBytes,
+		"update_seq":                status.UpdateSeq,
+		"rejected_writes":           status.RejectedWrites,
+		"dirty":                     status.Dirty,
+		"doc_version":               docVer,
+		"last_materialized_at":      status.LastMaterializedAt,
+		"last_materialized_version": status.LastMaterializedVer,
+		"last_materialized_hash":    status.LastMaterializedHash,
+		"idle_timeout_ms":           status.IdleTimeoutMS,
+	})
+}
+
+func (p *Plugin) handleCollabFrameHTTP(ctx context.Context, req wireclient.HTTPInvokeParams, q url.Values) wireclient.HTTPInvokeResult {
+	role := collabRoleFromPrincipal(req.Principal)
+	// Enforce intersection with host-verified X-FDBase-Collab-Role header (never escalate viewer -> editor).
+	if hdrRole := strings.ToLower(strings.TrimSpace(headerGetFold(req.Headers, "X-FDBase-Collab-Role"))); hdrRole == string(CollabRoleViewer) {
+		role = CollabRoleViewer
+	}
+	userID := firstNonEmpty(headerGetFold(req.Headers, "X-FDBase-Collab-User-ID"), req.Principal.UserID, "anonymous")
+	hdrRoomID := strings.TrimSpace(headerGetFold(req.Headers, "X-FDBase-Collab-Room-ID"))
+	hdrTicketID := strings.TrimSpace(headerGetFold(req.Headers, "X-FDBase-Collab-Ticket-ID"))
+
+	// Support raw binary y-protocols frame relay when Content-Type is application/octet-stream.
+	ct := strings.ToLower(strings.TrimSpace(headerGetFold(req.Headers, "Content-Type")))
+	if strings.HasPrefix(ct, "application/octet-stream") {
+		roomID := firstNonEmpty(hdrRoomID, q.Get("room"), q.Get("room_id"), "default")
+		clientID := firstNonEmpty(q.Get("client_id"), hdrTicketID)
+		displayName := strings.TrimSpace(q.Get("display_name"))
+		sess, _, err := p.collab.GetOrJoinHTTP(ctx, JoinParams{
+			RoomID:      roomID,
+			DocID:       strings.TrimSpace(q.Get("doc_id")),
+			ClientID:    clientID,
+			UserID:      userID,
+			DisplayName: displayName,
+			Role:        role,
+		})
+		if err != nil {
+			return collabErrToHTTP(err)
+		}
+		parsed, seq, err := p.collab.ProcessFrame(sess.RoomID(), sess.ClientID(), req.Body)
+		if err != nil {
+			return collabErrToHTTP(err)
+		}
+		outbound := sess.DrainOutbound(64)
+		return wireclient.JSONResponse(http.StatusOK, map[string]any{
+			"accepted":         true,
+			"client_id":        sess.ClientID(),
+			"role":             sess.Role(),
+			"msg_type":         parsed.MsgType,
+			"sync_sub":         parsed.SyncSub,
+			"update_seq":       seq,
+			"frames_base64":    encodeFramesBase64(outbound),
+			"reply_frames":     encodeRelayFrames(outbound),
+			"broadcast_frames": encodeRelayFrames([][]byte{req.Body}),
+			"status":           p.collab.RoomStatus(sess.RoomID()),
+		})
+	}
+
+	var body struct {
+		RoomID        string `json:"room_id"`
+		Room          string `json:"room"`
+		DocID         string `json:"doc_id"`
+		ClientID      string `json:"client_id"`
+		UserID        string `json:"user_id"`
+		DisplayName   string `json:"display_name"`
+		Role          string `json:"role"`
+		Action        string `json:"action"` // join | frame | poll | leave | revoke
+		FrameBase64   string `json:"frame_base64"`
+		PayloadBase64 string `json:"payload_base64"` // host L2 CollabFrameRelayRequest compatibility
+		MessageType   string `json:"message_type"`
+		SinceSeq      uint64 `json:"since_seq"`
+		TargetUserID  string `json:"target_user_id"`
+	}
+	if len(req.Body) > 0 {
+		if err := json.Unmarshal(req.Body, &body); err != nil {
+			return apiErrResponse(http.StatusBadRequest, "INVALID_JSON", err.Error())
+		}
+	}
+	// Never escalate role, but honor explicit viewer restriction from host CollabFrameRelayRequest.
+	if strings.EqualFold(strings.TrimSpace(body.Role), string(CollabRoleViewer)) {
+		role = CollabRoleViewer
+	}
+	if strings.TrimSpace(userID) == "anonymous" && strings.TrimSpace(body.UserID) != "" {
+		userID = strings.TrimSpace(body.UserID)
+	}
+	roomParam := firstNonEmpty(body.RoomID, body.Room, hdrRoomID, q.Get("room"), q.Get("room_id"), body.DocID, "default")
+	roomID, err := NormalizeRoomID(roomParam)
+	if err != nil {
+		return apiErrResponse(http.StatusBadRequest, "INVALID_ROOM_ID", err.Error())
+	}
+	effectiveB64 := firstNonEmpty(body.PayloadBase64, body.FrameBase64)
+	clientID := firstNonEmpty(body.ClientID, hdrTicketID)
+	action := strings.ToLower(strings.TrimSpace(body.Action))
+	if action == "" {
+		if effectiveB64 != "" {
+			action = "frame"
+		} else {
+			action = "poll"
+		}
+	}
+
+	switch action {
+	case "revoke":
+		if !canWriteSpace(req.Principal) {
+			return apiErrResponse(http.StatusForbidden, "FORBIDDEN", "write permission required to revoke members")
+		}
+		count := p.collab.RevokeMember(roomID, body.TargetUserID)
+		return wireclient.JSONResponse(http.StatusOK, map[string]any{
+			"revoked_sessions": count,
+			"status":           p.collab.RoomStatus(roomID),
+		})
+
+	case "leave":
+		if clientID != "" {
+			p.collab.Leave(roomID, clientID)
+		}
+		return wireclient.JSONResponse(http.StatusOK, map[string]any{
+			"left":   true,
+			"status": p.collab.RoomStatus(roomID),
+		})
+
+	case "join":
+		sess, status, err := p.collab.GetOrJoinHTTP(ctx, JoinParams{
+			RoomID:      roomID,
+			DocID:       body.DocID,
+			ClientID:    clientID,
+			UserID:      userID,
+			DisplayName: body.DisplayName,
+			Role:        role,
+		})
+		if err != nil {
+			return collabErrToHTTP(err)
+		}
+		outbound := sess.DrainOutbound(128)
+		return wireclient.JSONResponse(http.StatusOK, map[string]any{
+			"client_id":     sess.ClientID(),
+			"role":          sess.Role(),
+			"frames_base64": encodeFramesBase64(outbound),
+			"reply_frames":  encodeRelayFrames(outbound),
+			"update_seq":    status.UpdateSeq,
+			"status":        status,
+		})
+
+	case "poll":
+		sess, status, err := p.collab.GetOrJoinHTTP(ctx, JoinParams{
+			RoomID:      roomID,
+			DocID:       body.DocID,
+			ClientID:    clientID,
+			UserID:      userID,
+			DisplayName: body.DisplayName,
+			Role:        role,
+		})
+		if err != nil {
+			return collabErrToHTTP(err)
+		}
+		frames := sess.DrainOutbound(128)
+		if len(frames) == 0 && body.SinceSeq > 0 {
+			updates, latestSeq := p.collab.UpdatesSince(roomID, body.SinceSeq)
+			return wireclient.JSONResponse(http.StatusOK, map[string]any{
+				"client_id":     sess.ClientID(),
+				"role":          sess.Role(),
+				"frames_base64": encodeFramesBase64(updates),
+				"reply_frames":  encodeRelayFrames(updates),
+				"update_seq":    latestSeq,
+				"status":        status,
+			})
+		}
+		return wireclient.JSONResponse(http.StatusOK, map[string]any{
+			"client_id":     sess.ClientID(),
+			"role":          sess.Role(),
+			"frames_base64": encodeFramesBase64(frames),
+			"reply_frames":  encodeRelayFrames(frames),
+			"update_seq":    status.UpdateSeq,
+			"status":        status,
+		})
+
+	case "frame":
+		raw, decErr := base64.StdEncoding.DecodeString(effectiveB64)
+		if decErr != nil {
+			return apiErrResponse(http.StatusBadRequest, "INVALID_BASE64", "frame payload must be valid standard base64")
+		}
+		if len(raw) > MaxCollabFrameBytes {
+			return apiErrResponse(http.StatusRequestEntityTooLarge, "FRAME_TOO_LARGE", ErrFrameTooLarge.Error())
+		}
+		sess, _, err := p.collab.GetOrJoinHTTP(ctx, JoinParams{
+			RoomID:      roomID,
+			DocID:       body.DocID,
+			ClientID:    clientID,
+			UserID:      userID,
+			DisplayName: body.DisplayName,
+			Role:        role,
+		})
+		if err != nil {
+			return collabErrToHTTP(err)
+		}
+		parsed, seq, err := p.collab.ProcessFrame(roomID, sess.ClientID(), raw)
+		if err != nil {
+			if errors.Is(err, ErrViewerWriteForbidden) {
+				// Return both standard 403 error envelope and host CollabFrameRelayResponse fields.
+				return wireclient.JSONResponse(http.StatusForbidden, map[string]any{
+					"accepted": false,
+					"error": map[string]string{
+						"code":    "VIEWER_WRITE_FORBIDDEN",
+						"message": err.Error(),
+					},
+					"reply_frames": encodeRelayFrames([][]byte{EncodeYAuthPermissionDenied(err.Error())}),
+				})
+			}
+			return collabErrToHTTP(err)
+		}
+		outbound := sess.DrainOutbound(128)
+		var broadcast [][]byte
+		if parsed.MsgType != YMsgQueryAwareness {
+			broadcast = [][]byte{raw}
+		}
+		return wireclient.JSONResponse(http.StatusOK, map[string]any{
+			"accepted":         true,
+			"client_id":        sess.ClientID(),
+			"role":             sess.Role(),
+			"msg_type":         parsed.MsgType,
+			"sync_sub":         parsed.SyncSub,
+			"update_seq":       seq,
+			"frames_base64":    encodeFramesBase64(outbound),
+			"reply_frames":     encodeRelayFrames(outbound),
+			"broadcast_frames": encodeRelayFrames(broadcast),
+			"status":           p.collab.RoomStatus(roomID),
+		})
+
+	default:
+		return apiErrResponse(http.StatusBadRequest, "INVALID_ACTION", fmt.Sprintf("unsupported collab action %q", action))
+	}
+}
+
+func (p *Plugin) handleCollabMaterializeHTTP(ctx context.Context, req wireclient.HTTPInvokeParams, pathRoomID string) wireclient.HTTPInvokeResult {
+	if !canWriteSpace(req.Principal) {
+		return apiErrResponse(http.StatusForbidden, "FORBIDDEN", "write permission required to materialize collaboration room")
+	}
+	var body struct {
+		RoomID        string       `json:"room_id"`
+		DocID         string       `json:"doc_id"`
+		ClientID      string       `json:"client_id"`
+		RequireLeader bool         `json:"require_leader"`
+		BaseVersion   int          `json:"base_version"`
+		BaseMarkdown  string       `json:"base_markdown"`
+		Markdown      string       `json:"markdown"`
+		Document      *DocDocument `json:"document"`
+		ClearBuffer   *bool        `json:"clear_buffer"`
+	}
+	if err := json.Unmarshal(req.Body, &body); err != nil {
+		return apiErrResponse(http.StatusBadRequest, "INVALID_JSON", err.Error())
+	}
+	roomID, err := NormalizeRoomID(firstNonEmpty(pathRoomID, body.RoomID, body.DocID, "default"))
+	if err != nil {
+		return apiErrResponse(http.StatusBadRequest, "INVALID_ROOM_ID", err.Error())
+	}
+	docID := firstNonEmpty(body.DocID, roomID)
+
+	// Guard against non-leader clobbering when the caller specifies client_id or require_leader.
+	curStatus := p.collab.RoomStatus(roomID)
+	if curStatus.State == CollabStateHot && curStatus.LeaderID != "" {
+		if body.RequireLeader && strings.TrimSpace(body.ClientID) != curStatus.LeaderID {
+			return wireclient.JSONResponse(http.StatusConflict, map[string]any{
+				"error": map[string]string{
+					"code":    "NOT_LEADER",
+					"message": fmt.Sprintf("only room leader %q may materialize while room is HOT", curStatus.LeaderID),
+				},
+				"leader_id":      curStatus.LeaderID,
+				"leader_user_id": curStatus.LeaderUserID,
+			})
+		}
+		if strings.TrimSpace(body.ClientID) != "" && strings.TrimSpace(body.ClientID) != curStatus.LeaderID {
+			return wireclient.JSONResponse(http.StatusConflict, map[string]any{
+				"error": map[string]string{
+					"code":    "NOT_LEADER",
+					"message": fmt.Sprintf("client %q is not the room leader (%q)", body.ClientID, curStatus.LeaderID),
+				},
+				"leader_id":      curStatus.LeaderID,
+				"leader_user_id": curStatus.LeaderUserID,
+			})
+		}
+	}
+
+	incoming, err := p.resolveDocInput("", body.Document, nil, body.Markdown)
+	if err != nil {
+		return apiErrResponse(http.StatusUnprocessableEntity, "INVALID_DOCUMENT", err.Error())
+	}
+	if incoming.DocID == "" {
+		incoming.DocID = docID
+	}
+
+	existing, exists := p.getDoc(docID)
+	if exists && body.BaseVersion > 0 && existing.Version != body.BaseVersion {
+		if strings.TrimSpace(body.BaseMarkdown) != "" {
+			baseDoc, parseErr := ParseFdbDocMarkdown(body.BaseMarkdown)
+			if parseErr != nil {
+				return apiErrResponse(http.StatusBadRequest, "INVALID_BASE_MARKDOWN", parseErr.Error())
+			}
+			merged, mergeErr := ThreeWayMerge(baseDoc, incoming, existing)
+			if mergeErr != nil {
+				return apiErrResponse(http.StatusUnprocessableEntity, "MERGE_FAILED", mergeErr.Error())
+			}
+			if merged.HasConflicts {
+				return wireclient.JSONResponse(http.StatusConflict, map[string]any{
+					"error": map[string]string{
+						"code":    "MERGE_CONFLICT",
+						"message": fmt.Sprintf("materialize merge found %d conflict(s)", len(merged.Conflicts)),
+					},
+					"conflicts":             merged.Conflicts,
+					"auto_merged_block_ids": merged.AutoMergedBlockIDs,
+					"preview_document":      merged.Merged,
+				})
+			}
+			incoming = merged.Merged
+		} else {
+			return apiErrResponse(http.StatusConflict, "VERSION_CONFLICT", fmt.Sprintf("expected version %d, current version is %d", body.BaseVersion, existing.Version))
+		}
+	} else if exists {
+		incoming.Version = existing.Version + 1
+	} else if incoming.Version <= 0 {
+		incoming.Version = 1
+	}
+
+	incoming.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	p.saveDoc(incoming)
+	md, _ := SerializeFdbDocMarkdown(incoming)
+
+	clearBuf := true
+	if body.ClearBuffer != nil {
+		clearBuf = *body.ClearBuffer
+	}
+	nextStatus := p.collab.MarkMaterialized(ctx, roomID, incoming.DocID, incoming.Version, incoming.ContentSHA256(), clearBuf)
+	return wireclient.JSONResponse(http.StatusOK, map[string]any{
+		"document":      incoming,
+		"markdown":      md,
+		"outline":       ExtractOutline(incoming),
+		"collab_status": nextStatus,
+	})
+}
+
+func (p *Plugin) handleCollabRevokeHTTP(req wireclient.HTTPInvokeParams) wireclient.HTTPInvokeResult {
+	if !canWriteSpace(req.Principal) {
+		return apiErrResponse(http.StatusForbidden, "FORBIDDEN", "write permission required to revoke members")
+	}
+	var body struct {
+		RoomID string `json:"room_id"`
+		UserID string `json:"user_id"`
+	}
+	if err := json.Unmarshal(req.Body, &body); err != nil {
+		return apiErrResponse(http.StatusBadRequest, "INVALID_JSON", err.Error())
+	}
+	if strings.TrimSpace(body.UserID) == "" {
+		return apiErrResponse(http.StatusBadRequest, "INVALID_USER_ID", "user_id is required")
+	}
+	count := p.collab.RevokeMember(strings.TrimSpace(body.RoomID), strings.TrimSpace(body.UserID))
+	var status CollabRoomStatus
+	if strings.TrimSpace(body.RoomID) != "" {
+		status = p.collab.RoomStatus(strings.TrimSpace(body.RoomID))
+	}
+	return wireclient.JSONResponse(http.StatusOK, map[string]any{
+		"revoked_sessions": count,
+		"status":           status,
+	})
+}
+
+func collabRoleFromPrincipal(pr extsdk.Principal) CollabRole {
+	if canWriteSpace(pr) {
+		return CollabRoleEditor
+	}
+	return CollabRoleViewer
+}
+
+func collabErrToHTTP(err error) wireclient.HTTPInvokeResult {
+	switch {
+	case errors.Is(err, ErrViewerWriteForbidden):
+		return apiErrResponse(http.StatusForbidden, "VIEWER_WRITE_FORBIDDEN", err.Error())
+	case errors.Is(err, ErrMemberRevoked):
+		return apiErrResponse(http.StatusForbidden, "MEMBER_REVOKED", err.Error())
+	case errors.Is(err, ErrFrameTooLarge):
+		return apiErrResponse(http.StatusRequestEntityTooLarge, "FRAME_TOO_LARGE", err.Error())
+	case errors.Is(err, ErrFrameEmpty), errors.Is(err, ErrFrameMalformed), errors.Is(err, ErrInvalidRoomID):
+		return apiErrResponse(http.StatusBadRequest, "INVALID_FRAME", err.Error())
+	case errors.Is(err, ErrRoomNotFound), errors.Is(err, ErrMemberNotFound):
+		return apiErrResponse(http.StatusNotFound, "NOT_FOUND", err.Error())
+	default:
+		return apiErrResponse(http.StatusInternalServerError, "COLLAB_ERROR", err.Error())
+	}
+}
+
+func encodeFramesBase64(frames [][]byte) []string {
+	out := make([]string, 0, len(frames))
+	for _, f := range frames {
+		out = append(out, base64.StdEncoding.EncodeToString(f))
+	}
+	return out
+}
+
+type collabRelayFrameJSON struct {
+	MessageType   string `json:"message_type"`
+	PayloadBase64 string `json:"payload_base64"`
+}
+
+func encodeRelayFrames(frames [][]byte) []collabRelayFrameJSON {
+	if len(frames) == 0 {
+		return nil
+	}
+	out := make([]collabRelayFrameJSON, 0, len(frames))
+	for _, f := range frames {
+		out = append(out, collabRelayFrameJSON{
+			MessageType:   "binary",
+			PayloadBase64: base64.StdEncoding.EncodeToString(f),
+		})
+	}
+	return out
+}
+
+func headerGetFold(hdrs map[string]string, key string) string {
+	for k, v := range hdrs {
+		if strings.EqualFold(k, key) {
+			return v
+		}
+	}
+	return ""
+}
+
 // StandaloneHandler returns a standard net/http.Handler for optional local preview (-standalone-addr).
+// It serves embedded UI assets, REST endpoints, and direct WebSocket realtime collaboration (/collab/ws).
 func (p *Plugin) StandaloneHandler() http.Handler {
+	return p.HTTPHandlerWithPrincipal(func(r *http.Request) (extsdk.Principal, error) {
+		return extsdk.Principal{UserID: "standalone", Role: extsdk.RoleAdmin}, nil
+	})
+}
+
+// HTTPHandlerWithPrincipal returns a net/http.Handler with custom Principal resolution for WS & HTTP routes.
+func (p *Plugin) HTTPHandlerWithPrincipal(resolve func(*http.Request) (extsdk.Principal, error)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pr, err := resolve(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+
+		// Direct WebSocket transparent y-protocols relay endpoint for host L2 collab_channel & standalone preview.
+		cleanWSPath := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/ext/routes/ext-doc"), "/")
+		if r.Method == http.MethodGet && cleanWSPath == "/collab/ws" {
+			q := r.URL.Query()
+			roomID := firstNonEmpty(q.Get("room"), q.Get("room_id"), q.Get("doc_id"), "default")
+			p.collab.ServeWS(w, r, JoinParams{
+				RoomID:      roomID,
+				DocID:       strings.TrimSpace(q.Get("doc_id")),
+				ClientID:    strings.TrimSpace(q.Get("client_id")),
+				UserID:      firstNonEmpty(pr.UserID, "anonymous"),
+				DisplayName: firstNonEmpty(q.Get("display_name"), pr.UserID),
+				Role:        collabRoleFromPrincipal(pr),
+			})
+			return
+		}
+
 		var bodyBytes json.RawMessage
 		if r.Body != nil {
 			defer r.Body.Close()
@@ -989,11 +1518,18 @@ func (p *Plugin) StandaloneHandler() http.Handler {
 			}
 			bodyBytes = raw
 		}
+		hdrs := make(map[string]string, len(r.Header))
+		for k, vals := range r.Header {
+			if len(vals) > 0 {
+				hdrs[k] = vals[0]
+			}
+		}
 		res, err := p.handleWireHTTP(r.Context(), wireclient.HTTPInvokeParams{
-			Principal: extsdk.Principal{UserID: "standalone", Role: extsdk.RoleAdmin},
+			Principal: pr,
 			Method:    r.Method,
 			Path:      r.URL.Path,
 			Query:     r.URL.RawQuery,
+			Headers:   hdrs,
 			Body:      bodyBytes,
 		})
 		if err != nil {

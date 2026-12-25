@@ -354,3 +354,23 @@ func TestWeComFailClosedPlaintextDowngradeReplayAndConcurrentRace(t *testing.T) 
 	}
 	wg.Wait()
 }
+
+func TestManifestV2_And_NoLegacyChannelHealth(t *testing.T) {
+	m, err := extsdk.ParseManifestV2(embeddedManifest)
+	if err != nil {
+		t.Fatalf("ParseManifestV2: %v", err)
+	}
+	if m.SchemaVersion != extsdk.SchemaVersionV2 || m.Runtime.Endpoint != "ws://127.0.0.1:8080/api/v1/ext/wire/ws" {
+		t.Fatalf("unexpected manifest v2: schema=%q endpoint=%q", m.SchemaVersion, m.Runtime.Endpoint)
+	}
+	p, err := NewPlugin(Config{DryRun: true})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	if _, rpcErr := p.Dispatch(context.Background(), wireclient.MethodPluginHealth, nil); rpcErr != nil {
+		t.Fatalf("plugin.health failed: %v", rpcErr)
+	}
+	if _, rpcErr := p.Dispatch(context.Background(), "channel.health", nil); rpcErr == nil || rpcErr.Code != wireclient.CodeMethodNotFound {
+		t.Fatalf("expected legacy channel.health to fail with -32601, got %+v", rpcErr)
+	}
+}

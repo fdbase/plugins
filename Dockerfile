@@ -511,6 +511,146 @@ ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
 # Dedicated multi-arch targets for Standalone IM Channels & Cloud Drive Connectors
 # ==============================================================================
 
+FROM builder-base AS builder-channel-slack
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.10.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./channel-slack && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS channel-slack
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official channel-slack IM sidecar plugin (UID 10002)"
+COPY --from=builder-channel-slack /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-channel-slack /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-channel-telegram
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.10.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./channel-telegram && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS channel-telegram
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official channel-telegram IM sidecar plugin (UID 10002)"
+COPY --from=builder-channel-telegram /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-channel-telegram /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-channel-dingtalk
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.10.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./channel-dingtalk && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS channel-dingtalk
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official channel-dingtalk IM sidecar plugin (UID 10002)"
+COPY --from=builder-channel-dingtalk /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-channel-dingtalk /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-channel-wechat-clawbot
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.10.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./channel-wechat-clawbot && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS channel-wechat-clawbot
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official channel-wechat-clawbot IM sidecar plugin (UID 10002)"
+COPY --from=builder-channel-wechat-clawbot /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-channel-wechat-clawbot /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-channel-discord
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.10.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./channel-discord && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS channel-discord
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official channel-discord IM sidecar plugin (UID 10002)"
+COPY --from=builder-channel-discord /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-channel-discord /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-channel-whatsapp-cloud
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.10.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./channel-whatsapp-cloud && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS channel-whatsapp-cloud
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official channel-whatsapp-cloud IM sidecar plugin (UID 10002)"
+COPY --from=builder-channel-whatsapp-cloud /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-channel-whatsapp-cloud /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-channel-teams
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.10.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./channel-teams && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS channel-teams
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official channel-teams IM sidecar plugin (UID 10002)"
+COPY --from=builder-channel-teams /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-channel-teams /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
 FROM builder-base AS builder-channel-feishu
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
@@ -650,5 +790,89 @@ LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
       org.opencontainers.image.description="FDBase official ext-webhook-ingest voice webhook and Omi device card sidecar plugin (UID 10002)"
 COPY --from=builder-ext-webhook-ingest /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder-ext-webhook-ingest /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+# ==============================================================================
+# Dedicated multi-arch targets for Office Suite Native Apps (Slides, Doc, Whiteboard, Sheet)
+# ==============================================================================
+
+FROM builder-base AS builder-ext-slides
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.12.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-slides && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-slides
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-slides declarative card-flow presentation sidecar plugin (UID 10002)"
+COPY --from=builder-ext-slides /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-slides /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-doc
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.12.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-doc && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-doc
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-doc rich block document and realtime collab sidecar plugin (UID 10002)"
+COPY --from=builder-ext-doc /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-doc /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-whiteboard
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.12.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-whiteboard && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-whiteboard
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-whiteboard dual-mode collaborative whiteboard sidecar plugin (UID 10002)"
+COPY --from=builder-ext-whiteboard /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-whiteboard /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
+FROM builder-base AS builder-ext-sheet
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.12.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-sheet && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-sheet
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-sheet freeform spreadsheet and financial modeling sidecar plugin (UID 10002)"
+COPY --from=builder-ext-sheet /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-sheet /out/fdbase-plugin /usr/local/bin/fdbase-plugin
 USER 10002:10002
 ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]

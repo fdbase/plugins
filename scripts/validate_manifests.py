@@ -160,6 +160,17 @@ def validate_manifest(path: pathlib.Path) -> list[str]:
     elif not isinstance(runtime, dict) or tier not in ("sidecar", "container"):
         errs.append(f"{rel}: runtime.tier must be 'sidecar', 'container', or 'declarative' (for Tier 1.5 trusted_esm)")
 
+    if slug.startswith("channel-"):
+        if schema_ver != "fdbase.ext/v2":
+            errs.append(f"{rel}: channel plugin must declare schemaVersion 'fdbase.ext/v2', got {schema_ver!r}")
+        endpoint = str((runtime or {}).get("endpoint", "")).strip() if isinstance(runtime, dict) else ""
+        if "/api/v1/ext/channels/" in endpoint or not endpoint.endswith("/api/v1/ext/wire/ws"):
+            errs.append(
+                f"{rel}: channel plugin runtime.endpoint must target /api/v1/ext/wire/ws, got {endpoint!r}"
+            )
+        if not (path.parent / "main.go").is_file():
+            errs.append(f"{rel}: standalone channel plugin missing entrypoint {path.parent.name}/main.go")
+
     props = (data.get("configSchema") or {}).get("properties") or {}
     if isinstance(props, dict):
         for field_name, field_def in props.items():
@@ -183,7 +194,7 @@ def validate_manifest(path: pathlib.Path) -> list[str]:
 
 def scan_hygiene() -> list[str]:
     errs: list[str] = []
-    skip_dirs = {".git", "dist", "bin"}
+    skip_dirs = {".git", "dist", "bin", "node_modules"}
     self_path = pathlib.Path(__file__).resolve()
     for p in sorted(REPO_ROOT.rglob("*")):
         if any(part in skip_dirs for part in p.parts) or not p.is_file():
@@ -210,6 +221,8 @@ def validate_package_tier2_version_wiring(repo_root: pathlib.Path = REPO_ROOT) -
     text = script_path.read_text(encoding="utf-8")
     if HARDCODED_DEFAULT_VERSION_RE.search(text):
         errs.append("scripts/package-tier2.sh: must not hardcode a default SemVer VERSION= fallback")
+    if "cmd/fdbase-channel-plugin" in text:
+        errs.append("scripts/package-tier2.sh: must package standalone ./channel-<slug> binaries instead of cmd/fdbase-channel-plugin")
 
     m_plugins = re.search(r"ALL_PLUGINS=\((.*?)\)", text, re.DOTALL)
     if not m_plugins:

@@ -1,0 +1,212 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-sheet",
+  "slug": "ext-sheet",
+  "version": "0.1.0",
+  "name": {
+    "en": "Freeform Spreadsheet",
+    "zh-CN": "自由测算表"
+  },
+  "description": {
+    "en": "Pure Apache-2.0 freeform spreadsheet and financial modeling engine built on Univer Core IWorkbookData (.fdbsheet.json), bidirectional excelize/v2 .xlsx conversion, ext-tables promotion & live =FDB_TABLE() references, headless formula evaluation, and zero-WebView mobile Tone IR.",
+    "zh-CN": "纯 Apache-2.0 自由测算表与财务建模引擎：基于 Univer 开源内核标准 IWorkbookData（.fdbsheet.json），提供 excelize/v2 .xlsx 双向专项转换、与 ext-tables 选区一键晋升多维表及 =FDB_TABLE() 活数据引用、无头公式重算与移动端零 WebView Tone IR 渲染。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "unix_socket",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "max_rows_per_sheet": {
+        "type": "integer",
+        "default": 10000,
+        "minimum": 50,
+        "maximum": 100000,
+        "title": "Max Rows Per Sheet",
+        "description": "Upper limit on worksheet rows imported from .xlsx or stored in a single sheet."
+      },
+      "max_cols_per_sheet": {
+        "type": "integer",
+        "default": 128,
+        "minimum": 10,
+        "maximum": 256,
+        "title": "Max Columns Per Sheet",
+        "description": "Upper limit on worksheet columns processed per sheet."
+      },
+      "default_currency": {
+        "type": "string",
+        "enum": [
+          "CNY",
+          "USD",
+          "EUR"
+        ],
+        "default": "CNY",
+        "title": "Default Currency",
+        "description": "Default ISO currency code inferred when promoting currency-formatted selections to ext-tables."
+      },
+      "tone_ir_preview_rows": {
+        "type": "integer",
+        "default": 20,
+        "minimum": 5,
+        "maximum": 100,
+        "title": "Mobile Tone IR Preview Rows",
+        "description": "Maximum number of data rows per sheet compiled into zero-WebView mobile Tone IR."
+      }
+    }
+  },
+  "provides": [
+    "cap.sheet.workbook/v1",
+    "fdb.tool.provider",
+    "http.invoke",
+    "http.assets"
+  ],
+  "tools": [
+    {
+      "name": "sheet.create_workbook",
+      "title": "Create Spreadsheet Workbook",
+      "description": "Create and validate a Univer Core IWorkbookData (.fdbsheet.json) workbook with multi-sheet data, formulas, merges, styles, and freeze panes.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "sheet.import_xlsx",
+      "title": "Import XLSX Workbook",
+      "description": "Convert an OOXML .xlsx file into Univer Core IWorkbookData (.fdbsheet.json) via excelize/v2 with styles, formulas, merges, dates, freeze panes, and a structured FidelityReport.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "sheet.export_xlsx",
+      "title": "Export XLSX Workbook",
+      "description": "Export a Univer Core IWorkbookData (.fdbsheet.json) workbook into a standards-compliant OOXML .xlsx file via excelize/v2 with a structured FidelityReport.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "sheet.promote_to_table",
+      "title": "Promote Selection to Table",
+      "description": "Auto-detect headers and strongly typed FDBase table columns (text/number/currency/percent/date/checkbox/single_select) from a worksheet range and generate an ext-tables create schema and cleaned records payload.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "sheet.render_tone_ir",
+      "title": "Render Mobile Tone IR",
+      "description": "Compile workbook summary KPIs and worksheet previews into validated FDBase L1 Tone IR (tone.blocks/v1) for zero-WebView native mobile browsing.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    }
+  ],
+  "declaredScopes": [
+    "space:read",
+    "space:write"
+  ],
+  "permissions": {
+    "requiredRole": "viewer",
+    "scopes": [
+      "space:read",
+      "space:write"
+    ],
+    "egressDomains": []
+  },
+  "uiSlots": [
+    {
+      "id": "sheet-preview-tab",
+      "slot": "space.previewTab",
+      "title": {
+        "en": "Spreadsheet Studio",
+        "zh-CN": "自由测算表"
+      },
+      "icon": "sheet",
+      "uri_pattern": "fdb://*/vfs/file/*",
+      "entry": "/apps/ext-sheet/index.html",
+      "order": 18,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "file_match": {
+          "extensions": [
+            ".fdbsheet.json",
+            ".xlsx"
+          ],
+          "max_bytes": 10485760
+        },
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "tone_ir",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-sheet/mobile-view",
+        "api_base": "/api/v1/ext/routes/ext-sheet",
+        "static_base": "/apps/ext-sheet",
+        "modes": [
+          "view",
+          "edit"
+        ]
+      }
+    },
+    {
+      "id": "sheet-workspace-nav",
+      "slot": "nav.workspace",
+      "title": {
+        "en": "Spreadsheets",
+        "zh-CN": "自由测算表"
+      },
+      "icon": "sheet",
+      "path": "/apps/ext-sheet",
+      "order": 36,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "id": "sheet-workspace-route",
+      "slot": "view.route",
+      "title": {
+        "en": "Spreadsheet Studio",
+        "zh-CN": "自由测算表工作台"
+      },
+      "icon": "sheet",
+      "path": "/apps/ext-sheet",
+      "entry": "/apps/ext-sheet/index.html",
+      "order": 36,
+      "required_role": "viewer",
+      "required_scopes": [
+        "space:read"
+      ],
+      "props": {
+        "render_mode": "iframe",
+        "platforms": [
+          "web",
+          "desktop"
+        ],
+        "mobile_fallback": "tone_ir",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-sheet/mobile-view",
+        "api_base": "/api/v1/ext/routes/ext-sheet",
+        "static_base": "/apps/ext-sheet"
+      }
+    }
+  ]
+}

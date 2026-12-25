@@ -1,0 +1,22 @@
+{
+  "name": "@fdbase/ext-js-connectors",
+  "version": "0.1.0",
+  "description": "FDBase Tier D Node 22 runtime for pure-MIT Activepieces pieces and a clean-room Apache-2.0 community connector shim over ext/wire v2",
+  "license": "Apache-2.0",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "start": "node src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "check": "pnpm run typecheck && pnpm test"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

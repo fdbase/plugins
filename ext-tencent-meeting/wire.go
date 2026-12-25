@@ -44,12 +44,17 @@ var embeddedUserscript []byte
 
 const (
 	defaultPluginSlug             = "ext-tencent-meeting"
+	defaultPluginVersion          = "0.2.0"
 	defaultAPIBaseURL             = "http://127.0.0.1:8080"
 	staticAppPrefix               = "/apps/ext-tencent-meeting"
 	routeAPIPrefix                = "/api/v1/ext/routes/ext-tencent-meeting"
 	internalTransparentHdr        = "X-ExtWemeet-Wire-Body"
 	internalMethodConnectorInvoke = "_wemeet.connector_invoke"
 	maxDirectFileIngestBytes      = 4 << 20 // 4 MiB http.invoke cap
+
+	// ToolConnectorIngestWebhook is the unified FDBase webhook gateway RPC/tool method (fdbase PR #238+).
+	// Handled both via direct Wire v2 RPC method and point-to-point tool.invoke interception (NEVER in tool.list).
+	ToolConnectorIngestWebhook = wireclient.MethodConnectorIngestWebhook
 
 	// MaxWebAssetsGzipBytes enforces the hard <= 35 KiB gzip budget for embedded web assets.
 	MaxWebAssetsGzipBytes = 35 * 1024
@@ -261,7 +266,7 @@ func NewPlugin(cfg PluginConfig) (*Plugin, error) {
 		cfg.Slug = m.Slug
 	}
 	if strings.TrimSpace(cfg.Version) == "" {
-		cfg.Version = m.Version
+		cfg.Version = firstNonEmpty(m.Version, defaultPluginVersion)
 	}
 	if strings.TrimSpace(cfg.Transport) == "" {
 		cfg.Transport = string(extsdk.TransportReverseWS)
@@ -337,11 +342,15 @@ func NewPlugin(cfg PluginConfig) (*Plugin, error) {
 		}
 	}
 
+	defaultWebhookHint := "/api/v1/webhooks/connectors/{token}"
+	if strings.TrimSpace(cfg.WebhookAddr) != "" {
+		defaultWebhookHint = "/webhooks/ext-tencent-meeting/wemeet"
+	}
 	rtCfg := RuntimeConfig{
 		AuthMode:                 "manual_only",
 		EnableVFSMarkdownMirror:  true,
 		EnableMeetingsCenterSink: true,
-		WebhookEndpointHint:      "/webhooks/ext-tencent-meeting/wemeet",
+		WebhookEndpointHint:      defaultWebhookHint,
 	}
 	if cfg.InitialConfig != nil {
 		rtCfg = *cfg.InitialConfig
@@ -349,7 +358,7 @@ func NewPlugin(cfg PluginConfig) (*Plugin, error) {
 			rtCfg.AuthMode = "manual_only"
 		}
 		if rtCfg.WebhookEndpointHint == "" {
-			rtCfg.WebhookEndpointHint = "/webhooks/ext-tencent-meeting/wemeet"
+			rtCfg.WebhookEndpointHint = defaultWebhookHint
 		}
 	}
 	var rtSec RuntimeSecrets
@@ -386,7 +395,7 @@ func NewPlugin(cfg PluginConfig) (*Plugin, error) {
 		PluginSlug:         cfg.Slug,
 		AllowedDomains:     allowedDomains,
 		AllowInternalHosts: internalHosts,
-		WebhookActive:      strings.TrimSpace(cfg.WebhookAddr) != "",
+		WebhookActive:      true,
 	})
 
 	p.client = wireclient.New(wireclient.Config{
@@ -408,6 +417,7 @@ func NewPlugin(cfg PluginConfig) (*Plugin, error) {
 			wireclient.MethodResourceResolve,
 			wireclient.MethodPluginHealth,
 			wireclient.MethodRPCCancel,
+			ToolConnectorIngestWebhook,
 		},
 		SearchProvider:    "ext:" + cfg.Slug,
 		ResourceProviders: []string{"ext:" + cfg.Slug},
@@ -415,15 +425,17 @@ func NewPlugin(cfg PluginConfig) (*Plugin, error) {
 		Dialer:            p.wrapDialer(cfg),
 	})
 
-	// Register ONLY wemeet.* tools in tool.list (NEVER register connector.sync_delta / resolve_acl / health_probe
-	// in tool.list to prevent hub.go global tool collision across connectors!).
+	// Register ONLY wemeet.* tools in tool.list (NEVER register connector.sync_delta / resolve_acl /
+	// health_probe / ingest_webhook in tool.list to prevent hub.go global tool collision across connectors!).
 	// Point-to-point connector.* tool.invoke calls are transparently routed via rewriteIncomingConnectorToolFrame
 	// (on live Wire v2 transports) and Plugin.Dispatch to internalMethodConnectorInvoke.
+	// Direct Wire v2 RPC `connector.ingest_webhook` (fdbase PR #238 unified webhook gateway) is also registered.
 	p.client.HandleHealth(p.handleHealth).
 		HandleTools(WemeetToolSpecs(cfg.Slug), p.executeWemeetTool).
 		HandleSearch("ext:"+cfg.Slug, p.kbConnector.HandleSearch).
 		HandleResource([]string{"ext:" + cfg.Slug}, p.kbConnector.HandleResolve).
 		HandleHTTP(p.handleWireHTTP).
+		HandleMethod(ToolConnectorIngestWebhook, p.handleConnectorIngestWebhookRPC).
 		HandleMethod(internalMethodConnectorInvoke, p.handleRawToolInvoke)
 
 	return p, nil
@@ -642,6 +654,8 @@ func (p *Plugin) handleRawToolInvoke(ctx context.Context, params json.RawMessage
 	switch inv.ToolName {
 	case extsdk.ToolConnectorHealthProbe, extsdk.ToolConnectorSyncDelta, extsdk.ToolConnectorResolveACL:
 		res, err = p.kbConnector.HandleToolInvoke(ctx, inv)
+	case ToolConnectorIngestWebhook:
+		res, err = p.handleConnectorIngestWebhookTool(ctx, inv)
 	default:
 		res, err = p.executeWemeetTool(ctx, inv)
 	}
@@ -649,6 +663,205 @@ func (p *Plugin) handleRawToolInvoke(ctx context.Context, params json.RawMessage
 		return nil, err
 	}
 	return json.Marshal(res)
+}
+
+// ingestWebhookRequest matches fdbase PR #238's extsdk.IngestWebhookRequest JSON contract
+// (plus an optional `body` alias for direct tool.invoke callers) without requiring a go.mod replace.
+type ingestWebhookRequest struct {
+	ConnectorID string            `json:"connector_id,omitempty"`
+	SpaceSlug   string            `json:"space_slug,omitempty"`
+	SourceTable string            `json:"source_table,omitempty"`
+	Method      string            `json:"method,omitempty"`
+	Query       map[string]string `json:"query,omitempty"`
+	DeliveryID  string            `json:"delivery_id,omitempty"`
+	Timestamp   string            `json:"timestamp,omitempty"`
+	Headers     map[string]string `json:"headers,omitempty"`
+	RawBody     []byte            `json:"raw_body,omitempty"`
+	Body        json.RawMessage   `json:"body,omitempty"`
+	Config      map[string]any    `json:"config,omitempty"`
+	Secrets     map[string]string `json:"secrets,omitempty"`
+}
+
+// ingestWebhookResponse matches fdbase PR #238's extsdk.IngestWebhookResponse JSON contract.
+type ingestWebhookResponse struct {
+	Verified            bool                     `json:"verified"`
+	Rejected            bool                     `json:"rejected,omitempty"`
+	Reason              string                   `json:"reason,omitempty"`
+	DeliveryID          string                   `json:"delivery_id,omitempty"`
+	EventType           string                   `json:"event_type,omitempty"`
+	OriginTag           string                   `json:"origin_tag,omitempty"`
+	Ignored             bool                     `json:"ignored,omitempty"`
+	Records             []extsdk.ProjectedRecord `json:"records,omitempty"`
+	ChallengePlaintext  string                   `json:"challenge_plaintext,omitempty"`
+	ResponseContentType string                   `json:"response_content_type,omitempty"`
+	ResponseBody        string                   `json:"response_body,omitempty"`
+}
+
+func decodeIngestWebhookParams(raw json.RawMessage) (ingestWebhookRequest, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return ingestWebhookRequest{}, errors.New("empty connector.ingest_webhook params")
+	}
+	// Support canonical Wire v2 wrapper `{"principal":..., "request":{...}}` AND flat IngestWebhookRequest JSON.
+	var wrapper struct {
+		Request json.RawMessage `json:"request"`
+	}
+	target := raw
+	if err := json.Unmarshal(raw, &wrapper); err == nil && len(bytes.TrimSpace(wrapper.Request)) > 0 && string(bytes.TrimSpace(wrapper.Request)) != "null" {
+		target = wrapper.Request
+	}
+	var req ingestWebhookRequest
+	if err := json.Unmarshal(target, &req); err != nil {
+		return ingestWebhookRequest{}, fmt.Errorf("invalid connector.ingest_webhook payload: %w", err)
+	}
+	return req, nil
+}
+
+func resolveWebhookRawBody(req ingestWebhookRequest) []byte {
+	if len(req.RawBody) > 0 {
+		return req.RawBody
+	}
+	trimmed := bytes.TrimSpace(req.Body)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		return trimmed
+	}
+	var asStr string
+	if err := json.Unmarshal(trimmed, &asStr); err == nil {
+		sTrim := strings.TrimSpace(asStr)
+		if strings.HasPrefix(sTrim, "{") || strings.HasPrefix(sTrim, "[") {
+			return []byte(sTrim)
+		}
+		if decoded, err := base64.StdEncoding.DecodeString(sTrim); err == nil && len(bytes.TrimSpace(decoded)) > 0 {
+			return decoded
+		}
+		return []byte(asStr)
+	}
+	return trimmed
+}
+
+func (p *Plugin) handleConnectorIngestWebhookRPC(ctx context.Context, params json.RawMessage) (json.RawMessage, error) {
+	req, err := decodeIngestWebhookParams(params)
+	if err != nil {
+		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: p.scrub(err.Error())}
+	}
+	resp := p.processIngestWebhook(ctx, req)
+	return json.Marshal(resp)
+}
+
+func (p *Plugin) handleConnectorIngestWebhookTool(ctx context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
+	req, err := decodeIngestWebhookParams(inv.Arguments)
+	if err != nil {
+		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: p.scrub(err.Error())}
+	}
+	resp := p.processIngestWebhook(ctx, req)
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		return nil, &wireclient.RPCError{Code: wireclient.CodeInternalError, Message: "marshal connector.ingest_webhook response failed"}
+	}
+	if resp.Rejected || !resp.Verified {
+		return &extsdk.ToolResult{
+			Content: firstNonEmpty(resp.Reason, "webhook verification failed"),
+			Data:    raw,
+			IsError: true,
+		}, nil
+	}
+	return &extsdk.ToolResult{Data: raw}, nil
+}
+
+func (p *Plugin) processIngestWebhook(ctx context.Context, req ingestWebhookRequest) *ingestWebhookResponse {
+	transientSecrets := extsdk.CloneSecrets(req.Secrets)
+	defer func() {
+		extsdk.ClearSecrets(req.Secrets)
+		extsdk.ClearSecrets(transientSecrets)
+	}()
+
+	p.mu.RLock()
+	wh := p.webhookHandler
+	memTok := p.secrets.WebhookToken
+	memAES := p.secrets.EncodingAESKey
+	memAppID := p.rtCfg.AppID
+	p.mu.RUnlock()
+
+	token := firstNonEmpty(
+		transientSecrets["webhook_token"],
+		transientSecrets["token"],
+		transientSecrets["webhook_secret"],
+		memTok,
+	)
+	aesKey := firstNonEmpty(
+		transientSecrets["encoding_aes_key"],
+		transientSecrets["aes_key"],
+		memAES,
+	)
+	scrubExtra := func(msg string) string {
+		return security.ScrubSecrets(p.scrub(msg), token, aesKey)
+	}
+
+	if wh == nil {
+		wh = adapters.NewWebhookHandler(adapters.WebhookConfig{
+			Token:          token,
+			EncodingAESKey: aesKey,
+			AppID:          memAppID,
+		}, p.store, p.handleWebhookEventAsync)
+	}
+
+	method := strings.ToUpper(strings.TrimSpace(req.Method))
+	if method == "" {
+		if strings.TrimSpace(req.Query["check_str"]) != "" {
+			method = http.MethodGet
+		} else {
+			method = http.MethodPost
+		}
+	}
+
+	switch method {
+	case http.MethodGet:
+		decoded, err := wh.ProcessChallenge(req.Query, req.Headers, req.Timestamp, token)
+		if err != nil {
+			return &ingestWebhookResponse{
+				Verified: false,
+				Rejected: true,
+				Reason:   scrubExtra(err.Error()),
+			}
+		}
+		return &ingestWebhookResponse{
+			Verified:            true,
+			DeliveryID:          strings.TrimSpace(req.DeliveryID),
+			EventType:           "url_verification",
+			Ignored:             true,
+			ChallengePlaintext:  decoded,
+			ResponseContentType: "text/plain",
+			ResponseBody:        decoded,
+		}
+
+	case http.MethodPost:
+		rawBody := resolveWebhookRawBody(req)
+		pushRes, err := wh.ProcessEventPush(ctx, req.Query, req.Headers, req.Timestamp, rawBody, token, aesKey)
+		if err != nil {
+			return &ingestWebhookResponse{
+				Verified: false,
+				Rejected: true,
+				Reason:   scrubExtra(err.Error()),
+			}
+		}
+		return &ingestWebhookResponse{
+			Verified:            true,
+			DeliveryID:          firstNonEmpty(pushRes.TraceID, req.DeliveryID),
+			EventType:           pushRes.Event,
+			Ignored:             true,
+			ResponseContentType: "text/plain",
+			ResponseBody:        pushRes.AckBody,
+		}
+
+	default:
+		return &ingestWebhookResponse{
+			Verified: false,
+			Rejected: true,
+			Reason:   fmt.Sprintf("unsupported webhook method %q", method),
+		}
+	}
 }
 
 func (p *Plugin) executeWemeetTool(ctx context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
@@ -798,7 +1011,7 @@ func (t *transparentHTTPTransport) WriteFrame(ctx context.Context, payload []byt
 
 func isConnectorToolName(name string) bool {
 	switch strings.TrimSpace(name) {
-	case extsdk.ToolConnectorHealthProbe, extsdk.ToolConnectorSyncDelta, extsdk.ToolConnectorResolveACL:
+	case extsdk.ToolConnectorHealthProbe, extsdk.ToolConnectorSyncDelta, extsdk.ToolConnectorResolveACL, ToolConnectorIngestWebhook:
 		return true
 	default:
 		return false
@@ -1594,7 +1807,7 @@ func (p *Plugin) ingestCanonical(ctx context.Context, spaceSlug string, payload 
 	}
 
 	if cfg.EnableMeetingsCenterSink && strings.TrimSpace(pat) != "" {
-		src := sink.MeetingSourceIMImport
+		src := sink.MeetingSourceTencentMeeting
 		if res.Record.Payload.SourceChannel == normalizer.ChannelFileImport {
 			src = sink.MeetingSourceUpload
 		}
