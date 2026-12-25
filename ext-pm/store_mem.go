@@ -581,10 +581,11 @@ func (s *MemStore) CreateDependency(_ context.Context, dep *Dependency) error {
 	return nil
 }
 
-func (s *MemStore) DeleteDependency(_ context.Context, id string) error {
+func (s *MemStore) DeleteDependency(_ context.Context, boardID, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.dependencies[id]; !ok {
+	dep, ok := s.dependencies[id]
+	if !ok || dep.BoardID != boardID {
 		return ErrNotFound
 	}
 	delete(s.dependencies, id)

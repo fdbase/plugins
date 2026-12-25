@@ -1147,7 +1147,7 @@ func (s *Service) DeleteDependency(ctx context.Context, p extsdk.Principal, boar
 	if _, err := s.requireBoardWrite(ctx, p, boardID); err != nil {
 		return err
 	}
-	return s.store.DeleteDependency(ctx, depID)
+	return s.store.DeleteDependency(ctx, boardID, depID)
 }
 
 func (s *Service) ListDependencies(ctx context.Context, p extsdk.Principal, boardID string) ([]Dependency, error) {

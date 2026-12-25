@@ -777,6 +777,141 @@ func TestToolsSearchResourceResolve_AndVFSFileDeletedEvent(t *testing.T) {
 	}
 }
 
+func TestSecurityRegressions_OntologyDeleteAuthHITL_AndCrossBoardDependencyIDOR(t *testing.T) {
+	p, _ := newTestPlugin(t)
+	ctx := context.Background()
+	admin := adminPrincipal()
+	bob := memberPrincipal("usr_bob")
+	viewer := extsdk.Principal{
+		UserID:     "usr_viewer",
+		OrgID:      "org_alpha",
+		Role:       extsdk.RoleViewer,
+		SpaceSlug:  "eng",
+		SpaceRoles: map[string]string{"eng": "viewer"},
+	}
+
+	boardA, err := p.service.CreateBoard(ctx, bob, CreateBoardInput{
+		SpaceID: "eng", KeyPrefix: "BOA", Name: "Bob Board A", Visibility: "space",
+	})
+	if err != nil {
+		t.Fatalf("CreateBoard A: %v", err)
+	}
+	boardB, err := p.service.CreateBoard(ctx, admin, CreateBoardInput{
+		SpaceID: "eng", KeyPrefix: "PRV", Name: "Private Board B", Visibility: "private",
+	})
+	if err != nil {
+		t.Fatalf("CreateBoard B: %v", err)
+	}
+
+	privItem1, _ := p.service.CreateWorkItem(ctx, admin, CreateWorkItemInput{
+		BoardID: boardB.ID, Title: "Private P0 Item", Priority: PriorityP0,
+	})
+	privItem2, _ := p.service.CreateWorkItem(ctx, admin, CreateWorkItemInput{
+		BoardID: boardB.ID, Title: "Private P2 Item", Priority: PriorityP2,
+	})
+	privDep, err := p.service.CreateDependency(ctx, admin, CreateDependencyInput{
+		FromItemID: privItem1.ID, ToItemID: privItem2.ID, Relation: RelationBlocks,
+	})
+	if err != nil {
+		t.Fatalf("CreateDependency on B: %v", err)
+	}
+
+	// 1. Blocker 1 regression: unauthorized principals (bob, viewer, public #channel) cannot delete via ontology.mutate
+	chanPub := extsdk.DerivePublicChannelPrincipal(admin, "eng", nil)
+	for _, tc := range []struct {
+		name      string
+		principal extsdk.Principal
+	}{
+		{"non_member_bob", bob},
+		{"viewer", viewer},
+		{"public_channel_downgraded", chanPub},
+	} {
+		delParams, _ := json.Marshal(wireclient.OntologyMutateParams{
+			Request: extsdk.OntologyMutateRequest{
+				SpaceSlug:    "eng",
+				Namespace:    "pm",
+				ObjectType:   "pm_work_item",
+				ResourceType: "work_item",
+				Operation:    extsdk.OntologyMutateDelete,
+				ObjectID:     privItem2.ID,
+				Principal:    tc.principal,
+			},
+		})
+		if _, rpcErr := p.Client().Dispatch(ctx, wireclient.MethodOntologyMutate, delParams); rpcErr == nil || !strings.Contains(rpcErr.Message, "PM_FORBIDDEN") {
+			t.Fatalf("%s: expected PM_FORBIDDEN on ontology.mutate delete, got %v", tc.name, rpcErr)
+		}
+		if _, gErr := p.service.GetWorkItem(ctx, admin, privItem2.ID); gErr != nil {
+			t.Fatalf("%s: item should still exist after rejected delete: %v", tc.name, gErr)
+		}
+	}
+
+	// 2. Blocker 1 regression: P0 item deleted via ontology.mutate by admin MUST route to HITL (Deleted=false)
+	p0DelParams, _ := json.Marshal(wireclient.OntologyMutateParams{
+		Request: extsdk.OntologyMutateRequest{
+			SpaceSlug:    "eng",
+			Namespace:    "pm",
+			ObjectType:   "pm_work_item",
+			ResourceType: "work_item",
+			Operation:    extsdk.OntologyMutateDelete,
+			ObjectID:     privItem1.ID,
+			Principal:    admin,
+		},
+	})
+	p0Raw, rpcErr := p.Client().Dispatch(ctx, wireclient.MethodOntologyMutate, p0DelParams)
+	if rpcErr != nil {
+		t.Fatalf("ontology.mutate delete P0 returned rpc error: %v", rpcErr)
+	}
+	var p0Resp extsdk.OntologyMutateResponse
+	_ = json.Unmarshal(p0Raw, &p0Resp)
+	if p0Resp.Deleted {
+		t.Fatalf("P0 delete via ontology.mutate must not immediately delete (must require HITL)")
+	}
+	if pending, _ := p0Resp.Output["pending_approval"].(bool); !pending || p0Resp.Output["approval_id"] == "" {
+		t.Fatalf("expected pending_approval + approval_id in ontology.mutate Output, got %+v", p0Resp.Output)
+	}
+	if _, gErr := p.service.GetWorkItem(ctx, admin, privItem1.ID); gErr != nil {
+		t.Fatalf("P0 item must still exist while awaiting HITL approval: %v", gErr)
+	}
+
+	// 3. Blocker 2 regression: Cross-board IDOR DELETE /boards/<boardA>/dependencies/<privDep> MUST fail with 404
+	idorRes := invokeHTTP(t, p, bob, http.MethodDelete, "/boards/"+boardA.ID+"/dependencies/"+privDep.ID, "", nil)
+	if idorRes.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-board dependency delete expected 404, got %d %s", idorRes.StatusCode, string(idorRes.Body))
+	}
+	depsOnB, _ := p.service.ListDependencies(ctx, admin, boardB.ID)
+	if len(depsOnB) != 1 || depsOnB[0].ID != privDep.ID {
+		t.Fatalf("private board dependency was deleted via cross-board IDOR!")
+	}
+
+	// Legitimate delete on Board B by admin succeeds
+	okRes := invokeHTTP(t, p, admin, http.MethodDelete, "/boards/"+boardB.ID+"/dependencies/"+privDep.ID, "", nil)
+	if okRes.StatusCode != http.StatusOK {
+		t.Fatalf("legitimate dependency delete expected 200, got %d %s", okRes.StatusCode, string(okRes.Body))
+	}
+
+	// Normal P2 item delete via ontology.mutate by authorized admin succeeds
+	p2DelParams, _ := json.Marshal(wireclient.OntologyMutateParams{
+		Request: extsdk.OntologyMutateRequest{
+			SpaceSlug:    "eng",
+			Namespace:    "pm",
+			ObjectType:   "pm_work_item",
+			ResourceType: "work_item",
+			Operation:    extsdk.OntologyMutateDelete,
+			ObjectID:     privItem2.ID,
+			Principal:    admin,
+		},
+	})
+	p2Raw, rpcErr := p.Client().Dispatch(ctx, wireclient.MethodOntologyMutate, p2DelParams)
+	if rpcErr != nil {
+		t.Fatalf("authorized P2 ontology.mutate delete failed: %v", rpcErr)
+	}
+	var p2Resp extsdk.OntologyMutateResponse
+	_ = json.Unmarshal(p2Raw, &p2Resp)
+	if !p2Resp.Deleted {
+		t.Fatalf("expected Deleted=true for authorized P2 delete, got %+v", p2Resp)
+	}
+}
+
 func TestPG17IntegrationIfConfigured(t *testing.T) {
 	dsn := strings.TrimSpace(os.Getenv("FDBASE_TEST_PG_URL"))
 	if dsn == "" {

@@ -669,8 +669,8 @@ func (s *PGStore) CreateDependency(ctx context.Context, dep *Dependency) error {
 	return err
 }
 
-func (s *PGStore) DeleteDependency(ctx context.Context, id string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM pm_dependencies WHERE id = $1`, id)
+func (s *PGStore) DeleteDependency(ctx context.Context, boardID, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM pm_dependencies WHERE id = $1 AND board_id = $2`, id, boardID)
 	if err != nil {
 		return err
 	}

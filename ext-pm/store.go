@@ -59,7 +59,7 @@ type Store interface {
 
 	// Dependencies
 	CreateDependency(ctx context.Context, dep *Dependency) error
-	DeleteDependency(ctx context.Context, id string) error
+	DeleteDependency(ctx context.Context, boardID, id string) error
 	ListDependencies(ctx context.Context, boardID string) ([]Dependency, error)
 
 	// Comments

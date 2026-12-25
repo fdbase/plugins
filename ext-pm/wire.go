@@ -1031,8 +1031,20 @@ func (p *Plugin) handleOntologyMutate(ctx context.Context, req extsdk.OntologyMu
 			return &extsdk.OntologyMutateResponse{Record: &rec, ObjectID: updated.ID}, nil
 
 		case extsdk.OntologyMutateDelete:
-			if err := p.service.store.SoftDeleteWorkItem(ctx, req.ObjectID, 0, p.service.now()); err != nil {
+			appr, err := p.service.DeleteWorkItem(ctx, req.Principal, req.ObjectID, 0)
+			if err != nil {
 				return nil, err
+			}
+			if appr != nil {
+				return &extsdk.OntologyMutateResponse{
+					ObjectID: req.ObjectID,
+					Deleted:  false,
+					Output: map[string]any{
+						"pending_approval": true,
+						"approval_id":      appr.ApprovalID,
+						"status":           appr.Status,
+					},
+				}, nil
 			}
 			return &extsdk.OntologyMutateResponse{ObjectID: req.ObjectID, Deleted: true}, nil
 		}
