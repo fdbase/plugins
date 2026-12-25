@@ -42,12 +42,12 @@ Bidirectionally sync work items, statuses, comments, and webhooks between extern
 - [`ext-conn-feishu-project`](ext-conn-feishu-project/) — Feishu Project (two-way sync for Feishu Project / Meego work items with workflow node guardrails)
 
 ### Business & Operations Flagship Plugins (5)
-Pure-offline business automation plugins for daily sales, procurement, finance, HR offboarding, and executive decision-making:
-- [`ext-external-portal`](ext-external-portal/) — External Partner Portal (login-free, time-limited reconciliation links with automatic cost/margin stripping, internal whisper isolation, line-item disputes, and tamper-evident e-signoff)
+Pure-offline business automation plugins for daily sales, procurement, finance, HR offboarding, and executive decision-making (`ext-external-portal`, `ext-ambient-capture`, and `ext-ceo-cockpit` ship as L2 App Plugins with isolated PG17 `app_<slug>` schemas and embedded Tone UI workbenches at `/apps/<slug>`):
+- [`ext-external-portal`](ext-external-portal/) — External Partner Portal (L2 App Plugin: `app_external_portal` PG17 storage + `/apps/ext-external-portal` Tone UI workbench; login-free, time-limited reconciliation links with automatic cost/margin stripping, internal whisper isolation, line-item disputes, and tamper-evident e-signoff)
 - [`ext-matrix-extractor`](ext-matrix-extractor/) — Batch Document Matrix (concurrent extraction of contracts, quotes, customs forms, and invoices with page/snippet traceability, cross-document comparison, and red-line risk scanning)
-- [`ext-ambient-capture`](ext-ambient-capture/) — Instant Capture & Auto-Fill (turn order emails, voice transcripts, OCR slips, and chat forwards into pre-checked drafts, bilingual quotations, reconciliation records, and weekly reports)
+- [`ext-ambient-capture`](ext-ambient-capture/) — Instant Capture & Auto-Fill (L2 App Plugin: `app_ambient_capture` PG17 storage + `/apps/ext-ambient-capture` Tone UI workbench; turn order emails, voice transcripts, OCR slips, and chat forwards into pre-checked drafts, bilingual quotations, reconciliation records, and weekly reports)
 - [`ext-atomic-handover`](ext-atomic-handover/) — One-Click Employee Handover (inventory and atomically transfer customer accounts, orders, receivables, reconciliation pages, approvals, and AI assistants with dry-run checks, one-click rollback, and auto-compiled customer playbooks)
-- [`ext-ceo-cockpit`](ext-ceo-cockpit/) — Executive Profit Cockpit (exact integer-cent true profit breakdown, overdue receivables aging, stagnant inventory & delayed delivery scanning, risk alerts, and 60-second executive morning brief)
+- [`ext-ceo-cockpit`](ext-ceo-cockpit/) — Executive Profit Cockpit (L2 App Plugin: `app_ceo_cockpit` PG17 storage + `/apps/ext-ceo-cockpit` Tone UI workbench; exact integer-cent true profit breakdown, overdue receivables aging, stagnant inventory & delayed delivery scanning, risk alerts, and 60-second executive morning brief)
 
 ### Official Frontend Workbenches (Tier 1.5 Trusted ESM) (1)
 Ed25519-signed first-party frontend workbenches hosted same-origin by `fdbased` with zero main-shell bundle bloat and zero CSP relaxation:
