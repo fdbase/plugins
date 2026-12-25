@@ -1,0 +1,122 @@
+# ==============================================================================
+# FDBase Tier-3 High-Precision Refinery Pro Sidecar Stack
+#   - Profile `xberg`:   Kreuzberg / Xberg (MIT, Rust + PDFium high-throughput PDF/OCR)
+#   - Profile `docling`: IBM Docling Serve (MIT, TableFormer complex tables & layout)
+#
+# Usage:
+#   docker compose -f compose.refinery-pro.yml --profile xberg up -d
+#   docker compose -f compose.refinery-pro.yml --profile docling up -d
+#   docker compose -f compose.refinery-pro.yml --profile xberg --profile docling up -d
+#
+# Security & Air-Gap Hardening (ADR-0005 / DECISIONS #24):
+#   - Isolated internal bridge network (`internal: true`) blocks BOTH Xberg and
+#     Docling from all outbound internet access (zero document exfiltration).
+#   - All containers run strictly as non-root UID 10002:10002 with `cap_drop: ALL`,
+#     `no-new-privileges:true`, `read_only: true` rootfs, bounded `tmpfs`, and
+#     strict `mem_limit` ceilings.
+#   - Mount pre-fetched model weights read-only (`./models:/opt/docling-models:ro`)
+#     for 100% air-gapped operation.
+# ==============================================================================
+
+services:
+  xberg:
+    image: "${REFINERY_XBERG_IMAGE:-ghcr.io/kreuzberg-dev/kreuzberg:4.0.0}"
+    profiles: ["xberg", "all"]
+    restart: unless-stopped
+    user: "10002:10002"
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: "${REFINERY_XBERG_MEM_LIMIT:-2048m}"
+    environment:
+      KREUZBERG_HOST: "0.0.0.0"
+      KREUZBERG_PORT: "8000"
+      TMPDIR: "/tmp"
+    networks:
+      - refinery_pro_internal
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8000/health >/dev/null 2>&1 || curl -fsS http://127.0.0.1:8000/health >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  docling:
+    image: "${REFINERY_DOCLING_IMAGE:-ghcr.io/docling-project/docling-serve-cpu:latest}"
+    profiles: ["docling", "all"]
+    restart: unless-stopped
+    user: "10002:10002"
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,noexec,nosuid,nodev
+      - /var/tmp:size=256m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: "${REFINERY_DOCLING_MEM_LIMIT:-4096m}"
+    environment:
+      DOCLING_SERVE_HOST: "0.0.0.0"
+      DOCLING_SERVE_PORT: "5001"
+      DOCLING_SERVE_ENABLE_UI: "false"
+      DOCLING_SERVE_ARTIFACTS_PATH: "/opt/docling-models"
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      TMPDIR: "/tmp"
+    volumes:
+      # Pre-populate MIT Docling TableFormer / layout weights for air-gapped environments.
+      - ./models:/opt/docling-models:ro
+    networks:
+      - refinery_pro_internal
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5001/health >/dev/null 2>&1 || curl -fsS http://127.0.0.1:5001/health >/dev/null"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  ext-office-refinery-pro:
+    image: "ghcr.io/fdbase/ext-office-refinery-pro:0.10.0"
+    restart: unless-stopped
+    user: "10002:10002"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: "${REFINERY_ADAPTER_MEM_LIMIT:-256m}"
+    environment:
+      FDBASE_WIRE_TRANSPORT: "${FDBASE_WIRE_TRANSPORT:-reverse_ws}"
+      FDBASE_WIRE_ENDPOINT: "${FDBASE_WIRE_ENDPOINT:-ws://fdbase:8080/api/v1/ext/wire/ws}"
+      FDBASE_PLUGIN_TOKEN: "${FDBASE_PLUGIN_TOKEN:?FDBASE_PLUGIN_TOKEN is required}"
+      REFINERY_PRO_DEFAULT_ENGINE: "${REFINERY_PRO_DEFAULT_ENGINE:-auto}"
+      REFINERY_PRO_XBERG_URL: "${REFINERY_PRO_XBERG_URL:-http://xberg:8000}"
+      REFINERY_PRO_DOCLING_URL: "${REFINERY_PRO_DOCLING_URL:-http://docling:5001}"
+      REFINERY_PRO_ALLOWED_SIDECAR_HOSTS: "${REFINERY_PRO_ALLOWED_SIDECAR_HOSTS:-xberg,docling,localhost,127.0.0.1}"
+      REFINERY_PRO_MAX_FILE_BYTES: "${REFINERY_PRO_MAX_FILE_BYTES:-52428800}"
+      REFINERY_PRO_MAX_RESPONSE_BYTES: "${REFINERY_PRO_MAX_RESPONSE_BYTES:-20971520}"
+      REFINERY_PRO_TIMEOUT: "${REFINERY_PRO_TIMEOUT:-120s}"
+      REFINERY_PRO_MAX_CONCURRENCY: "${REFINERY_PRO_MAX_CONCURRENCY:-2}"
+      REFINERY_PRO_HEALTH_ADDR: ":18095"
+    networks:
+      - refinery_pro_internal
+      - fdbase_net
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/fdbase-plugin", "-healthcheck-url", "http://127.0.0.1:18095/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+networks:
+  refinery_pro_internal:
+    driver: bridge
+    internal: true
+  fdbase_net:
+    external: true
+    name: "${FDBASE_DOCKER_NETWORK:-fdbase_default}"

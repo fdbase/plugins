@@ -8,8 +8,8 @@
     "zh-CN": "Office 文档工具集"
   },
   "description": {
-    "en": "Offline bidirectional OOXML & PDF engine for FDBase AI Agents: 90/10 fidelity triage, Word/PowerPoint corporate master injection, excelize-backed Excel rendering & fdb.docir/v2 workbook IR extraction, and safe Typst PDF publishing.",
-    "zh-CN": "纯离线双向 Office 与 PDF 转换引擎：提供 90/10 保真分诊探针、Word/PPT 企业母版注入、基于 excelize 的 Excel 模板渲染与 fdb.docir/v2 工作簿 IR 抽取，以及安全 Typst 出版级 PDF 桥接。"
+    "en": "Offline bidirectional OOXML & PDF engine for FDBase AI Agents: 90/10 fidelity triage, corporate master presets (SOP, red-header notice, bid proposal, financial brief), Word/PowerPoint master injection, excelize-backed Excel rendering & fdb.docir/v2 workbook IR extraction, safe Typst PDF publishing, ISO 32000 PDF visible/blind watermarking, and Ed25519 tamper-evident document sealing.",
+    "zh-CN": "纯离线双向 Office 与 PDF 转换引擎：提供 90/10 保真分诊探针、企业公文/标书/财报母版预设库、Word/PPT 企业母版注入、基于 excelize 的 Excel 模板渲染与 fdb.docir/v2 工作簿 IR 抽取、安全 Typst 出版级 PDF 桥接、ISO 32000 PDF 可见与盲水印指纹，以及 Ed25519 防篡改签章验真。"
   },
   "license": "Apache-2.0",
   "runtime": {
@@ -85,7 +85,11 @@
     "tool.office.extract_workbook_ir",
     "tool.office.build_pptx",
     "tool.office.fill_pptx_template",
-    "tool.office.render_pdf_typst"
+    "tool.office.render_pdf_typst",
+    "tool.office.render_preset_doc",
+    "tool.office.watermark_pdf",
+    "tool.office.sign_document",
+    "tool.office.verify_document"
   ],
   "tools": [
     {
@@ -166,6 +170,46 @@
       "read_only": false,
       "required_scopes": [
         "space:write"
+      ]
+    },
+    {
+      "name": "office.render_preset_doc",
+      "title": "Render Corporate Master Preset Document",
+      "description": "Generate publication-grade Typst (.typ) source and/or OOXML (.docx) corporate master documents from 4 built-in presets: corp_standard, gov_redhead, bid_proposal, and financial_brief.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "office.watermark_pdf",
+      "title": "Watermark PDF (Visible + Blind Fingerprint)",
+      "description": "Apply a pure-Go ISO 32000 incremental update to embed a deterministic /FDBaseWatermark blind fingerprint (HMAC-SHA256/SHA-256) and optional visible watermark overlay without modifying original PDF bytes.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "office.sign_document",
+      "title": "Sign Document with Ed25519 Tamper-Evident Seal",
+      "description": "Sign .pdf, .docx, .xlsx, or .pptx documents with pure-Go Ed25519 + SHA-256, producing a standalone .fdbseal.json credential and optional embedded ISO 32000 PDF incremental seal.",
+      "risk_level": "L1",
+      "read_only": false,
+      "required_scopes": [
+        "space:write"
+      ]
+    },
+    {
+      "name": "office.verify_document",
+      "title": "Verify Ed25519 Document Seal & Tamper-Evidence",
+      "description": "Independently verify any document against a detached .fdbseal.json or embedded PDF /FDBaseSeal (detecting any 1-byte modification) and inspect embedded PDF blind watermarks.",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
       ]
     }
   ],

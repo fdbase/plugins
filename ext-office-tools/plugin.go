@@ -30,11 +30,16 @@ const (
 	ToolBuildPPTX         = "office.build_pptx"
 	ToolFillPPTXTemplate  = "office.fill_pptx_template"
 	ToolRenderPDFTypst    = "office.render_pdf_typst"
+	ToolRenderPresetDoc   = "office.render_preset_doc"
+	ToolWatermarkPDF      = "office.watermark_pdf"
+	ToolSignDocument      = "office.sign_document"
+	ToolVerifyDocument    = "office.verify_document"
 
 	mimeDocx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 	mimeXlsx = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 	mimePptx = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 	mimePDF  = "application/pdf"
+	mimeJSON = "application/json"
 )
 
 // Config configures the ext-office-tools sidecar plugin.
@@ -392,6 +397,136 @@ func OfficeToolSpecs(pluginSlug string) []extsdk.ToolSpec {
 				},
 			},
 		},
+		{
+			Name:           ToolRenderPresetDoc,
+			Title:          "Render Corporate Master Preset Document",
+			Description:    "Generate publication-grade Typst (.typ) source and/or OOXML (.docx) corporate master documents from 4 built-in enterprise presets: corp_standard, gov_redhead (red-header official notice), bid_proposal (tender bid), and financial_brief (quarterly executive brief).",
+			PluginSlug:     pluginSlug,
+			RiskLevel:      extsdk.RiskL1,
+			ReadOnly:       false,
+			RequiredScopes: []string{"space:write"},
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"preset"},
+				"properties": map[string]any{
+					"preset":          map[string]any{"type": "string", "enum": []string{PresetCorpStandard, PresetGovRedhead, PresetBidProposal, PresetFinancialBrief}, "description": "Corporate master preset ID."},
+					"format":          map[string]any{"type": "string", "enum": []string{"both", "typst", "docx"}, "description": "Output format: both (default), typst, or docx."},
+					"compile_pdf":     map[string]any{"type": "boolean", "description": "When true and Typst CLI is installed, also compile the generated .typ source to PDF."},
+					"filename":        map[string]any{"type": "string", "description": "Desired output filename stem (without extension)."},
+					"title":           map[string]any{"type": "string"},
+					"subtitle":        map[string]any{"type": "string"},
+					"doc_code":        map[string]any{"type": "string"},
+					"version":         map[string]any{"type": "string"},
+					"department":      map[string]any{"type": "string"},
+					"author":          map[string]any{"type": "string"},
+					"date":            map[string]any{"type": "string"},
+					"summary":         map[string]any{"type": "string"},
+					"sections":        map[string]any{"type": "array"},
+					"issuing_org":     map[string]any{"type": "string", "description": "gov_redhead issuing organization masthead."},
+					"doc_number":      map[string]any{"type": "string", "description": "gov_redhead official document number."},
+					"signer":          map[string]any{"type": "string", "description": "gov_redhead approving signer."},
+					"addressee":       map[string]any{"type": "string", "description": "gov_redhead addressee."},
+					"attachments":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"cc_orgs":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"project_name":    map[string]any{"type": "string", "description": "bid_proposal project name."},
+					"tender_code":     map[string]any{"type": "string", "description": "bid_proposal tender code."},
+					"bidder_name":     map[string]any{"type": "string", "description": "bid_proposal bidder legal name."},
+					"qualifications":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"pricing_items":   map[string]any{"type": "array"},
+					"grand_total":     map[string]any{"type": "string"},
+					"period":          map[string]any{"type": "string", "description": "financial_brief reporting period."},
+					"company_name":    map[string]any{"type": "string"},
+					"kpi_cards":       map[string]any{"type": "array"},
+					"financial_table": map[string]any{"type": "object"},
+					"risk_alerts":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"outlook":         map[string]any{"type": "string"},
+					"vfs_output_url":  map[string]any{"type": "string", "description": "Optional FDBase VFS PUT URL to upload the generated .docx (or .typ if format=typst)."},
+					"expected_sha256": map[string]any{"type": "string"},
+					"plugin_token":    map[string]any{"type": "string"},
+					"include_base64":  map[string]any{"type": "boolean"},
+				},
+			},
+		},
+		{
+			Name:           ToolWatermarkPDF,
+			Title:          "Watermark PDF (Visible + Blind Fingerprint)",
+			Description:    "Apply a pure-Go ISO 32000 incremental update to embed an enterprise blind watermark fingerprint (/FDBaseWatermark HMAC-SHA256/SHA-256) and optional visible diagonal text overlay without altering original PDF bytes. Also supports extracting/verifying existing blind watermarks when action='extract'.",
+			PluginSlug:     pluginSlug,
+			RiskLevel:      extsdk.RiskL1,
+			ReadOnly:       false,
+			RequiredScopes: []string{"space:write"},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":          map[string]any{"type": "string", "enum": []string{"apply", "extract"}, "description": "apply (default) or extract blind watermark."},
+					"filename":        map[string]any{"type": "string"},
+					"output_filename": map[string]any{"type": "string"},
+					"content_base64":  map[string]any{"type": "string"},
+					"vfs_stream_url":  map[string]any{"type": "string"},
+					"vfs_output_url":  map[string]any{"type": "string"},
+					"expected_sha256": map[string]any{"type": "string"},
+					"plugin_token":    map[string]any{"type": "string"},
+					"include_base64":  map[string]any{"type": "boolean"},
+					"visible_text":    map[string]any{"type": "string", "description": "Optional visible diagonal watermark text."},
+					"tenant_id":       map[string]any{"type": "string"},
+					"user_id":         map[string]any{"type": "string"},
+					"document_id":     map[string]any{"type": "string"},
+					"label":           map[string]any{"type": "string"},
+					"secret":          map[string]any{"type": "string", "description": "Optional HMAC-SHA256 secret for keyed blind watermark verification."},
+					"issued_at":       map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			Name:           ToolSignDocument,
+			Title:          "Sign Document with Ed25519 Tamper-Evident Seal",
+			Description:    "Cryptographically sign any .pdf, .docx, .xlsx, or .pptx document with pure-Go Ed25519 + SHA-256, producing a standalone verifiable .fdbseal.json credential and optional embedded ISO 32000 PDF incremental seal metadata.",
+			PluginSlug:     pluginSlug,
+			RiskLevel:      extsdk.RiskL1,
+			ReadOnly:       false,
+			RequiredScopes: []string{"space:write"},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"filename":           map[string]any{"type": "string"},
+					"mime_type":          map[string]any{"type": "string"},
+					"content_base64":     map[string]any{"type": "string"},
+					"vfs_stream_url":     map[string]any{"type": "string"},
+					"vfs_output_url":     map[string]any{"type": "string", "description": "Optional VFS PUT URL for the embedded sealed PDF (if embed_in_pdf=true) or .fdbseal.json."},
+					"expected_sha256":    map[string]any{"type": "string"},
+					"plugin_token":       map[string]any{"type": "string"},
+					"include_base64":     map[string]any{"type": "boolean"},
+					"signer":             map[string]any{"type": "string"},
+					"reason":             map[string]any{"type": "string"},
+					"private_key_base64": map[string]any{"type": "string", "description": "Optional Ed25519 32B seed or 64B private key (base64 or hex); generates ephemeral key if omitted."},
+					"embed_in_pdf":       map[string]any{"type": "boolean", "description": "When true for PDF input, also embeds deterministic ISO 32000 /FDBaseSeal incremental metadata."},
+					"signed_at":          map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			Name:           ToolVerifyDocument,
+			Title:          "Verify Ed25519 Document Seal & Tamper-Evidence",
+			Description:    "Verify a document (.pdf/.docx/.xlsx/.pptx) against a detached .fdbseal.json credential or embedded PDF /FDBaseSeal metadata. Detects any 1-byte tampering, key mismatch, or modified incremental update, and inspects PDF blind watermark fingerprints.",
+			PluginSlug:     pluginSlug,
+			RiskLevel:      extsdk.RiskL0,
+			ReadOnly:       true,
+			RequiredScopes: []string{"space:read"},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"filename":                   map[string]any{"type": "string"},
+					"content_base64":             map[string]any{"type": "string"},
+					"vfs_stream_url":             map[string]any{"type": "string"},
+					"plugin_token":               map[string]any{"type": "string"},
+					"seal":                       map[string]any{"type": "object", "description": "Detached .fdbseal.json object."},
+					"seal_json_base64":           map[string]any{"type": "string", "description": "Optional Base64-encoded .fdbseal.json bytes."},
+					"seal_json":                  map[string]any{"type": "string", "description": "Optional raw .fdbseal.json string."},
+					"expected_public_key_base64": map[string]any{"type": "string", "description": "Optional expected Ed25519 public key (base64) to pin signer identity."},
+					"watermark_secret":           map[string]any{"type": "string", "description": "Optional HMAC secret to verify embedded PDF /FDBaseWatermark."},
+				},
+			},
+		},
 	}
 }
 
@@ -608,6 +743,66 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 		_ = json.Unmarshal(res.Data, &payload)
 		return wireclient.JSONResponse(http.StatusOK, payload), nil
 
+	case "/render-preset-doc", "/v1/render-preset-doc":
+		if method != http.MethodPost {
+			return wireclient.JSONResponse(http.StatusMethodNotAllowed, map[string]string{"error": "POST required"}), nil
+		}
+		res, rpcErr := p.handleRenderPresetDoc(ctx, req.Body)
+		if rpcErr != nil {
+			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": scrubSecrets(rpcErr.Error())}), nil
+		}
+		if res.IsError {
+			return wireclient.JSONResponse(http.StatusUnprocessableEntity, map[string]string{"error": res.Content}), nil
+		}
+		var payload any
+		_ = json.Unmarshal(res.Data, &payload)
+		return wireclient.JSONResponse(http.StatusOK, payload), nil
+
+	case "/watermark-pdf", "/v1/watermark-pdf":
+		if method != http.MethodPost {
+			return wireclient.JSONResponse(http.StatusMethodNotAllowed, map[string]string{"error": "POST required"}), nil
+		}
+		res, rpcErr := p.handleWatermarkPDF(ctx, req.Body)
+		if rpcErr != nil {
+			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": scrubSecrets(rpcErr.Error())}), nil
+		}
+		if res.IsError {
+			return wireclient.JSONResponse(http.StatusUnprocessableEntity, map[string]string{"error": res.Content}), nil
+		}
+		var payload any
+		_ = json.Unmarshal(res.Data, &payload)
+		return wireclient.JSONResponse(http.StatusOK, payload), nil
+
+	case "/sign-document", "/v1/sign-document":
+		if method != http.MethodPost {
+			return wireclient.JSONResponse(http.StatusMethodNotAllowed, map[string]string{"error": "POST required"}), nil
+		}
+		res, rpcErr := p.handleSignDocument(ctx, req.Body)
+		if rpcErr != nil {
+			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": scrubSecrets(rpcErr.Error())}), nil
+		}
+		if res.IsError {
+			return wireclient.JSONResponse(http.StatusUnprocessableEntity, map[string]string{"error": res.Content}), nil
+		}
+		var payload any
+		_ = json.Unmarshal(res.Data, &payload)
+		return wireclient.JSONResponse(http.StatusOK, payload), nil
+
+	case "/verify-document", "/v1/verify-document":
+		if method != http.MethodPost {
+			return wireclient.JSONResponse(http.StatusMethodNotAllowed, map[string]string{"error": "POST required"}), nil
+		}
+		res, rpcErr := p.handleVerifyDocument(ctx, req.Body)
+		if rpcErr != nil {
+			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": scrubSecrets(rpcErr.Error())}), nil
+		}
+		if res.IsError {
+			return wireclient.JSONResponse(http.StatusUnprocessableEntity, map[string]string{"error": res.Content}), nil
+		}
+		var payload any
+		_ = json.Unmarshal(res.Data, &payload)
+		return wireclient.JSONResponse(http.StatusOK, payload), nil
+
 	default:
 		return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "route not found"}), nil
 	}
@@ -631,6 +826,14 @@ func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		return p.handleFillPPTXTemplate(ctx, inv.Arguments)
 	case ToolRenderPDFTypst:
 		return p.handleRenderPDFTypst(ctx, inv.Arguments)
+	case ToolRenderPresetDoc:
+		return p.handleRenderPresetDoc(ctx, inv.Arguments)
+	case ToolWatermarkPDF:
+		return p.handleWatermarkPDF(ctx, inv.Arguments)
+	case ToolSignDocument:
+		return p.handleSignDocument(ctx, inv.Arguments)
+	case ToolVerifyDocument:
+		return p.handleVerifyDocument(ctx, inv.Arguments)
 	default:
 		return nil, &wireclient.RPCError{
 			Code:    wireclient.CodeMethodNotFound,
@@ -983,6 +1186,299 @@ func (p *Plugin) handleRenderPDFTypst(ctx context.Context, rawArgs json.RawMessa
 	}
 	data, _ := json.Marshal(payload)
 	summary := fmt.Sprintf("Compiled %s via Typst (%d bytes).", outName, len(res.PDFBytes))
+	return &extsdk.ToolResult{Content: summary, Data: data}, nil
+}
+
+type renderPresetDocInput struct {
+	RenderPresetDocRequest
+	VFSOutputURL       string `json:"vfs_output_url,omitempty"`
+	OutputVFSStreamURL string `json:"output_vfs_stream_url,omitempty"`
+	ExpectedSHA256     string `json:"expected_sha256,omitempty"`
+	PluginToken        string `json:"plugin_token,omitempty"`
+	IncludeBase64      bool   `json:"include_base64,omitempty"`
+}
+
+func (p *Plugin) handleRenderPresetDoc(ctx context.Context, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+	var in renderPresetDocInput
+	dec := json.NewDecoder(bytes.NewReader(rawArgs))
+	dec.UseNumber()
+	if err := dec.Decode(&in); err != nil {
+		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
+	}
+	token := p.resolveToken(in.PluginToken)
+
+	res, err := RenderPresetDocument(ctx, in.RenderPresetDocRequest, p.typstOpts)
+	if err != nil {
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), token), IsError: true}, nil
+	}
+
+	payload := map[string]any{
+		"preset": res.Preset,
+		"format": res.Format,
+	}
+	if res.TypstSource != "" {
+		payload["typst_filename"] = res.TypstFilename
+		payload["typst_source"] = res.TypstSource
+		payload["typst_source_sha256"] = res.TypstSourceSHA256
+	}
+	if in.CompilePDF {
+		payload["typst_available"] = res.TypstAvailable
+		payload["pdf_compiled"] = res.PDFCompiled
+		if res.PDFCompiled {
+			payload["pdf_filename"] = res.PDFFilename
+			payload["pdf_sha256"] = sha256Hex(res.PDFBytes)
+			payload["pdf_base64"] = base64.StdEncoding.EncodeToString(res.PDFBytes)
+		} else if res.InstallHint != "" {
+			payload["install_hint"] = res.InstallHint
+		}
+	}
+
+	outputURL := firstNonEmpty(in.VFSOutputURL, in.OutputVFSStreamURL)
+	if len(res.DocxBytes) > 0 {
+		out, err := p.deliverOutput(ctx, res.DocxBytes, res.DocxFilename, mimeDocx, outputURL, in.ExpectedSHA256, token, in.IncludeBase64, payload)
+		if err != nil {
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), token), IsError: true}, nil
+		}
+		out["docx_filename"] = res.DocxFilename
+		out["docx_sha256"] = res.DocxSHA256
+		out["docx_size_bytes"] = res.DocxSizeBytes
+		if b64, ok := out["content_base64"]; ok {
+			out["docx_base64"] = b64
+		}
+		data, _ := json.Marshal(out)
+		summary := fmt.Sprintf("Rendered preset %q (%s): docx=%d bytes, typst=%d bytes.", res.Preset, res.Format, res.DocxSizeBytes, len(res.TypstSource))
+		return &extsdk.ToolResult{Content: summary, Data: data}, nil
+	}
+
+	if outputURL != "" && res.TypstSource != "" {
+		out, err := p.deliverOutput(ctx, []byte(res.TypstSource), res.TypstFilename, "text/plain; charset=utf-8", outputURL, in.ExpectedSHA256, token, in.IncludeBase64, payload)
+		if err != nil {
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), token), IsError: true}, nil
+		}
+		data, _ := json.Marshal(out)
+		summary := fmt.Sprintf("Rendered preset %q (%s): typst=%d bytes.", res.Preset, res.Format, len(res.TypstSource))
+		return &extsdk.ToolResult{Content: summary, Data: data}, nil
+	}
+
+	data, _ := json.Marshal(payload)
+	summary := fmt.Sprintf("Rendered preset %q (%s): typst=%d bytes.", res.Preset, res.Format, len(res.TypstSource))
+	return &extsdk.ToolResult{Content: summary, Data: data}, nil
+}
+
+type watermarkPDFInput struct {
+	Action             string `json:"action,omitempty"` // "apply" (default) | "extract"
+	Filename           string `json:"filename,omitempty"`
+	OutputFilename     string `json:"output_filename,omitempty"`
+	ContentBase64      string `json:"content_base64,omitempty"`
+	VFSStreamURL       string `json:"vfs_stream_url,omitempty"`
+	VFSOutputURL       string `json:"vfs_output_url,omitempty"`
+	OutputVFSStreamURL string `json:"output_vfs_stream_url,omitempty"`
+	ExpectedSHA256     string `json:"expected_sha256,omitempty"`
+	PluginToken        string `json:"plugin_token,omitempty"`
+	IncludeBase64      bool   `json:"include_base64,omitempty"`
+	VisibleText        string `json:"visible_text,omitempty"`
+	TenantID           string `json:"tenant_id,omitempty"`
+	UserID             string `json:"user_id,omitempty"`
+	DocumentID         string `json:"document_id,omitempty"`
+	Label              string `json:"label,omitempty"`
+	Secret             string `json:"secret,omitempty"`
+	IssuedAt           string `json:"issued_at,omitempty"`
+}
+
+func (p *Plugin) handleWatermarkPDF(ctx context.Context, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+	var in watermarkPDFInput
+	if err := json.Unmarshal(rawArgs, &in); err != nil {
+		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
+	}
+	token := p.resolveToken(in.PluginToken)
+	raw, err := p.loadInputBytes(ctx, in.ContentBase64, in.VFSStreamURL, token)
+	if err != nil {
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), token, in.Secret), IsError: true}, nil
+	}
+
+	action := strings.ToLower(strings.TrimSpace(in.Action))
+	if action == "extract" {
+		rec, err := ExtractPDFBlindWatermark(raw, in.Secret)
+		if err != nil {
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), token, in.Secret), IsError: true}, nil
+		}
+		data, _ := json.Marshal(map[string]any{
+			"found":           true,
+			"blind_watermark": rec,
+		})
+		summary := fmt.Sprintf("Extracted PDF blind watermark (algorithm=%s, verified=%v).", rec.Algorithm, rec.Verified)
+		return &extsdk.ToolResult{Content: summary, Data: data}, nil
+	}
+
+	res, err := WatermarkPDF(raw, PDFWatermarkRequest{
+		VisibleText: in.VisibleText,
+		TenantID:    in.TenantID,
+		UserID:      in.UserID,
+		DocumentID:  in.DocumentID,
+		Label:       in.Label,
+		Secret:      in.Secret,
+		IssuedAt:    in.IssuedAt,
+	})
+	if err != nil {
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), token, in.Secret), IsError: true}, nil
+	}
+
+	outName := firstNonEmpty(in.OutputFilename, in.Filename, "watermarked.pdf")
+	if !strings.HasSuffix(strings.ToLower(outName), ".pdf") {
+		outName += ".pdf"
+	}
+
+	extra := map[string]any{
+		"source_sha256":       res.SourceSHA256,
+		"original_size_bytes": res.OriginalSizeBytes,
+		"original_preserved":  res.OriginalPreserved,
+		"visible_applied":     res.VisibleApplied,
+		"pages_watermarked":   res.PagesWatermarked,
+		"blind_watermark":     res.BlindWatermark,
+	}
+	if res.VisibleNote != "" {
+		extra["visible_note"] = res.VisibleNote
+	}
+
+	outputURL := firstNonEmpty(in.VFSOutputURL, in.OutputVFSStreamURL)
+	payload, err := p.deliverOutput(ctx, res.PDFBytes, outName, mimePDF, outputURL, in.ExpectedSHA256, token, in.IncludeBase64, extra)
+	if err != nil {
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), token, in.Secret), IsError: true}, nil
+	}
+	data, _ := json.Marshal(payload)
+	summary := fmt.Sprintf("Watermarked %s via ISO 32000 incremental update (%d -> %d bytes, visible=%v, pages=%d).",
+		outName, res.OriginalSizeBytes, res.OutputSizeBytes, res.VisibleApplied, res.PagesWatermarked)
+	return &extsdk.ToolResult{Content: summary, Data: data}, nil
+}
+
+type signDocumentInput struct {
+	Filename           string `json:"filename,omitempty"`
+	MimeType           string `json:"mime_type,omitempty"`
+	ContentBase64      string `json:"content_base64,omitempty"`
+	VFSStreamURL       string `json:"vfs_stream_url,omitempty"`
+	VFSOutputURL       string `json:"vfs_output_url,omitempty"`
+	OutputVFSStreamURL string `json:"output_vfs_stream_url,omitempty"`
+	ExpectedSHA256     string `json:"expected_sha256,omitempty"`
+	PluginToken        string `json:"plugin_token,omitempty"`
+	IncludeBase64      bool   `json:"include_base64,omitempty"`
+	Signer             string `json:"signer,omitempty"`
+	Reason             string `json:"reason,omitempty"`
+	PrivateKeyBase64   string `json:"private_key_base64,omitempty"`
+	EmbedInPDF         bool   `json:"embed_in_pdf,omitempty"`
+	SignedAt           string `json:"signed_at,omitempty"`
+}
+
+func (p *Plugin) handleSignDocument(ctx context.Context, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+	var in signDocumentInput
+	if err := json.Unmarshal(rawArgs, &in); err != nil {
+		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
+	}
+	token := p.resolveToken(in.PluginToken)
+	raw, err := p.loadInputBytes(ctx, in.ContentBase64, in.VFSStreamURL, token)
+	if err != nil {
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), token, in.PrivateKeyBase64), IsError: true}, nil
+	}
+
+	res, err := SignDocument(raw, SignDocumentRequest{
+		Filename:         in.Filename,
+		MimeType:         in.MimeType,
+		Signer:           in.Signer,
+		Reason:           in.Reason,
+		PrivateKeyBase64: in.PrivateKeyBase64,
+		EmbedInPDF:       in.EmbedInPDF,
+		SignedAt:         in.SignedAt,
+	})
+	if err != nil {
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), token, in.PrivateKeyBase64), IsError: true}, nil
+	}
+
+	extra := map[string]any{
+		"seal":                res.Envelope,
+		"seal_filename":       res.SealFilename,
+		"seal_json":           string(res.SealJSON),
+		"key_id":              res.KeyID,
+		"public_key_base64":   res.PublicKeyBase64,
+		"ephemeral_key":       res.EphemeralKey,
+		"original_sha256":     res.OriginalSHA256,
+		"original_size_bytes": res.OriginalSizeBytes,
+		"embedded_in_pdf":     res.EmbeddedInPDF,
+	}
+
+	outputURL := firstNonEmpty(in.VFSOutputURL, in.OutputVFSStreamURL)
+	if res.EmbeddedInPDF {
+		pdfName := firstNonEmpty(in.Filename, "sealed.pdf")
+		if !strings.HasSuffix(strings.ToLower(pdfName), ".pdf") {
+			pdfName += ".pdf"
+		}
+		extra["embedded_pdf_sha256"] = res.EmbeddedPDFSHA256
+		extra["embedded_pdf_size_bytes"] = res.EmbeddedPDFSize
+		extra["original_preserved"] = res.OriginalPreserved
+		extra["embedded_byte_range_end"] = res.EmbeddedByteRangeTo
+		payload, err := p.deliverOutput(ctx, res.EmbeddedPDFBytes, pdfName, mimePDF, outputURL, in.ExpectedSHA256, token, in.IncludeBase64, extra)
+		if err != nil {
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), token, in.PrivateKeyBase64), IsError: true}, nil
+		}
+		data, _ := json.Marshal(payload)
+		summary := fmt.Sprintf("Signed %s with Ed25519 key %s and embedded ISO 32000 /FDBaseSeal (%d bytes).", pdfName, res.KeyID, res.EmbeddedPDFSize)
+		return &extsdk.ToolResult{Content: summary, Data: data}, nil
+	}
+
+	payload, err := p.deliverOutput(ctx, res.SealJSON, res.SealFilename, mimeJSON, outputURL, in.ExpectedSHA256, token, in.IncludeBase64, extra)
+	if err != nil {
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), token, in.PrivateKeyBase64), IsError: true}, nil
+	}
+	data, _ := json.Marshal(payload)
+	summary := fmt.Sprintf("Signed %s with Ed25519 key %s (sha256=%s).", firstNonEmpty(in.Filename, "document"), res.KeyID, res.OriginalSHA256[:12])
+	return &extsdk.ToolResult{Content: summary, Data: data}, nil
+}
+
+type verifyDocumentInput struct {
+	Filename                string                `json:"filename,omitempty"`
+	ContentBase64           string                `json:"content_base64,omitempty"`
+	VFSStreamURL            string                `json:"vfs_stream_url,omitempty"`
+	PluginToken             string                `json:"plugin_token,omitempty"`
+	Seal                    *DocumentSealEnvelope `json:"seal,omitempty"`
+	SealJSONBase64          string                `json:"seal_json_base64,omitempty"`
+	SealJSON                string                `json:"seal_json,omitempty"`
+	ExpectedPublicKeyBase64 string                `json:"expected_public_key_base64,omitempty"`
+	WatermarkSecret         string                `json:"watermark_secret,omitempty"`
+}
+
+func (p *Plugin) handleVerifyDocument(ctx context.Context, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+	var in verifyDocumentInput
+	if err := json.Unmarshal(rawArgs, &in); err != nil {
+		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
+	}
+	token := p.resolveToken(in.PluginToken)
+	raw, err := p.loadInputBytes(ctx, in.ContentBase64, in.VFSStreamURL, token)
+	if err != nil {
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), token, in.WatermarkSecret), IsError: true}, nil
+	}
+
+	var sealBytes []byte
+	if strings.TrimSpace(in.SealJSONBase64) != "" {
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(in.SealJSONBase64))
+		if err != nil {
+			return &extsdk.ToolResult{Content: "invalid seal_json_base64", IsError: true}, nil
+		}
+		sealBytes = decoded
+	} else if strings.TrimSpace(in.SealJSON) != "" {
+		sealBytes = []byte(in.SealJSON)
+	}
+
+	res, err := VerifyDocument(raw, VerifyDocumentRequest{
+		SealJSON:                sealBytes,
+		Seal:                    in.Seal,
+		ExpectedPublicKeyBase64: in.ExpectedPublicKeyBase64,
+		WatermarkSecret:         in.WatermarkSecret,
+	})
+	if err != nil {
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), token, in.WatermarkSecret), IsError: true}, nil
+	}
+
+	data, _ := json.Marshal(res)
+	summary := fmt.Sprintf("Document verification (%s): valid=%v hash_match=%v sig_valid=%v errors=%d.",
+		res.Mode, res.Valid, res.HashMatch, res.SignatureValid, len(res.Errors))
 	return &extsdk.ToolResult{Content: summary, Data: data}, nil
 }
 

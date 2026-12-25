@@ -14,6 +14,10 @@
 | `office.build_pptx` | `L1` | 写操作 | 纯离线从零生成 16:9 标准 `.pptx` 演示文稿，包含封面页、多页要点内容页与演讲者备注。 |
 | `office.fill_pptx_template` | `L1` | 写操作 | 基于现有企业 `.pptx` 母版模板进行占位符替换（跨拆散 `<a:r><a:t>` 合并），并支持追加复用了母版主题与 `slideLayout` 的语义卡片幻灯片（`content`/`cover`/`section`/`two_col`/`metric_strip`/`quote`）。 |
 | `office.render_pdf_typst` | `L1` | 写操作 | 将 Markdown 或 `fdb.docir/v2` Document IR 确定性转译为安全 `.typ` 排版源码（含企业页眉页脚、标题层级、表格、代码块、Callout，严防 `#read`/`#image` 任意文件读取）；环境含 `typst` CLI 时在隔离 `--root` 临时目录编译返回 PDF，未装时优雅返回 `typst_available: false` 与安全 `.typ` 源码及安装指引。 |
+| `office.render_preset_doc` | `L1` | 写操作 | 内置 4 套企业母版预设引擎（`corp_standard` 企业规范文档、`gov_redhead` 红头公文规范、`bid_proposal` 政企投标书、`financial_brief` 季度经营财报简报），一键输出安全 Typst `.typ` 源码与标准 `.docx` 母版。 |
+| `office.watermark_pdf` | `L1` | 写操作 | 纯 Go（`CGO_ENABLED=0`、零 AGPL/PyMuPDF）ISO 32000 增量更新：不破坏原始 PDF 字节，写入确定性 `/FDBaseWatermark` 隐式盲水印指纹（HMAC-SHA256/SHA-256）及可选可见斜向文字水印，并支持 `action="extract"` 盲水印提取验真。 |
+| `office.sign_document` | `L1` | 写操作 | 基于纯 Go `crypto/ed25519` + SHA-256 的文档防篡改签章（支持 `.pdf`/`.docx`/`.xlsx`/`.pptx`），输出独立可验证的 `.fdbseal.json` 凭证，并支持向 PDF 嵌入确定性增量 `/FDBaseSeal` 元数据。 |
+| `office.verify_document` | `L0` | 只读 | 独立验真 `.fdbseal.json` 凭证或 PDF 内嵌 `/FDBaseSeal` 签章（篡改任意 1 字节即验真失败），同时自动提取并核验 PDF 隐式盲水印指纹。 |
 
 ## Wire HTTP 路由
 
@@ -21,7 +25,11 @@
 - `GET /healthz`：就绪状态与 Typst CLI 可用性检查；
 - `POST /inspect-fidelity`：90/10 入站分诊探针；
 - `POST /extract-workbook-ir`：`fdb.docir/v2` 工作簿 IR 提取；
-- `POST /render-pdf-typst`：Typst 安全转译与 PDF 渲染。
+- `POST /render-pdf-typst`：Typst 安全转译与 PDF 渲染；
+- `POST /render-preset-doc`：4 套企业公文/标书/财报母版生成（`.typ` + `.docx`）；
+- `POST /watermark-pdf`：ISO 32000 PDF 可见水印与隐式盲水印写入/提取；
+- `POST /sign-document`：Ed25519 + SHA-256 防篡改签章；
+- `POST /verify-document`：独立文档签章验真与盲水印核验。
 
 ## 双模式数据面（VFS 流式 & Base64 直传）
 
