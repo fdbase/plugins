@@ -50,7 +50,7 @@ fdbase-ext-local-asr \
   --idle-unload-sec 0
 ```
 
-按需开启本机环回 OpenAI 兼容探针（`/healthz` 与 `POST /v1/audio/transcriptions`）：
+按需开启本机环回 HTTP 探针（`/healthz`、`/health`、`/v1/models`、桌面端算力卸载 `/v1/asr/{transcribe,reprocess,extract_voiceprint,evolve_diff}` 与 OpenAI 兼容 `POST /v1/audio/transcriptions`）：
 
 ```bash
 fdbase-ext-local-asr \
