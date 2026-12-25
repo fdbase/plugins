@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FDBase AI Slides Studio</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app" class="sl-shell">
+    <header class="sl-header">
+      <div class="sl-header-left">
+        <span class="sl-badge" id="mode-badge">Standalone</span>
+        <input id="deck-title-input" class="sl-title-input" type="text" aria-label="Deck title" placeholder="Untitled Deck">
+        <select id="theme-select" class="sl-select" aria-label="Deck theme">
+          <option value="paper">Paper</option>
+          <option value="obsidian">Obsidian</option>
+          <option value="brand">Brand</option>
+        </select>
+      </div>
+      <nav class="sl-tabs" aria-label="View mode">
+        <button type="button" class="sl-tab is-active" data-view="cards">Card Flow</button>
+        <button type="button" class="sl-tab" data-view="markdown">Markdown</button>
+      </nav>
+      <div class="sl-header-right">
+        <button type="button" id="btn-save" class="sl-btn">Save</button>
+        <button type="button" id="btn-comment" class="sl-btn">Comment</button>
+        <button type="button" id="btn-export-md" class="sl-btn">.slides.md</button>
+        <button type="button" id="btn-export-pptx" class="sl-btn">Export .pptx</button>
+        <button type="button" id="btn-present" class="sl-btn sl-btn-primary">Present</button>
+      </div>
+    </header>
+
+    <div id="status-bar" class="sl-status" role="status" aria-live="polite" hidden></div>
+
+    <main id="cards-view" class="sl-workspace">
+      <aside class="sl-outline" aria-label="Slide outline">
+        <div class="sl-outline-head">
+          <span id="slide-count-label" class="sl-muted">0 slides</span>
+          <button type="button" id="btn-add-card" class="sl-btn sl-btn-sm sl-btn-primary">+ Card</button>
+        </div>
+        <div id="outline-list" class="sl-outline-list"></div>
+      </aside>
+
+      <section class="sl-stage-wrap" aria-label="Active slide stage">
+        <div class="sl-stage-toolbar">
+          <div class="sl-stage-toolbar-group">
+            <label for="layout-select" class="sl-muted">Layout</label>
+            <select id="layout-select" class="sl-select">
+              <option value="cover">cover</option>
+              <option value="section">section</option>
+              <option value="two-col">two-col</option>
+              <option value="three-col">three-col</option>
+              <option value="metric-strip">metric-strip</option>
+              <option value="timeline">timeline</option>
+              <option value="split-media">split-media</option>
+              <option value="quote">quote</option>
+              <option value="table-focus">table-focus</option>
+            </select>
+          </div>
+          <div class="sl-stage-toolbar-group">
+            <button type="button" id="btn-move-up" class="sl-btn sl-btn-sm" title="Move card up">Up</button>
+            <button type="button" id="btn-move-down" class="sl-btn sl-btn-sm" title="Move card down">Down</button>
+            <button type="button" id="btn-dup-card" class="sl-btn sl-btn-sm">Duplicate</button>
+            <button type="button" id="btn-del-card" class="sl-btn sl-btn-sm sl-btn-danger">Delete</button>
+          </div>
+        </div>
+        <div class="sl-stage-frame">
+          <article id="stage-canvas" class="sl-slide deck-skin-paper"></article>
+        </div>
+      </section>
+
+      <aside class="sl-inspector" aria-label="Card inspector">
+        <h2 class="sl-panel-title">Card Content</h2>
+        <label class="sl-field">
+          <span>Title</span>
+          <input id="field-title" class="sl-input" type="text">
+        </label>
+        <label class="sl-field">
+          <span>Subtitle</span>
+          <input id="field-subtitle" class="sl-input" type="text">
+        </label>
+        <label class="sl-field">
+          <span id="field-structured-label">Content</span>
+          <textarea id="field-structured" class="sl-textarea" rows="8"></textarea>
+        </label>
+        <label class="sl-field">
+          <span>Body / Caption</span>
+          <textarea id="field-body" class="sl-textarea" rows="3"></textarea>
+        </label>
+        <label class="sl-field">
+          <span>Footer</span>
+          <input id="field-footer" class="sl-input" type="text">
+        </label>
+        <label class="sl-field">
+          <span>Speaker Notes</span>
+          <textarea id="field-notes" class="sl-textarea" rows="4" placeholder="Presenter talking points..."></textarea>
+        </label>
+      </aside>
+    </main>
+
+    <main id="markdown-view" class="sl-markdown-workspace" hidden>
+      <section class="sl-md-pane">
+        <div class="sl-md-head">
+          <span class="sl-panel-title">Markdown Source (--- paginated + YAML frontmatter)</span>
+          <span id="md-sync-state" class="sl-muted">Synced</span>
+        </div>
+        <textarea id="markdown-editor" class="sl-md-editor" spellcheck="false" aria-label="Markdown source editor"></textarea>
+      </section>
+      <section class="sl-md-preview-pane">
+        <div class="sl-md-head">
+          <span class="sl-panel-title">Live Card Preview</span>
+          <span id="md-preview-index" class="sl-muted">1 / 1</span>
+        </div>
+        <div class="sl-stage-frame">
+          <article id="md-preview-canvas" class="sl-slide deck-skin-paper"></article>
+        </div>
+      </section>
+    </main>
+
+    <div id="presenter-overlay" class="sl-presenter" hidden>
+      <div class="sl-presenter-stage-wrap">
+        <article id="presenter-canvas" class="sl-slide sl-presenter-slide deck-skin-paper"></article>
+        <aside id="presenter-notes-panel" class="sl-presenter-notes" hidden>
+          <div class="sl-notes-head">
+            <span>Speaker Notes</span>
+            <span id="presenter-clock" class="sl-muted">00:00</span>
+          </div>
+          <div id="presenter-notes-body" class="sl-notes-body"></div>
+          <div id="presenter-next-hint" class="sl-notes-next"></div>
+        </aside>
+      </div>
+
+      <div id="presenter-grid" class="sl-grid-overlay" hidden>
+        <div class="sl-grid-head">
+          <h2 class="sl-panel-title">Slide Overview (Esc again to exit)</h2>
+          <button type="button" id="btn-grid-close" class="sl-btn sl-btn-sm">Resume</button>
+        </div>
+        <div id="presenter-grid-items" class="sl-grid-items"></div>
+      </div>
+
+      <footer class="sl-presenter-hud">
+        <div class="sl-presenter-progress"><div id="presenter-progress-bar" class="sl-presenter-progress-fill"></div></div>
+        <div class="sl-presenter-controls">
+          <button type="button" id="btn-pres-prev" class="sl-btn sl-btn-sm">Prev</button>
+          <span id="presenter-counter" class="sl-muted">1 / 1</span>
+          <button type="button" id="btn-pres-next" class="sl-btn sl-btn-sm">Next</button>
+          <button type="button" id="btn-pres-grid" class="sl-btn sl-btn-sm">Grid (Esc)</button>
+          <button type="button" id="btn-pres-notes" class="sl-btn sl-btn-sm">Notes (N)</button>
+          <button type="button" id="btn-pres-exit" class="sl-btn sl-btn-sm sl-btn-primary">Exit</button>
+        </div>
+      </footer>
+    </div>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
