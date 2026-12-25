@@ -22,6 +22,7 @@ func main() {
 		token         = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
 		baseURL       = flag.String("base-url", defaultFeishuBaseURL, "Feishu/Lark OpenAPI base URL")
 		vfsEndpoint   = flag.String("vfs-endpoint", os.Getenv("FDBASE_VFS_ENDPOINT"), "FDBase host VFS streaming upload endpoint (env: FDBASE_VFS_ENDPOINT)")
+		stateDir      = flag.String("state-dir", os.Getenv("FDBASE_STATE_DIR"), "Optional directory for atomic JSON persistence of anti-loop and idempotency caches (env: FDBASE_STATE_DIR)")
 		heartbeat     = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
 		maxMediaBytes = flag.Int64("max-media-bytes", defaultMaxMediaSizeBytes, "per-file attachment download size quota in bytes")
 	)
@@ -42,6 +43,7 @@ func main() {
 		Token:             *token,
 		BaseURL:           *baseURL,
 		VFSEndpoint:       *vfsEndpoint,
+		StateDir:          *stateDir,
 		MediaSink:         vfsSink,
 		HeartbeatInterval: *heartbeat,
 		MaxMediaSizeBytes: *maxMediaBytes,

@@ -45,6 +45,7 @@ type Config struct {
 	Token             string
 	BaseURL           string
 	VFSEndpoint       string
+	StateDir          string
 	HeartbeatInterval time.Duration
 	MaxMediaSizeBytes int64
 	MediaSink         MediaTransferSink
@@ -57,6 +58,7 @@ type Config struct {
 	MetaQPS       float64
 	MediaQPS      float64
 	AntiLoopTTL   time.Duration
+	IdemTTL       time.Duration
 	NowFunc       func() time.Time
 	SleepFunc     func(ctx context.Context, d time.Duration) error
 	OnRetryNotice func(attempt int, wait time.Duration, reason string)
@@ -86,8 +88,9 @@ type Connector struct {
 	mediaDedup map[string]cachedMediaEntry
 
 	idemMu          sync.Mutex
-	idemCache       map[string]extsdk.WritebackResponse
+	idemCache       map[string]persistedIdemEntry
 	recordIdemCache map[string]committedWriteRecord
+	stateStore      *stateStore
 }
 
 // NewConnector builds a configured Feishu Bitable connector sidecar.
@@ -184,6 +187,11 @@ func NewConnector(cfg Config) (*Connector, error) {
 		pol.onRetryNotice = cfg.OnRetryNotice
 	}
 
+	store, err := newStateStore(cfg.StateDir)
+	if err != nil {
+		return nil, fmt.Errorf("init feishu-bitable state store: %w", err)
+	}
+
 	c := &Connector{
 		cfg:             cfg,
 		manifest:        &mCopy,
@@ -197,8 +205,13 @@ func NewConnector(cfg Config) (*Connector, error) {
 		loopGuard:       newAntiLoopCache(cfg.AntiLoopTTL, cfg.NowFunc),
 		tokenCache:      make(map[string]cachedFeishuToken),
 		mediaDedup:      make(map[string]cachedMediaEntry),
-		idemCache:       make(map[string]extsdk.WritebackResponse),
+		idemCache:       make(map[string]persistedIdemEntry),
 		recordIdemCache: make(map[string]committedWriteRecord),
+		stateStore:      store,
+	}
+	if store != nil {
+		c.loadPersistedState()
+		c.loopGuard.SetOnChange(c.persistState)
 	}
 
 	toolSpecs := append([]extsdk.ToolSpec{}, extsdk.ConnectorToolSpecs(cfg.Slug)...)
@@ -224,6 +237,7 @@ func NewConnector(cfg Config) (*Connector, error) {
 			wireclient.MethodConnectorWriteback,
 			wireclient.MethodConnectorIngestWebhook,
 			MethodConnectorDiscoverSchema,
+			MethodConnectorReconcileStats,
 			MethodProcessCDCEvt, // legacy compatibility alias for connector.ingest_webhook
 		},
 		SearchProvider:    "ext:" + cfg.Slug,
@@ -242,6 +256,7 @@ func NewConnector(cfg Config) (*Connector, error) {
 		HandleConnectorWriteback(c.handleWriteback).
 		HandleConnectorIngestWebhook(c.handleIngestWebhook).
 		HandleMethod(MethodConnectorDiscoverSchema, c.handleDiscoverSchemaRPC).
+		HandleMethod(MethodConnectorReconcileStats, c.handleReconcileStatsRPC).
 		HandleMethod(MethodProcessCDCEvt, c.handleProcessCDCEventRPC).
 		HandleSearch("ext:"+cfg.Slug, c.handleSearch).
 		HandleResource([]string{"ext:" + cfg.Slug}, c.handleResolve)
@@ -254,7 +269,16 @@ func bitableToolSpecs(slug string) []extsdk.ToolSpec {
 		{
 			Name:           MethodConnectorDiscoverSchema,
 			Title:          "Discover Feishu Bitable Schema",
-			Description:    "Resolve a Feishu/Lark Bitable or Wiki URL and normalize all table fields, options, colors, relations, and read-only flags.",
+			Description:    "Resolve a Feishu/Lark Bitable or Wiki URL and normalize all table fields, options, colors, relations, read-only flags, and lightweight shadow_stats.",
+			PluginSlug:     slug,
+			RiskLevel:      extsdk.RiskL0,
+			ReadOnly:       true,
+			RequiredScopes: []string{"space:read"},
+		},
+		{
+			Name:           MethodConnectorReconcileStats,
+			Title:          "Collect Feishu Bitable Shadow Diff Stats",
+			Description:    "Collect source record counts, field/relation/formula/attachment totals, and deterministic sampled-row SHA-256 checksums for zero-downtime Shadow Diff reconciliation.",
 			PluginSlug:     slug,
 			RiskLevel:      extsdk.RiskL0,
 			ReadOnly:       true,
@@ -378,6 +402,19 @@ func (c *Connector) executeTool(ctx context.Context, inv extsdk.ToolInvocation) 
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
 		}
 		out, err := c.discoverSchema(ctx, in)
+		if err != nil {
+			secrets := collectSecretValues(mergeSecretsFromConfig(in.Config, in.Secrets))
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), secrets...), IsError: true}, nil
+		}
+		raw, _ := json.Marshal(out)
+		return &extsdk.ToolResult{Data: raw}, nil
+
+	case MethodConnectorReconcileStats:
+		var in ReconcileStatsRequest
+		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error())}
+		}
+		out, err := c.reconcileStats(ctx, in)
 		if err != nil {
 			secrets := collectSecretValues(mergeSecretsFromConfig(in.Config, in.Secrets))
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), secrets...), IsError: true}, nil

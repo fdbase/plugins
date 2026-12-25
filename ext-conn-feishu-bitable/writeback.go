@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 )
@@ -20,8 +21,9 @@ const (
 )
 
 type committedWriteRecord struct {
-	recordID     string
-	antiLoopHash string
+	RecordID     string    `json:"record_id"`
+	AntiLoopHash string    `json:"anti_loop_hash"`
+	ExpiresAt    time.Time `json:"expires_at"`
 }
 
 func writebackItemIdemKey(reqID string, index int, recordID string, fields map[string]any) string {
@@ -29,15 +31,27 @@ func writebackItemIdemKey(reqID string, index int, recordID string, fields map[s
 }
 
 func (c *Connector) lookupCommittedWrite(key string) (committedWriteRecord, bool) {
+	now := c.now().UTC()
 	c.idemMu.Lock()
 	defer c.idemMu.Unlock()
 	rec, ok := c.recordIdemCache[key]
-	return rec, ok
+	if !ok {
+		return committedWriteRecord{}, false
+	}
+	if !rec.ExpiresAt.IsZero() && !now.Before(rec.ExpiresAt) {
+		delete(c.recordIdemCache, key)
+		return committedWriteRecord{}, false
+	}
+	return rec, true
 }
 
-func (c *Connector) recordCommittedWrite(key string, rec committedWriteRecord) {
-	if strings.TrimSpace(key) == "" || strings.TrimSpace(rec.recordID) == "" {
+func (c *Connector) recordCommittedWriteNoFlush(key string, rec committedWriteRecord) {
+	if strings.TrimSpace(key) == "" || strings.TrimSpace(rec.RecordID) == "" {
 		return
+	}
+	now := c.now().UTC()
+	if rec.ExpiresAt.IsZero() {
+		rec.ExpiresAt = now.Add(c.effectiveIdemTTL())
 	}
 	c.idemMu.Lock()
 	defer c.idemMu.Unlock()
@@ -45,9 +59,60 @@ func (c *Connector) recordCommittedWrite(key string, rec committedWriteRecord) {
 		c.recordIdemCache = make(map[string]committedWriteRecord)
 	}
 	if len(c.recordIdemCache) >= maxRecordIdempotencyCacheSize {
-		clear(c.recordIdemCache)
+		for k, v := range c.recordIdemCache {
+			if !v.ExpiresAt.IsZero() && !now.Before(v.ExpiresAt) {
+				delete(c.recordIdemCache, k)
+			}
+		}
+		if len(c.recordIdemCache) >= maxRecordIdempotencyCacheSize {
+			clear(c.recordIdemCache)
+		}
 	}
 	c.recordIdemCache[key] = rec
+}
+
+func (c *Connector) recordCommittedWrite(key string, rec committedWriteRecord) {
+	c.recordCommittedWriteNoFlush(key, rec)
+	c.persistState()
+}
+
+func (c *Connector) lookupIdemWriteback(reqID string) (extsdk.WritebackResponse, bool) {
+	now := c.now().UTC()
+	c.idemMu.Lock()
+	defer c.idemMu.Unlock()
+	entry, ok := c.idemCache[reqID]
+	if !ok {
+		return extsdk.WritebackResponse{}, false
+	}
+	if !entry.ExpiresAt.IsZero() && !now.Before(entry.ExpiresAt) {
+		delete(c.idemCache, reqID)
+		return extsdk.WritebackResponse{}, false
+	}
+	return entry.Response, true
+}
+
+func (c *Connector) storeIdemWriteback(reqID string, resp extsdk.WritebackResponse) {
+	now := c.now().UTC()
+	c.idemMu.Lock()
+	if c.idemCache == nil {
+		c.idemCache = make(map[string]persistedIdemEntry)
+	}
+	if len(c.idemCache) >= maxIdempotencyCacheSize {
+		for k, v := range c.idemCache {
+			if !v.ExpiresAt.IsZero() && !now.Before(v.ExpiresAt) {
+				delete(c.idemCache, k)
+			}
+		}
+		if len(c.idemCache) >= maxIdempotencyCacheSize {
+			clear(c.idemCache)
+		}
+	}
+	c.idemCache[reqID] = persistedIdemEntry{
+		Response:  resp,
+		ExpiresAt: now.Add(c.effectiveIdemTTL()),
+	}
+	c.idemMu.Unlock()
+	c.persistState()
 }
 
 type writebackMediaUpload struct {
@@ -122,13 +187,10 @@ func (c *Connector) handleWriteback(ctx context.Context, _ extsdk.Principal, req
 	}
 
 	// Idempotent replay check by RequestID.
-	c.idemMu.Lock()
-	if prev, ok := c.idemCache[reqID]; ok {
-		c.idemMu.Unlock()
+	if prev, ok := c.lookupIdemWriteback(reqID); ok {
 		cp := prev
 		return &cp, nil
 	}
-	c.idemMu.Unlock()
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -340,9 +402,9 @@ func (c *Connector) handleWriteback(ctx context.Context, _ extsdk.Principal, req
 
 	for idx, it := range items {
 		if prev, alreadyCommitted := committedByIndex[idx]; alreadyCommitted {
-			writtenIDs = append(writtenIDs, prev.recordID)
-			if prev.antiLoopHash != "" {
-				loopHashes[prev.recordID] = prev.antiLoopHash
+			writtenIDs = append(writtenIDs, prev.RecordID)
+			if prev.AntiLoopHash != "" {
+				loopHashes[prev.RecordID] = prev.AntiLoopHash
 			}
 			continue
 		}
@@ -456,16 +518,17 @@ func (c *Connector) handleWriteback(ctx context.Context, _ extsdk.Principal, req
 				} else if i < len(chunk) {
 					h = ComputeFieldsChecksum(chunk[i].normalizedCopy)
 				}
-				c.loopGuard.Record(rid, h)
+				c.loopGuard.RecordNoFlush(rid, h)
 				if i < len(chunk) {
-					c.loopGuard.Record(rid, ComputeFieldsChecksum(chunk[i].normalizedCopy))
-					c.recordCommittedWrite(chunk[i].idemKey, committedWriteRecord{
-						recordID:     rid,
-						antiLoopHash: h,
+					c.loopGuard.RecordNoFlush(rid, ComputeFieldsChecksum(chunk[i].normalizedCopy))
+					c.recordCommittedWriteNoFlush(chunk[i].idemKey, committedWriteRecord{
+						RecordID:     rid,
+						AntiLoopHash: h,
 					})
 				}
 				loopHashes[rid] = h
 			}
+			c.persistState()
 		}
 	}
 
@@ -503,19 +566,20 @@ func (c *Connector) handleWriteback(ctx context.Context, _ extsdk.Principal, req
 			for _, item := range chunk {
 				writtenIDs = append(writtenIDs, item.recordID)
 				h := ComputeFieldsChecksum(item.normalizedCopy)
-				c.loopGuard.Record(item.recordID, h)
+				c.loopGuard.RecordNoFlush(item.recordID, h)
 				if ur, ok := byID[item.recordID]; ok && len(ur.Fields) > 0 {
 					n, _ := NormalizeRecordFields(ur.Fields, schemaByName, normOpts)
 					rh := ComputeFieldsChecksum(filterWritableFields(n, schemaByName))
-					c.loopGuard.Record(item.recordID, rh)
+					c.loopGuard.RecordNoFlush(item.recordID, rh)
 					h = rh
 				}
-				c.recordCommittedWrite(item.idemKey, committedWriteRecord{
-					recordID:     item.recordID,
-					antiLoopHash: h,
+				c.recordCommittedWriteNoFlush(item.idemKey, committedWriteRecord{
+					RecordID:     item.recordID,
+					AntiLoopHash: h,
 				})
 				loopHashes[item.recordID] = h
 			}
+			c.persistState()
 		}
 	}
 
@@ -548,15 +612,7 @@ func (c *Connector) handleWriteback(ctx context.Context, _ extsdk.Principal, req
 		CompletedAt: c.now().UTC(),
 	}
 
-	c.idemMu.Lock()
-	if c.idemCache == nil {
-		c.idemCache = make(map[string]extsdk.WritebackResponse)
-	}
-	if len(c.idemCache) >= maxIdempotencyCacheSize {
-		clear(c.idemCache)
-	}
-	c.idemCache[reqID] = resp
-	c.idemMu.Unlock()
+	c.storeIdemWriteback(reqID, resp)
 
 	return &resp, nil
 }
