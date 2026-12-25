@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -17,6 +16,7 @@ import (
 	"net/mail"
 	"net/url"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -128,22 +128,31 @@ type SendReplyResult struct {
 }
 
 // CanonicalOutboundPayload is the deterministic subset locked by L1 `approved_payload_hash`.
+// Covers sender mailbox, recipients, subject, both markdown/text and HTML bodies, and attachment URI+SHA256 bindings.
 type CanonicalOutboundPayload struct {
+	FromMailboxID  string   `json:"from_mailbox_id"`
 	ToEmails       []string `json:"to_emails"`
 	CcEmails       []string `json:"cc_emails"`
 	Subject        string   `json:"subject"`
 	BodyMarkdown   string   `json:"body_markdown"`
+	BodyHTML       string   `json:"body_html"`
 	AttachmentURIs []string `json:"attachment_uris"`
 }
 
 // ComputeApprovedPayloadHash computes the canonical lowercase hex SHA-256 hash of a governed reply payload.
 // Both L1 core/approvals (upon human inline edit + confirm) and channel-email execute this exact algorithm.
 func ComputeApprovedPayloadHash(p CanonicalOutboundPayload) string {
+	fromNorm := strings.ToLower(strings.TrimSpace(p.FromMailboxID))
+	if parsed, err := mail.ParseAddress(fromNorm); err == nil {
+		fromNorm = strings.ToLower(strings.TrimSpace(parsed.Address))
+	}
 	norm := CanonicalOutboundPayload{
+		FromMailboxID:  fromNorm,
 		ToEmails:       normalizeSortedEmails(p.ToEmails),
 		CcEmails:       normalizeSortedEmails(p.CcEmails),
 		Subject:        strings.TrimSpace(p.Subject),
 		BodyMarkdown:   normalizeLineEndings(p.BodyMarkdown),
+		BodyHTML:       normalizeLineEndings(p.BodyHTML),
 		AttachmentURIs: normalizeSortedStrings(p.AttachmentURIs),
 	}
 	raw, _ := json.Marshal(norm)
@@ -156,18 +165,26 @@ func (r SendReplyRequest) canonicalPayload() CanonicalOutboundPayload {
 	if strings.TrimSpace(body) == "" {
 		body = r.BodyText
 	}
-	attURIs := make([]string, 0, len(r.Attachments))
+	attSpecs := make([]string, 0, len(r.Attachments))
 	for _, a := range r.Attachments {
-		if u := strings.TrimSpace(a.URI); u != "" {
-			attURIs = append(attURIs, u)
+		u := strings.TrimSpace(a.URI)
+		if u == "" {
+			continue
+		}
+		if digest := strings.ToLower(strings.TrimSpace(a.SHA256)); digest != "" {
+			attSpecs = append(attSpecs, u+"#"+digest)
+		} else {
+			attSpecs = append(attSpecs, u)
 		}
 	}
 	return CanonicalOutboundPayload{
+		FromMailboxID:  r.FromMailboxID,
 		ToEmails:       r.ToEmails,
 		CcEmails:       r.CcEmails,
 		Subject:        r.Subject,
 		BodyMarkdown:   body,
-		AttachmentURIs: attURIs,
+		BodyHTML:       r.BodyHTML,
+		AttachmentURIs: attSpecs,
 	}
 }
 
@@ -212,7 +229,12 @@ func (v *HTTPApprovalVerifier) VerifyApproval(ctx context.Context, approvalID st
 
 	hc := v.Client
 	if hc == nil {
-		hc = &http.Client{Timeout: 10 * time.Second}
+		hc = &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return errors.New("redirects disabled for L1 approval verification")
+			},
+		}
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -258,22 +280,27 @@ type HTTPAttachmentFetcher struct {
 	Client  *http.Client
 }
 
-var allowedControlledAttachmentPrefixes = []string{
-	"/api/v1/ext/cas/",
-	"/api/v1/ext/vfs-stream/",
-	"/api/v1/spaces/",
-}
+var (
+	reControlledCASPath           = regexp.MustCompile(`^/api/v1/ext/cas/[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+$`)
+	reControlledVFSStreamPath     = regexp.MustCompile(`^/api/v1/ext/vfs-stream/[a-zA-Z0-9._-]+$`)
+	reControlledPreviewStreamPath = regexp.MustCompile(`^/api/v1/spaces/[a-zA-Z0-9_-]+/files/preview-stream/[a-zA-Z0-9._-]+$`)
+)
 
 // ResolveControlledAttachmentURL validates that rawURI points strictly to a controlled FDBase
-// CAS or scoped-ticket endpoint under baseURL, blocking arbitrary external/SSRF URLs.
+// CAS, VFS stream, or space preview-stream endpoint under baseURL, blocking arbitrary external/SSRF
+// URLs, traversal sequences (pre-normalization), and broad /api/v1/spaces/* endpoints.
 func ResolveControlledAttachmentURL(baseURL, rawURI string) (string, error) {
 	uStr := strings.TrimSpace(rawURI)
-	if uStr == "" || strings.ContainsAny(uStr, "\r\n\x00") {
+	if uStr == "" || strings.ContainsAny(uStr, "\r\n\x00\\") {
 		return "", ErrAttachmentUnsupportedURI
 	}
 	lower := strings.ToLower(uStr)
 	if strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "file:") || strings.HasPrefix(lower, "javascript:") {
 		return "", ErrAttachmentUnsupportedURI
+	}
+	// Reject path traversal and encoded separators BEFORE url.Parse / ResolveReference can fold them.
+	if strings.Contains(lower, "..") || strings.Contains(lower, "%2e") || strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") {
+		return "", fmt.Errorf("%w: path traversal rejected", ErrAttachmentUnsupportedURI)
 	}
 	base, err := parseHostAPIBaseURL(baseURL)
 	if err != nil {
@@ -298,21 +325,17 @@ func ResolveControlledAttachmentURL(baseURL, rawURI string) (string, error) {
 		target = parsed
 	}
 
-	if strings.Contains(target.Path, "..") || strings.Contains(target.RawPath, "%2e") || strings.Contains(target.RawPath, "%2E") {
-		return "", fmt.Errorf("%w: path traversal rejected", ErrAttachmentUnsupportedURI)
-	}
 	cleanPath := path.Clean(target.Path)
-	allowed := false
-	for _, prefix := range allowedControlledAttachmentPrefixes {
-		if strings.HasPrefix(cleanPath, prefix) {
-			allowed = true
-			break
-		}
-	}
-	if !allowed {
-		return "", fmt.Errorf("%w: path %q outside controlled CAS/VFS prefixes", ErrAttachmentUnsupportedURI, cleanPath)
+	if !isControlledAttachmentPath(cleanPath) {
+		return "", fmt.Errorf("%w: path %q outside controlled CAS/VFS/preview-stream endpoints", ErrAttachmentUnsupportedURI, cleanPath)
 	}
 	return target.String(), nil
+}
+
+func isControlledAttachmentPath(cleanPath string) bool {
+	return reControlledCASPath.MatchString(cleanPath) ||
+		reControlledVFSStreamPath.MatchString(cleanPath) ||
+		reControlledPreviewStreamPath.MatchString(cleanPath)
 }
 
 // FetchAttachment performs an authenticated streaming GET against the validated host endpoint.
@@ -1070,8 +1093,12 @@ func (p *Plugin) storeSentCache(outboundID string, res *SendReplyResult) {
 	p.sentOrder = append(p.sentOrder, outboundID)
 }
 
+func isPublicChannelActor(p extsdk.Principal) bool {
+	return p.IsPublicChannelPrincipal() || strings.EqualFold(strings.TrimSpace(p.Role), "channel_public")
+}
+
 func (p *Plugin) handleSendReplyTool(ctx context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
-	if strings.EqualFold(strings.TrimSpace(inv.Principal.Role), "channel_public") {
+	if isPublicChannelActor(inv.Principal) {
 		return &extsdk.ToolResult{
 			Content: ErrPublicChannelSendForbidden.Error(),
 			IsError: true,
@@ -1105,7 +1132,7 @@ func (p *Plugin) handleSendReplyTool(ctx context.Context, inv extsdk.ToolInvocat
 }
 
 func (p *Plugin) handleActionExecute(ctx context.Context, req extsdk.ActionExecuteRequest) (*extsdk.ActionExecuteResponse, error) {
-	if strings.EqualFold(strings.TrimSpace(req.Principal.Role), "channel_public") {
+	if isPublicChannelActor(req.Principal) {
 		return &extsdk.ActionExecuteResponse{
 			ExecutionID: req.ExecutionID,
 			Status:      "rejected",
@@ -1364,14 +1391,53 @@ func normalizeLineEndings(s string) string {
 	return strings.TrimSpace(s)
 }
 
-func writeBase64Wrapped(buf *bytes.Buffer, data []byte) {
-	enc := base64.StdEncoding.EncodeToString(data)
-	for i := 0; i < len(enc); i += 76 {
-		end := i + 76
-		if end > len(enc) {
-			end = len(enc)
+// lineWrapWriter inserts CRLF every maxLine bytes while streaming base64 output without full-buffer copies.
+type lineWrapWriter struct {
+	w       io.Writer
+	maxLine int
+	col     int
+}
+
+func (lw *lineWrapWriter) Write(p []byte) (int, error) {
+	written := 0
+	for len(p) > 0 {
+		rem := lw.maxLine - lw.col
+		if rem <= 0 {
+			if _, err := lw.w.Write([]byte("\r\n")); err != nil {
+				return written, err
+			}
+			lw.col = 0
+			rem = lw.maxLine
 		}
-		buf.WriteString(enc[i:end])
-		buf.WriteString("\r\n")
+		chunk := p
+		if len(chunk) > rem {
+			chunk = p[:rem]
+		}
+		n, err := lw.w.Write(chunk)
+		written += n
+		lw.col += n
+		if err != nil {
+			return written, err
+		}
+		p = p[n:]
 	}
+	return written, nil
+}
+
+func streamBase64Wrapped(w io.Writer, data []byte) error {
+	lw := &lineWrapWriter{w: w, maxLine: 76}
+	enc := base64.NewEncoder(base64.StdEncoding, lw)
+	if _, err := enc.Write(data); err != nil {
+		_ = enc.Close()
+		return err
+	}
+	if err := enc.Close(); err != nil {
+		return err
+	}
+	if lw.col > 0 {
+		if _, err := w.Write([]byte("\r\n")); err != nil {
+			return err
+		}
+	}
+	return nil
 }

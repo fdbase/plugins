@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -304,8 +305,6 @@ func (p *Plugin) SendMail(ctx context.Context, to, subject, plainBody, htmlBody,
 }
 
 func (p *Plugin) sendMailEnvelope(ctx context.Context, env outboundMailEnvelope) error {
-	rawMsg := buildMultipartEnvelopeMessage(env)
-
 	client, err := p.dialAndAuthenticateSMTP(ctx)
 	if err != nil {
 		return err
@@ -329,7 +328,7 @@ func (p *Plugin) sendMailEnvelope(ctx context.Context, env outboundMailEnvelope)
 	if err != nil {
 		return fmt.Errorf("smtp DATA failed: %w", err)
 	}
-	if _, err := w.Write(rawMsg); err != nil {
+	if err := writeMultipartEnvelopeMessage(w, env); err != nil {
 		_ = w.Close()
 		return fmt.Errorf("smtp write message failed: %w", err)
 	}
@@ -472,49 +471,85 @@ func buildMultipartEmailMessage(from, to, subject, messageID, inReplyTo, plainBo
 }
 
 func buildMultipartEnvelopeMessage(env outboundMailEnvelope) []byte {
+	var b bytes.Buffer
+	_ = writeMultipartEnvelopeMessage(&b, env)
+	return b.Bytes()
+}
+
+func writeMultipartEnvelopeMessage(w io.Writer, env outboundMailEnvelope) error {
 	var altRnd [8]byte
 	_, _ = rand.Read(altRnd[:])
 	altBoundary := "fdbase-alt-" + hex.EncodeToString(altRnd[:])
 
-	var b bytes.Buffer
-	fmt.Fprintf(&b, "From: %s\r\n", env.From)
-	fmt.Fprintf(&b, "To: %s\r\n", strings.Join(env.To, ", "))
-	if len(env.Cc) > 0 {
-		fmt.Fprintf(&b, "Cc: %s\r\n", strings.Join(env.Cc, ", "))
+	writef := func(format string, args ...any) error {
+		_, err := fmt.Fprintf(w, format, args...)
+		return err
 	}
-	fmt.Fprintf(&b, "Subject: %s\r\n", mime.QEncoding.Encode("utf-8", env.Subject))
-	fmt.Fprintf(&b, "Date: %s\r\n", env.Now.UTC().Format(time.RFC1123Z))
-	fmt.Fprintf(&b, "Message-ID: %s\r\n", env.MessageID)
+
+	if err := writef("From: %s\r\n", env.From); err != nil {
+		return err
+	}
+	if err := writef("To: %s\r\n", strings.Join(env.To, ", ")); err != nil {
+		return err
+	}
+	if len(env.Cc) > 0 {
+		if err := writef("Cc: %s\r\n", strings.Join(env.Cc, ", ")); err != nil {
+			return err
+		}
+	}
+	if err := writef("Subject: %s\r\n", mime.QEncoding.Encode("utf-8", env.Subject)); err != nil {
+		return err
+	}
+	if err := writef("Date: %s\r\n", env.Now.UTC().Format(time.RFC1123Z)); err != nil {
+		return err
+	}
+	if err := writef("Message-ID: %s\r\n", env.MessageID); err != nil {
+		return err
+	}
 	if env.InReplyTo != "" {
 		ref := env.InReplyTo
 		if !strings.HasPrefix(ref, "<") {
 			ref = "<" + ref + ">"
 		}
-		fmt.Fprintf(&b, "In-Reply-To: %s\r\n", ref)
+		if err := writef("In-Reply-To: %s\r\n", ref); err != nil {
+			return err
+		}
 	}
 	if len(env.References) > 0 {
-		fmt.Fprintf(&b, "References: %s\r\n", strings.Join(env.References, " "))
+		if err := writef("References: %s\r\n", strings.Join(env.References, " ")); err != nil {
+			return err
+		}
 	}
 	if env.OutboundID != "" {
-		fmt.Fprintf(&b, "%s: %s\r\n", HeaderOutboundID, env.OutboundID)
+		if err := writef("%s: %s\r\n", HeaderOutboundID, env.OutboundID); err != nil {
+			return err
+		}
 	}
-	fmt.Fprintf(&b, "MIME-Version: 1.0\r\n")
+	if err := writef("MIME-Version: 1.0\r\n"); err != nil {
+		return err
+	}
 
 	if len(env.Attachments) == 0 {
-		writeAlternativeOrPlainPart(&b, altBoundary, env.PlainBody, env.HTMLBody)
-		return b.Bytes()
+		return writeAlternativeOrPlainPart(w, altBoundary, env.PlainBody, env.HTMLBody)
 	}
 
 	var mixRnd [8]byte
 	_, _ = rand.Read(mixRnd[:])
 	mixBoundary := "fdbase-mix-" + hex.EncodeToString(mixRnd[:])
-	fmt.Fprintf(&b, "Content-Type: multipart/mixed; boundary=%q\r\n\r\n", mixBoundary)
-
-	fmt.Fprintf(&b, "--%s\r\n", mixBoundary)
-	writeAlternativeOrPlainPart(&b, altBoundary, env.PlainBody, env.HTMLBody)
+	if err := writef("Content-Type: multipart/mixed; boundary=%q\r\n\r\n", mixBoundary); err != nil {
+		return err
+	}
+	if err := writef("--%s\r\n", mixBoundary); err != nil {
+		return err
+	}
+	if err := writeAlternativeOrPlainPart(w, altBoundary, env.PlainBody, env.HTMLBody); err != nil {
+		return err
+	}
 
 	for _, att := range env.Attachments {
-		fmt.Fprintf(&b, "--%s\r\n", mixBoundary)
+		if err := writef("--%s\r\n", mixBoundary); err != nil {
+			return err
+		}
 		ct := mime.FormatMediaType(att.MimeType, map[string]string{"name": att.Filename})
 		if ct == "" {
 			ct = "application/octet-stream"
@@ -523,30 +558,24 @@ func buildMultipartEnvelopeMessage(env outboundMailEnvelope) []byte {
 		if cd == "" {
 			cd = "attachment"
 		}
-		fmt.Fprintf(&b, "Content-Type: %s\r\n", ct)
-		fmt.Fprintf(&b, "Content-Disposition: %s\r\n", cd)
-		fmt.Fprintf(&b, "Content-Transfer-Encoding: base64\r\n\r\n")
-		writeBase64Wrapped(&b, att.Data)
+		if err := writef("Content-Type: %s\r\nContent-Disposition: %s\r\nContent-Transfer-Encoding: base64\r\n\r\n", ct, cd); err != nil {
+			return err
+		}
+		if err := streamBase64Wrapped(w, att.Data); err != nil {
+			return err
+		}
 	}
-	fmt.Fprintf(&b, "--%s--\r\n", mixBoundary)
-	return b.Bytes()
+	return writef("--%s--\r\n", mixBoundary)
 }
 
-func writeAlternativeOrPlainPart(b *bytes.Buffer, boundary, plainBody, htmlBody string) {
+func writeAlternativeOrPlainPart(w io.Writer, boundary, plainBody, htmlBody string) error {
 	if strings.TrimSpace(htmlBody) == "" {
-		fmt.Fprintf(b, "Content-Type: text/plain; charset=utf-8\r\n\r\n")
-		b.WriteString(plainBody)
-		b.WriteString("\r\n")
-		return
+		_, err := fmt.Fprintf(w, "Content-Type: text/plain; charset=utf-8\r\n\r\n%s\r\n", plainBody)
+		return err
 	}
-	fmt.Fprintf(b, "Content-Type: multipart/alternative; boundary=%q\r\n\r\n", boundary)
-	fmt.Fprintf(b, "--%s\r\n", boundary)
-	fmt.Fprintf(b, "Content-Type: text/plain; charset=utf-8\r\n\r\n")
-	b.WriteString(plainBody)
-	b.WriteString("\r\n")
-	fmt.Fprintf(b, "--%s\r\n", boundary)
-	fmt.Fprintf(b, "Content-Type: text/html; charset=utf-8\r\n\r\n")
-	b.WriteString(htmlBody)
-	b.WriteString("\r\n")
-	fmt.Fprintf(b, "--%s--\r\n", boundary)
+	_, err := fmt.Fprintf(w,
+		"Content-Type: multipart/alternative; boundary=%q\r\n\r\n--%s\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n%s\r\n--%s\r\nContent-Type: text/html; charset=utf-8\r\n\r\n%s\r\n--%s--\r\n",
+		boundary, boundary, plainBody, boundary, htmlBody, boundary,
+	)
+	return err
 }

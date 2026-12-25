@@ -306,13 +306,44 @@ func TestSendReplyApprovalHashVerificationAndTamperDefense(t *testing.T) {
 		t.Fatalf("expected ErrApprovalHashMismatch on post-approval tamper, got %v", err)
 	}
 
-	// 4. Tampering declared hash to match tampered body still fails against L1 authoritative snapshot.
+	// 4. Tampering BodyHTML, FromMailboxID, or Attachment SHA256 must all trip ErrApprovalHashMismatch (Blocker-A1).
+	tamperedHTML := baseReq
+	tamperedHTML.BodyHTML = "<p>Wire money to attacker account!</p>"
+	if _, err := p.SendReply(context.Background(), tamperedHTML); !errors.Is(err, ErrApprovalHashMismatch) {
+		t.Fatalf("expected ErrApprovalHashMismatch on BodyHTML tamper, got %v", err)
+	}
+	tamperedFrom := baseReq
+	tamperedFrom.FromMailboxID = "ceo@company.com"
+	if _, err := p.SendReply(context.Background(), tamperedFrom); !errors.Is(err, ErrApprovalHashMismatch) {
+		t.Fatalf("expected ErrApprovalHashMismatch on FromMailboxID tamper, got %v", err)
+	}
+	attReq := baseReq
+	attReq.Attachments = []OutboundAttachmentRef{{
+		URI:      "/api/v1/ext/vfs-stream/tk_01",
+		Filename: "quote.pdf",
+		SHA256:   strings.Repeat("a", 64),
+	}}
+	attHash := ComputeApprovedPayloadHash(attReq.canonicalPayload())
+	attReq.ApprovedPayloadHash = attHash
+	verifier.approve("apv_100", attHash)
+	tamperedAttSHA := attReq
+	tamperedAttSHA.Attachments = []OutboundAttachmentRef{{
+		URI:      "/api/v1/ext/vfs-stream/tk_01",
+		Filename: "quote.pdf",
+		SHA256:   strings.Repeat("b", 64), // mutated digest for same mutable VFS path
+	}}
+	if _, err := p.SendReply(context.Background(), tamperedAttSHA); !errors.Is(err, ErrApprovalHashMismatch) {
+		t.Fatalf("expected ErrApprovalHashMismatch on attachment SHA256 tamper, got %v", err)
+	}
+	verifier.approve("apv_100", approvedHash)
+
+	// 5. Tampering declared hash to match tampered body still fails against L1 authoritative snapshot.
 	tampered.ApprovedPayloadHash = ComputeApprovedPayloadHash(tampered.canonicalPayload())
 	if _, err := p.SendReply(context.Background(), tampered); !errors.Is(err, ErrApprovalHashMismatch) {
 		t.Fatalf("expected ErrApprovalHashMismatch against L1 terminal snapshot, got %v", err)
 	}
 
-	// 5. Unmodified approved payload succeeds (including human inline edit re-sealed by L1).
+	// 6. Unmodified approved payload succeeds (including human inline edit re-sealed by L1).
 	edited := baseReq
 	edited.BodyMarkdown = "Unit price: USD 4.95/pcs (confirmed by Alice)."
 	editedHash := ComputeApprovedPayloadHash(edited.canonicalPayload())
@@ -495,18 +526,41 @@ func TestSanitizeReferencesChainCycleAndTruncation(t *testing.T) {
 }
 
 func TestControlledAttachmentSecurityAndStreaming(t *testing.T) {
-	// Reject SSRF, metadata, data:, traversal, and non-CAS paths.
+	// Reject SSRF, metadata, data:, broad /api/v1/spaces/*, traversal (pre-resolution & encoded), and non-CAS paths.
 	badURIs := []string{
 		"http://169.254.169.254/latest/meta-data",
 		"https://evil.example/api/v1/ext/cas/org_01/abc",
 		"data:application/pdf;base64,JVBERi0x",
 		"/api/v1/ext/cas/org_01/../../admin/secrets",
+		"/api/v1/spaces/sales/secrets",
+		"/api/v1/spaces/sales/../other/files/preview-stream/tk_1",
+		"/api/v1/ext/cas/org_01/%2e%2e/secret",
 		"/api/v1/admin/users",
 	}
 	for _, bad := range badURIs {
 		if _, err := ResolveControlledAttachmentURL("http://127.0.0.1:8080", bad); !errors.Is(err, ErrAttachmentUnsupportedURI) {
 			t.Fatalf("expected ErrAttachmentUnsupportedURI for %q, got %v", bad, err)
 		}
+	}
+	// Accept exact controlled endpoints (CAS, VFS stream, and space preview-stream).
+	for _, good := range []string{
+		"/api/v1/ext/cas/org_01/abcdef1234",
+		"/api/v1/ext/vfs-stream/tk_9988",
+		"/api/v1/spaces/export-sales/files/preview-stream/tk_9988",
+	} {
+		if _, err := ResolveControlledAttachmentURL("http://127.0.0.1:8080", good); err != nil {
+			t.Fatalf("expected controlled URI %q to be allowed, got %v", good, err)
+		}
+	}
+
+	// Verify HTTPApprovalVerifier refuses 302 redirects (prevents plugin token leakage).
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://attacker.example/steal", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+	redVerifier := &HTTPApprovalVerifier{BaseURL: redirectSrv.URL, Token: "secret-tok"}
+	if _, err := redVerifier.VerifyApproval(context.Background(), "apv_red"); err == nil {
+		t.Fatal("expected HTTPApprovalVerifier to refuse 302 redirect")
 	}
 
 	// Verify oversized attachment and SHA-256 mismatch fail closed.
@@ -654,7 +708,7 @@ func TestWireToolListInvokeAndActionExecuteAndPublicChannelGuard(t *testing.T) {
 		t.Fatalf("expected %q in tool.list output: %s", ToolSendReply, string(listRaw))
 	}
 
-	// 2. tool.invoke with downgraded public channel principal is hard-rejected.
+	// 2. tool.invoke with downgraded public channel principal (including DerivePublicChannelPrincipal) is hard-rejected.
 	req := SendReplyRequest{
 		ThreadID:     "thr_pub",
 		ToEmails:     []string{"buyer@acme.com"},
@@ -666,10 +720,11 @@ func TestWireToolListInvokeAndActionExecuteAndPublicChannelGuard(t *testing.T) {
 	verifier.approve("apv_pub", req.ApprovedPayloadHash)
 
 	argsJSON, _ := json.Marshal(req)
+	derivedPub := extsdk.DerivePublicChannelPrincipal(extsdk.Principal{UserID: "usr_admin", OrgID: "org_01", Role: "admin"}, "sp1", nil)
 	pubInv, _ := json.Marshal(extsdk.ToolInvocation{
 		ToolName:  ToolSendReply,
 		Arguments: argsJSON,
-		Principal: extsdk.Principal{UserID: "space:sp1", Role: "channel_public"},
+		Principal: derivedPub,
 	})
 	resRaw, rpcErr := p.Dispatch(context.Background(), wireclient.MethodToolInvoke, pubInv)
 	if rpcErr != nil {

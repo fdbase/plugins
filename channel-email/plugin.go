@@ -13,6 +13,7 @@ import (
 	"html"
 	"net"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"slices"
 	"strconv"
@@ -640,6 +641,9 @@ func (p *Plugin) Send(ctx context.Context, params OutboundParams) (*OutboundResu
 		from, err := sanitizeHeaderValue(firstNonEmpty(p.cfg.FromAddress, p.cfg.Username))
 		if err != nil {
 			return nil, fmt.Errorf("channel-email: invalid from_address: %w", err)
+		}
+		if parsedFrom, parseErr := mail.ParseAddress(from); parseErr == nil {
+			from = parsedFrom.Address
 		}
 		toAddrs, ccAddrs, err := p.validateRecipients([]string{to}, params.Cc, nil, true)
 		if err != nil {
