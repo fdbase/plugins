@@ -359,6 +359,19 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 
 	// Route dispatch.
 	switch {
+	// --- Mobile Native L1 Tone IR Endpoints ---
+	case len(segs) == 2 && segs[0] == "mobile" && segs[1] == "summary":
+		if method != http.MethodGet {
+			return wireclient.JSONResponse(http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}), nil
+		}
+		return p.handleMobileSummary(ctx, principal, q), nil
+
+	case len(segs) == 2 && segs[0] == "mobile" && segs[1] == "milestones":
+		if method != http.MethodGet {
+			return wireclient.JSONResponse(http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}), nil
+		}
+		return p.handleMobileMilestones(ctx, principal, q), nil
+
 	// --- Boards ---
 	case len(segs) == 1 && segs[0] == "boards":
 		if method == http.MethodGet {
@@ -1556,6 +1569,8 @@ func buildPMOpenAPISpec() map[string]any {
 		},
 		"paths": map[string]any{
 			"/api/v1/ext/routes/ext-pm/boards":                   map[string]any{"get": map[string]any{"summary": "List boards"}, "post": map[string]any{"summary": "Create board"}},
+			"/api/v1/ext/routes/ext-pm/mobile/summary":           map[string]any{"get": map[string]any{"summary": "Mobile L1 Tone IR project & work item summary"}},
+			"/api/v1/ext/routes/ext-pm/mobile/milestones":        map[string]any{"get": map[string]any{"summary": "Mobile L1 Tone IR milestones timeline"}},
 			"/api/v1/ext/routes/ext-pm/items":                    map[string]any{"get": map[string]any{"summary": "List work items"}, "post": map[string]any{"summary": "Create work item"}},
 			"/api/v1/ext/routes/ext-pm/my-work":                  map[string]any{"get": map[string]any{"summary": "My Work focus, intake, and approvals"}},
 			"/api/v1/ext/routes/ext-pm/portfolio":                map[string]any{"get": map[string]any{"summary": "Organization portfolio health"}},

@@ -114,7 +114,9 @@
         "nav_key": "ext-pm",
         "route_slugs": [
           "ext-pm"
-        ]
+        ],
+        "mobile_fallback": "summary_card",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-pm/mobile/summary"
       }
     },
     {
@@ -144,6 +146,7 @@
           "desktop"
         ],
         "mobile_fallback": "summary_card",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-pm/mobile/summary",
         "api_base": "/api/v1/ext/routes/ext-pm",
         "static_base": "/apps/ext-pm"
       }
@@ -170,6 +173,7 @@
           "web",
           "desktop"
         ],
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-pm/mobile/milestones",
         "ontology_uri": "ontology://pm/pm_milestone",
         "action_uri": "action://pm/reschedule_work_item_cycle"
       }
@@ -190,12 +194,14 @@
         "space:read"
       ],
       "props": {
+        "render_tier": "l2_iframe",
         "render_mode": "iframe",
         "platforms": [
           "web",
           "desktop"
         ],
-        "mobile_fallback": "summary_card"
+        "mobile_fallback": "summary_card",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-pm/mobile/summary"
       }
     }
   ]
