@@ -1,0 +1,142 @@
+{
+  "schemaVersion": "fdbase.ext/v2",
+  "id": "fdbase.ext-ceo-cockpit",
+  "slug": "ext-ceo-cockpit",
+  "version": "0.9.0",
+  "name": {
+    "en": "Executive Profit Cockpit",
+    "zh-CN": "老板真实毛利驾驶舱"
+  },
+  "description": {
+    "en": "Exact integer-cent true profit breakdown, overdue receivables aging, stagnant inventory and delayed delivery scanning, low-margin and credit-overrun risk alerts, and a 60-second executive morning brief.",
+    "zh-CN": "帮老板算清每一单、每个客户、每个产品和每位业务员的真实到手毛利，自动盯紧超期应收账款、呆滞库存、延期交付与亏本或超额放行单，每天一键生成 60 秒老板经营晨报与可视化经营看板。"
+  },
+  "license": "Apache-2.0",
+  "runtime": {
+    "tier": "sidecar",
+    "transport": "reverse_ws",
+    "endpoint": "ws://127.0.0.1:8080/api/v1/ext/wire/ws",
+    "healthcheck": "/healthz"
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "default_currency": {
+        "type": "string",
+        "default": "CNY",
+        "title": "默认结算币种",
+        "description": "报表展示和金额格式化使用的默认币种代码，例如 CNY、USD、EUR。"
+      },
+      "low_margin_threshold_bps": {
+        "type": "integer",
+        "default": 1500,
+        "minimum": 0,
+        "maximum": 10000,
+        "title": "低毛利警戒线（万分比）",
+        "description": "真实毛利率低于此阈值时自动黄灯预警。例如 1500 代表 15.00%。"
+      },
+      "stagnant_days_threshold": {
+        "type": "integer",
+        "default": 90,
+        "minimum": 7,
+        "maximum": 1095,
+        "title": "呆滞库存判定天数",
+        "description": "物料或商品连续多少天未出库动销即判定为呆滞库存，默认 90 天。"
+      },
+      "high_risk_overdue_days": {
+        "type": "integer",
+        "default": 60,
+        "minimum": 1,
+        "maximum": 365,
+        "title": "高危逾期天数警戒线",
+        "description": "应收账款超过该逾期天数即计入高危逾期金额与重点催收名单，默认 60 天。"
+      },
+      "consecutive_loss_min_orders": {
+        "type": "integer",
+        "default": 2,
+        "minimum": 2,
+        "maximum": 20,
+        "title": "连续亏损客户触发单数",
+        "description": "同一客户连续出现多少笔亏损订单时触发连续亏损红灯告警，默认 2 单。"
+      },
+      "max_history_records": {
+        "type": "integer",
+        "default": 200,
+        "minimum": 10,
+        "maximum": 5000,
+        "title": "分析历史保留条数",
+        "description": "内存中保留的近期核算与晨报记录上限，默认 200 条。"
+      }
+    }
+  },
+  "provides": [
+    "cap.ceo.cockpit/v1",
+    "tool.cockpit.profit_breakdown",
+    "tool.cockpit.receivables_aging",
+    "tool.cockpit.stagnant_inventory",
+    "tool.cockpit.anomaly_alerts",
+    "tool.cockpit.morning_brief"
+  ],
+  "tools": [
+    {
+      "name": "cockpit.profit_breakdown",
+      "title": "真实毛利穿透核算",
+      "description": "按整数分精确扣除采购制造、海运物流、退货退款、客户返点、汇率损益与杂费，输出客户/产品/业务员/订单四维真实毛利并标红亏损单。",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "cockpit.receivables_aging",
+      "title": "逾期应收账龄分析",
+      "description": "按基准日自动划分未到期、1-30天、31-60天、61-90天、90天以上五档账龄，汇总资金占用与高危逾期客户 Top 榜。",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "cockpit.stagnant_inventory",
+      "title": "呆滞库存与延期交付扫描",
+      "description": "识别超过阈值天数未动销的呆滞料资金占用，并扫描已超交期和临期高风险订单清单。",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "cockpit.anomaly_alerts",
+      "title": "低毛利与反常放行风控告警",
+      "description": "自动识别亏损单、跌破毛利警戒线单、连续亏损客户及超信用额度仍发货等异常单据，附具体订单号与证据线索。",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    },
+    {
+      "name": "cockpit.morning_brief",
+      "title": "老板 60 秒晨报与经营看板",
+      "description": "综合毛利、应收、库存、交付与风控数据，一键输出大白话 60 秒老板晨报摘要及可直接展示的指标卡、图表和明细表数据。",
+      "risk_level": "L0",
+      "read_only": true,
+      "required_scopes": [
+        "space:read"
+      ]
+    }
+  ],
+  "declaredScopes": [
+    "space:read"
+  ],
+  "permissions": {
+    "requiredRole": "viewer",
+    "scopes": [
+      "space:read"
+    ],
+    "egressDomains": []
+  }
+}
