@@ -73,4 +73,4 @@ bash scripts/package-tier2.sh --plugins all --targets linux/amd64,linux/arm64,da
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE).
+Apache License 2.0 — Copyright © 2026 **Ningbo Xinghe Chuangzhi Technology Co., Ltd. (宁波星核创智科技有限公司)**. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Official plugins remain pure Apache-2.0 so ecosystem extensions can be freely reused and built upon.
