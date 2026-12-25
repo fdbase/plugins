@@ -15,6 +15,7 @@ import (
 	"mime/multipart"
 	"mime/quotedprintable"
 	"net/mail"
+	"net/textproto"
 	"os"
 	"regexp"
 	"sort"
@@ -163,7 +164,14 @@ func (p *StreamingParser) ParseStream(ctx context.Context, rawStream io.Reader, 
 	}
 	defer r.Close()
 
-	parseErr := p.parseRFC5322(ctx, r, opts, res, 0)
+	var unwrappedSpool *spooledStream
+	defer func() {
+		if unwrappedSpool != nil {
+			unwrappedSpool.Close()
+		}
+	}()
+
+	parseErr := p.parseRFC5322(ctx, r, opts, res, 0, &unwrappedSpool)
 	if parseErr != nil {
 		// Never drop an email due to corrupt MIME boundary: preserve raw .eml and mark partial!
 		res.Message.ParseStatus = "partial"
@@ -198,11 +206,17 @@ func (p *StreamingParser) ParseStream(ctx context.Context, rawStream io.Reader, 
 	}
 
 	// Decide whether to retain compressed full .eml in CAS per WORMPolicy (Decision 2A: adaptive_dkim).
+	// CRITICAL (Blocker-B1): for Exchange X-MS-Journal-Report wrappers, archive ONLY the unwrapped
+	// inner message/rfc822 spool — NEVER the outer journal report containing plaintext BCC!
+	archiveSpool := sp
+	if unwrappedSpool != nil {
+		archiveSpool = unwrappedSpool
+	}
 	retainFullEML := p.cfg.WORMPolicy == "full_worm" ||
 		(p.cfg.WORMPolicy == "adaptive_dkim" && (res.HasCompleteDKIM || strings.EqualFold(opts.SourceFolderRole, "journal") || res.Message.ParseStatus != "ok"))
 
 	if p.cas != nil && retainFullEML {
-		if err := p.archiveRawEML(ctx, sp, opts, res); err != nil {
+		if err := p.archiveRawEML(ctx, archiveSpool, opts, res); err != nil {
 			return nil, fmt.Errorf("mime: archive raw eml: %w", err)
 		}
 	}
@@ -218,7 +232,7 @@ func (p *StreamingParser) ParseStream(ctx context.Context, rawStream io.Reader, 
 	}
 	res.Message.AttachmentCount = realAttCount
 	res.Message.HasAttachments = realAttCount > 0
-	res.Message.RawSizeBytes = sp.size
+	res.Message.RawSizeBytes = archiveSpool.size
 	if res.Message.Snippet == "" {
 		res.Message.Snippet = makeSnippet(res.Message.CleanBodyText, 280)
 	}
@@ -264,7 +278,7 @@ func (p *StreamingParser) archiveRawEML(ctx context.Context, sp *spooledStream, 
 	return nil
 }
 
-func (p *StreamingParser) parseRFC5322(ctx context.Context, r io.Reader, opts ParseOptions, res *ParsedResult, depth int) error {
+func (p *StreamingParser) parseRFC5322(ctx context.Context, r io.Reader, opts ParseOptions, res *ParsedResult, depth int, unwrappedSpool **spooledStream) error {
 	if depth > p.cfg.MaxNestingDepth {
 		return errors.New("mime: nesting depth limit exceeded")
 	}
@@ -277,7 +291,7 @@ func (p *StreamingParser) parseRFC5322(ctx context.Context, r io.Reader, opts Pa
 	// Detect Exchange Envelope Journaling wrapper (X-MS-Journal-Report; value is commonly empty).
 	if depth == 0 {
 		if _, isJournal := msg.Header["X-Ms-Journal-Report"]; isJournal {
-			if unwrapped, unwrapErr := p.unwrapJournalReport(ctx, msg, opts, res); unwrapErr == nil && unwrapped {
+			if unwrapped, unwrapErr := p.unwrapJournalReport(ctx, msg, opts, res, unwrappedSpool); unwrapErr == nil && unwrapped {
 				return nil
 			}
 		}
@@ -298,17 +312,25 @@ func (p *StreamingParser) parseRFC5322(ctx context.Context, r io.Reader, opts Pa
 			res.Message.FromAddress = strings.ToLower(extractBareEmail(fromRaw))
 		}
 	}
-	res.Message.ToAddresses = parseAddressList(msg.Header.Get("To"))
-	res.Message.CcAddresses = parseAddressList(msg.Header.Get("Cc"))
+	res.Message.ToAddresses = parseAddressList(strings.Join(msg.Header[textproto.CanonicalMIMEHeaderKey("To")], ", "))
+	res.Message.CcAddresses = parseAddressList(strings.Join(msg.Header[textproto.CanonicalMIMEHeaderKey("Cc")], ", "))
 
-	// Extract BCC strictly into Isolated ExtractedBCC (NEVER placed in MailMessage or HeadersSafe!).
+	// Extract ALL BCC header occurrences strictly into isolated ExtractedBCC (NEVER in MailMessage or HeadersSafe!).
+	seenBCC := make(map[string]bool)
 	for _, bccHeader := range []string{"Bcc", "X-Bcc", "Resent-Bcc", "X-MS-Exchange-Organization-BCC"} {
-		for _, addr := range parseAddressEntries(msg.Header.Get(bccHeader)) {
-			res.ExtractedBCC = append(res.ExtractedBCC, storage.MailBCCSecret{
-				OrgID:          opts.OrgID,
-				BCCAddress:     strings.ToLower(strings.TrimSpace(addr.Address)),
-				BCCDisplayName: DecodeHeader(addr.Name),
-			})
+		for _, rawVal := range msg.Header[textproto.CanonicalMIMEHeaderKey(bccHeader)] {
+			for _, addr := range parseAddressEntries(rawVal) {
+				normAddr := strings.ToLower(strings.TrimSpace(addr.Address))
+				if normAddr == "" || seenBCC[normAddr] {
+					continue
+				}
+				seenBCC[normAddr] = true
+				res.ExtractedBCC = append(res.ExtractedBCC, storage.MailBCCSecret{
+					OrgID:          opts.OrgID,
+					BCCAddress:     normAddr,
+					BCCDisplayName: DecodeHeader(addr.Name),
+				})
+			}
 		}
 	}
 
@@ -367,7 +389,7 @@ func (p *StreamingParser) parseRFC5322(ctx context.Context, r io.Reader, opts Pa
 	return p.walkPart(ctx, ct, msg.Header.Get("Content-Transfer-Encoding"), msg.Header.Get("Content-Disposition"), msg.Header.Get("Content-ID"), msg.Body, opts, res, depth, &partCounter)
 }
 
-func (p *StreamingParser) unwrapJournalReport(ctx context.Context, msg *mail.Message, opts ParseOptions, res *ParsedResult) (bool, error) {
+func (p *StreamingParser) unwrapJournalReport(ctx context.Context, msg *mail.Message, opts ParseOptions, res *ParsedResult, unwrappedSpool **spooledStream) (bool, error) {
 	mediaType, params, err := stdmime.ParseMediaType(msg.Header.Get("Content-Type"))
 	if err != nil || !strings.HasPrefix(mediaType, "multipart/") || params["boundary"] == "" {
 		return false, err
@@ -392,13 +414,31 @@ func (p *StreamingParser) unwrapJournalReport(ctx context.Context, msg *mail.Mes
 			continue
 		}
 		if pMedia == "message/rfc822" {
+			// Spool the pure inner message/rfc822 separately so WORM archival stores ONLY the inner
+			// message (never the outer X-MS-Journal-Report plaintext BCC wrapper!).
+			innerSpool, spErr := spoolStream(part, p.cfg.SpillThreshold, p.cfg.MaxMessageBytes, p.cfg.TempDir)
+			_ = part.Close()
+			if spErr != nil {
+				return false, spErr
+			}
+			innerReader, rErr := innerSpool.Reader()
+			if rErr != nil {
+				innerSpool.Close()
+				return false, rErr
+			}
 			innerOpts := opts
 			innerOpts.SourceFolderRole = "journal"
 			innerOpts.EnvelopeRecipients = append(append([]string(nil), opts.EnvelopeRecipients...), journalRecips...)
-			err = p.parseRFC5322(ctx, part, innerOpts, res, 1)
-			_ = part.Close()
+			err = p.parseRFC5322(ctx, innerReader, innerOpts, res, 1, nil)
+			_ = innerReader.Close()
 			if err != nil {
+				innerSpool.Close()
 				return false, err
+			}
+			if unwrappedSpool != nil {
+				*unwrappedSpool = innerSpool
+			} else {
+				innerSpool.Close()
 			}
 			mergeEnvelopeBCC(res, journalRecips)
 			unwrapped = true

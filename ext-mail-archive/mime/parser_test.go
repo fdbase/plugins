@@ -2,9 +2,11 @@ package mime
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -152,6 +154,27 @@ func TestStreamingParseCASDedupInlineCIDAndExchangeJournal(t *testing.T) {
 	if parsed.Message.RawEMLSHA256 == "" {
 		t.Fatalf("expected compressed WORM .eml archived in CAS")
 	}
+	// CRITICAL (Blocker-B1): verify archived raw_eml in CAS is strictly the pure inner message/rfc822,
+	// containing ZERO outer X-MS-Journal-Report text and ZERO plaintext BCC addresses!
+	rc, _, err := casStore.Get(ctx, orgID, parsed.Message.RawEMLSHA256, "")
+	if err != nil {
+		t.Fatalf("read archived raw_eml from CAS: %v", err)
+	}
+	gzr, err := gzip.NewReader(rc)
+	if err != nil {
+		_ = rc.Close()
+		t.Fatalf("gunzip raw_eml: %v", err)
+	}
+	rawArchivedBytes, _ := io.ReadAll(gzr)
+	_ = gzr.Close()
+	_ = rc.Close()
+	rawArchivedStr := string(rawArchivedBytes)
+	if strings.Contains(rawArchivedStr, "X-MS-Journal-Report") || strings.Contains(rawArchivedStr, "secret-boss@corp.com") {
+		t.Fatalf("CRITICAL: outer Journal report or plaintext BCC leaked into archived raw_eml!")
+	}
+	if !strings.Contains(rawArchivedStr, "Message-ID: <quote-88@corp.com>") {
+		t.Fatalf("archived raw_eml missing inner RFC 5322 message")
+	}
 	// Verify BCC secret was extracted from journal envelope and NOT leaked into HeadersSafe!
 	if len(parsed.ExtractedBCC) != 1 || parsed.ExtractedBCC[0].BCCAddress != "secret-boss@corp.com" {
 		t.Fatalf("expected 1 extracted BCC secret-boss@corp.com, got %+v", parsed.ExtractedBCC)
@@ -196,5 +219,31 @@ func TestSentVsInboxStableContentFPWithExternalDisclaimer(t *testing.T) {
 	}
 	if pSent.Message.CanonicalDedupKey != pInbox.Message.CanonicalDedupKey {
 		t.Fatalf("Sent and Inbox CanonicalDedupKey diverged")
+	}
+}
+
+func TestMultiLineBCCHeadersExtractAllRecipients(t *testing.T) {
+	ctx := context.Background()
+	parser := NewStreamingParser(nil, ParserConfig{WORMPolicy: "cas_stripped"})
+	raw := strings.Join([]string{
+		"From: alice@corp.com",
+		"To: bob@corp.com",
+		"Bcc: secret1@corp.com",
+		"Bcc: secret2@corp.com, secret3@corp.com",
+		"Subject: Multi BCC",
+		"Date: Fri, 25 Dec 2026 09:00:00 +0000",
+		"Message-ID: <multi-bcc@corp.com>",
+		"",
+		"Hello",
+	}, "\r\n")
+	parsed, err := parser.ParseStream(ctx, strings.NewReader(raw), ParseOptions{
+		OrgID:            "11111111-1111-1111-1111-111111111111",
+		SourceFolderRole: "sent",
+	})
+	if err != nil {
+		t.Fatalf("ParseStream: %v", err)
+	}
+	if len(parsed.ExtractedBCC) != 3 {
+		t.Fatalf("expected all 3 BCC recipients across multiple Bcc headers, got %+v", parsed.ExtractedBCC)
 	}
 }

@@ -262,6 +262,7 @@ func (s *MemStore) IngestMessage(ctx context.Context, in IngestInput) (*IngestRe
 				newGrade = EvidenceFullDKIM
 			}
 			if evidenceRank(newGrade) > evidenceRank(existingMsg.EvidenceGrade) && msg.RawEMLSHA256 != "" {
+				oldRawSHA := existingMsg.RawEMLSHA256
 				existingMsg.EvidenceGrade = newGrade
 				existingMsg.RawEMLSHA256 = msg.RawEMLSHA256
 				existingMsg.RawEMLBlobKey = msg.RawEMLBlobKey
@@ -272,6 +273,10 @@ func (s *MemStore) IngestMessage(ctx context.Context, in IngestInput) (*IngestRe
 				}
 				s.messages[existingMsg.ID] = existingMsg
 				s.trackBlobsLocked(existingMsg.OrgID, in.BlobsToTrack, now)
+				// Release old replaced sent_only WORM blob reference so GC can reclaim it after 24h cooldown (Major-B3).
+				if oldRawSHA != "" && oldRawSHA != msg.RawEMLSHA256 {
+					s.releaseBlobRefLocked(existingMsg.OrgID, oldRawSHA, now)
+				}
 				s.recordEvidenceReceiptLocked(existingMsg.OrgID, existingMsg.ID, existingMsg.RawEMLSHA256, existingMsg.RawSizeBytes, existingMsg.DKIMSPFStatus == "pass" || in.HasCompleteDKIM, now)
 				res.EvidenceUpgraded = true
 			}
@@ -775,10 +780,17 @@ func (s *MemStore) AcquireBlobRef(_ context.Context, orgID, sha256Hex, blobKey, 
 func (s *MemStore) ReleaseBlobRef(_ context.Context, orgID, sha256Hex string, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.releaseBlobRefLocked(orgID, sha256Hex, now) {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *MemStore) releaseBlobRefLocked(orgID, sha256Hex string, now time.Time) bool {
 	k := orgID + "|" + sha256Hex
 	cur, ok := s.blobs[k]
 	if !ok {
-		return ErrNotFound
+		return false
 	}
 	if cur.RefCount > 0 {
 		cur.RefCount--
@@ -789,7 +801,7 @@ func (s *MemStore) ReleaseBlobRef(_ context.Context, orgID, sha256Hex string, no
 	}
 	cur.UpdatedAt = now.UTC()
 	s.blobs[k] = cur
-	return nil
+	return true
 }
 
 func (s *MemStore) SetBlobLegalHold(_ context.Context, orgID, sha256Hex string, delta int) error {

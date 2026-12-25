@@ -219,12 +219,16 @@ func TestSentFirstThenInboxFullDKIMUpgrade(t *testing.T) {
 		},
 		SourceFolderRole: "sent",
 		Ref:              MailMessageRef{OrgID: orgID, AccountID: "acc-alice", FolderID: "alice-sent", RemoteMsgID: "10"},
+		BlobsToTrack: []MailBlobLedger{
+			{BlobSHA256: sentSHA, BlobKey: "blobs/" + orgID + "/ext/ext-mail-archive/aa/" + sentSHA, BlobKind: "raw_eml", SizeBytes: 1024},
+		},
 	})
 	if err != nil {
 		t.Fatalf("sent ingest: %v", err)
 	}
 
-	// 2. Inbox arrives later carrying full DKIM + Received chain -> MUST upgrade WORM evidence!
+	// 2. Inbox arrives later carrying full DKIM + Received chain -> MUST upgrade WORM evidence
+	// AND release old sent_only blob ref_count so it enters 24h GC cooldown without leaking!
 	res2, err := st.IngestMessage(ctx, IngestInput{
 		Message: MailMessage{
 			OrgID:             orgID,
@@ -244,6 +248,9 @@ func TestSentFirstThenInboxFullDKIMUpgrade(t *testing.T) {
 		SourceFolderRole: "inbox",
 		HasCompleteDKIM:  true,
 		Ref:              MailMessageRef{OrgID: orgID, AccountID: "acc-bob", FolderID: "bob-in", RemoteMsgID: "20"},
+		BlobsToTrack: []MailBlobLedger{
+			{BlobSHA256: dkimSHA, BlobKey: "blobs/" + orgID + "/ext/ext-mail-archive/bb/" + dkimSHA, BlobKind: "raw_eml", SizeBytes: 2048},
+		},
 	})
 	if err != nil {
 		t.Fatalf("inbox ingest: %v", err)
@@ -254,6 +261,14 @@ func TestSentFirstThenInboxFullDKIMUpgrade(t *testing.T) {
 	msg, _ := st.GetMessage(ctx, orgID, res1.MessageID)
 	if msg.EvidenceGrade != EvidenceFullDKIM || msg.RawEMLSHA256 != dkimSHA || msg.DKIMSPFStatus != "pass" {
 		t.Fatalf("evidence was not upgraded properly: grade=%s sha=%s dkim=%s", msg.EvidenceGrade, msg.RawEMLSHA256, msg.DKIMSPFStatus)
+	}
+	oldLed, err := st.GetBlobLedger(ctx, orgID, sentSHA)
+	if err != nil || oldLed.RefCount != 0 || oldLed.ZeroRefSince == nil {
+		t.Fatalf("replaced sent_only blob must drop to ref_count=0 with zero_ref_since: %+v err=%v", oldLed, err)
+	}
+	newLed, err := st.GetBlobLedger(ctx, orgID, dkimSHA)
+	if err != nil || newLed.RefCount != 1 {
+		t.Fatalf("upgraded full_dkim blob ref_count mismatch: %+v err=%v", newLed, err)
 	}
 	rec, err := st.GetEvidenceReceipt(ctx, orgID, res1.MessageID)
 	if err != nil || rec.RawEMLSHA256 != dkimSHA || !rec.DKIMVerified {

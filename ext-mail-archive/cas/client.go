@@ -24,6 +24,10 @@ const (
 
 	// HeaderPluginToken authenticates sidecar calls to the L2-CAS-01 data plane.
 	HeaderPluginToken = "X-FDBase-Plugin-Token"
+	// HeaderPluginSlug identifies the calling plugin for namespace prefix isolation in L2-CAS-01.
+	HeaderPluginSlug = "X-FDBase-Plugin-Slug"
+	// HeaderBlobContentType carries the original MIME type when GET locks Content-Type to application/octet-stream.
+	HeaderBlobContentType = "X-Blob-Content-Type"
 
 	// DefaultMaxObjectBytes enforces the 128 MiB single-object ceiling (ADR-0014).
 	DefaultMaxObjectBytes int64 = 128 << 20
@@ -190,6 +194,7 @@ func (c *HTTPClient) applyAuth(req *http.Request) {
 	if c.pluginToken != "" {
 		req.Header.Set(HeaderPluginToken, c.pluginToken)
 	}
+	req.Header.Set(HeaderPluginSlug, PluginSlug)
 }
 
 // Stat executes HEAD /api/v1/ext/cas/{org_id}/{sha256} for zero-byte dedup short-circuiting.
@@ -221,12 +226,16 @@ func (c *HTTPClient) Stat(ctx context.Context, orgID, sha256Hex string) (BlobMet
 		if key == "" {
 			key, _ = PluginBlobKey(org, digest)
 		}
+		ct := strings.TrimSpace(resp.Header.Get(HeaderBlobContentType))
+		if ct == "" {
+			ct = resp.Header.Get("Content-Type")
+		}
 		return BlobMeta{
 			OrgID:       org,
 			SHA256:      digest,
 			BlobKey:     key,
 			SizeBytes:   sz,
-			ContentType: resp.Header.Get("Content-Type"),
+			ContentType: ct,
 			Existed:     true,
 		}, true, nil
 	case http.StatusNotFound:
@@ -361,12 +370,16 @@ func (c *HTTPClient) Get(ctx context.Context, orgID, sha256Hex, rangeHeader stri
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusPartialContent:
 		key, _ := PluginBlobKey(org, digest)
+		ct := strings.TrimSpace(resp.Header.Get(HeaderBlobContentType))
+		if ct == "" {
+			ct = resp.Header.Get("Content-Type")
+		}
 		return resp.Body, BlobMeta{
 			OrgID:       org,
 			SHA256:      digest,
 			BlobKey:     key,
 			SizeBytes:   resp.ContentLength,
-			ContentType: resp.Header.Get("Content-Type"),
+			ContentType: ct,
 		}, nil
 	case http.StatusNotFound:
 		resp.Body.Close()

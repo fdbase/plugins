@@ -261,15 +261,22 @@ func TestIMAPDriverStreamingPeekNetEaseIDAndUIDValidityReconcile(t *testing.T) {
 	}
 }
 
-func TestOfflineImportMBOXRDAndZeroGPLPSTGuard(t *testing.T) {
+func TestOfflineImportMBOXRDConsecutiveCRLFAndSandboxAndZeroGPLPSTGuard(t *testing.T) {
 	dir := t.TempDir()
+	outsideDir := t.TempDir()
+	secretFile := filepath.Join(outsideDir, "secret.eml")
+	_ = os.WriteFile(secretFile, []byte("From: ceo@corp.com\r\nSubject: Secret\r\n\r\nTop secret"), 0o600)
+
 	mboxPath := filepath.Join(dir, "legacy.mbox")
+	// Include CRLF endings AND consecutive blank lines to prove DKIM body bytes are never mutated!
 	mboxContent := strings.Join([]string{
 		"From alice@corp.com Fri Dec 25 08:00:00 2026",
 		"From: alice@corp.com",
 		"Subject: First MBOX mail",
 		"",
 		"Line 1",
+		"",
+		"",
 		">From escaped line in MBOXRD",
 		"",
 		"From bob@corp.com Fri Dec 25 09:00:00 2026",
@@ -277,12 +284,16 @@ func TestOfflineImportMBOXRDAndZeroGPLPSTGuard(t *testing.T) {
 		"Subject: Second MBOX mail",
 		"",
 		"Body 2",
-	}, "\n")
+	}, "\r\n")
 	if err := os.WriteFile(mboxPath, []byte(mboxContent), 0o600); err != nil {
 		t.Fatalf("write mbox: %v", err)
 	}
 
-	drv := NewOfflineImportDriver()
+	drv := NewOfflineImportDriver(OfflineOptions{
+		AllowedImportRoot:    dir,
+		MaxMessageBytes:      1 << 20,
+		MaxTotalArchiveBytes: 2 << 20,
+	})
 	var bodies []string
 	res, err := drv.SyncWindow(context.Background(), SyncWindowRequest{
 		Account: storage.MailAccount{Config: map[string]any{"import_path": mboxPath}},
@@ -297,8 +308,21 @@ func TestOfflineImportMBOXRDAndZeroGPLPSTGuard(t *testing.T) {
 	if err != nil || res.FetchedCount != 2 || len(bodies) != 2 {
 		t.Fatalf("MBOX import failed: res=%+v bodies=%d err=%v", res, len(bodies), err)
 	}
-	if !strings.Contains(bodies[0], "\nFrom escaped line in MBOXRD") {
-		t.Fatalf("MBOXRD >From unescaping failed: %q", bodies[0])
+	// Verify CRLF + consecutive blank lines + MBOXRD unescaping preserved identically!
+	if !strings.Contains(bodies[0], "Line 1\r\n\r\n\r\nFrom escaped line in MBOXRD") {
+		t.Fatalf("MBOXRD CRLF / consecutive blank lines corrupted: %q", bodies[0])
+	}
+
+	// Verify path escape outside AllowedImportRoot is rejected (Blocker-B3).
+	if _, err := drv.Probe(context.Background(), storage.MailAccount{Config: map[string]any{"import_path": secretFile}}, nil); !errors.Is(err, ErrUnsafeImportPath) {
+		t.Fatalf("expected ErrUnsafeImportPath for outside file, got %v", err)
+	}
+	// Verify symlink pointing outside AllowedImportRoot is rejected (Blocker-B3).
+	symPath := filepath.Join(dir, "evil.eml")
+	if err := os.Symlink(secretFile, symPath); err == nil {
+		if _, err := drv.Probe(context.Background(), storage.MailAccount{Config: map[string]any{"import_path": symPath}}, nil); !errors.Is(err, ErrUnsafeImportPath) {
+			t.Fatalf("expected ErrUnsafeImportPath for symlink escape, got %v", err)
+		}
 	}
 
 	// Verify .pst files hit zero-GPL out-of-process guard (Decision 4A).

@@ -39,6 +39,10 @@ func TestHTTPClientL2CAS01LifecycleAndSecurity(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		if r.Header.Get(HeaderPluginSlug) != PluginSlug {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		trimmed := strings.TrimPrefix(r.URL.Path, "/api/v1/ext/cas/")
 		org, digest, ok := strings.Cut(trimmed, "/")
 		if !ok || org != validOrg {
@@ -86,6 +90,8 @@ func TestHTTPClientL2CAS01LifecycleAndSecurity(t *testing.T) {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set(HeaderBlobContentType, "application/pdf")
 			if r.Header.Get("Range") == "bytes=0-3" && len(data) >= 4 {
 				w.WriteHeader(http.StatusPartialContent)
 				_, _ = w.Write(data[:4])
@@ -149,10 +155,13 @@ func TestHTTPClientL2CAS01LifecycleAndSecurity(t *testing.T) {
 		t.Fatalf("expected ErrObjectTooLarge, got %v", err)
 	}
 
-	// 7. Range GET & DELETE.
-	rc, _, err := client.Get(ctx, validOrg, digest, "bytes=0-3")
+	// 7. Range GET (reads X-Blob-Content-Type despite locked octet-stream) & DELETE.
+	rc, getMeta, err := client.Get(ctx, validOrg, digest, "bytes=0-3")
 	if err != nil {
 		t.Fatalf("Range GET: %v", err)
+	}
+	if getMeta.ContentType != "application/pdf" {
+		t.Fatalf("expected X-Blob-Content-Type application/pdf, got %q", getMeta.ContentType)
 	}
 	gotRange, _ := io.ReadAll(rc)
 	_ = rc.Close()

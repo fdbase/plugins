@@ -160,7 +160,7 @@ actionTypes:
     riskLevel: L2
     parameters:
       - { name: thread, type: object_ref, objectType: email_thread, required: true }
-      - { name: to_address, type: text, required: true }
+      - { name: to_emails, type: json, required: true }
       - { name: subject, type: text, required: true }
       - { name: body_markdown, type: text, required: true }
       - { name: in_reply_to, type: text, required: true }
@@ -174,6 +174,6 @@ actionTypes:
         type: ext.channel-email.message.sent
         payload:
           thread_id: "${params.thread}"
-          to_address: "${params.to_address}"
+          to_emails: "${params.to_emails}"
           subject: "${params.subject}"
           in_reply_to: "${params.in_reply_to}"

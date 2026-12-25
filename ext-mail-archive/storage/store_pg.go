@@ -153,7 +153,9 @@ RETURNING b.org_id::text, b.blob_sha256, b.blob_key, b.blob_kind, b.size_bytes,
           b.created_at, b.updated_at
 `
 
-// AcquireBlobRef atomically increments ref_count and signals needForcePut=true if a concurrent GC had marked it 'deleting'.
+// AcquireBlobRef atomically increments ref_count using concurrency-safe INSERT ... ON CONFLICT DO NOTHING
+// before locking an existing row, preventing 23505 unique_violation under concurrent workers and signaling
+// needForcePut=true if a concurrent GC had marked the row 'deleting'.
 func (s *PGStore) AcquireBlobRef(ctx context.Context, orgID, sha256Hex, blobKey, blobKind string, sizeBytes int64) (bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -161,32 +163,32 @@ func (s *PGStore) AcquireBlobRef(ctx context.Context, orgID, sha256Hex, blobKey,
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var prevState string
-	err = tx.QueryRow(ctx, `
-		SELECT gc_state FROM mail_blob_ledger
-		WHERE org_id = $1::uuid AND blob_sha256 = $2
-		FOR UPDATE
-	`, orgID, sha256Hex).Scan(&prevState)
-	if errors.Is(err, pgx.ErrNoRows) {
-		_, err = tx.Exec(ctx, `
-			INSERT INTO mail_blob_ledger (org_id, blob_sha256, blob_key, blob_kind, size_bytes, ref_count, gc_state)
-			VALUES ($1::uuid, $2, $3, $4, $5, 1, 'active')
-		`, orgID, sha256Hex, blobKey, blobKind, sizeBytes)
-		if err != nil {
-			return false, err
-		}
-		return false, tx.Commit(ctx)
-	}
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO mail_blob_ledger (org_id, blob_sha256, blob_key, blob_kind, size_bytes, ref_count, gc_state)
+		VALUES ($1::uuid, $2, $3, $4, $5, 1, 'active')
+		ON CONFLICT (org_id, blob_sha256) DO NOTHING
+	`, orgID, sha256Hex, blobKey, blobKind, sizeBytes)
 	if err != nil {
 		return false, err
 	}
+	if tag.RowsAffected() == 1 {
+		return false, tx.Commit(ctx)
+	}
 
-	_, err = tx.Exec(ctx, `
+	var prevState string
+	if err := tx.QueryRow(ctx, `
+		SELECT gc_state FROM mail_blob_ledger
+		WHERE org_id = $1::uuid AND blob_sha256 = $2
+		FOR UPDATE
+	`, orgID, sha256Hex).Scan(&prevState); err != nil {
+		return false, err
+	}
+
+	if _, err := tx.Exec(ctx, `
 		UPDATE mail_blob_ledger
 		SET ref_count = ref_count + 1, gc_state = 'active', zero_ref_since = NULL, updated_at = now()
 		WHERE org_id = $1::uuid AND blob_sha256 = $2
-	`, orgID, sha256Hex)
-	if err != nil {
+	`, orgID, sha256Hex); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
