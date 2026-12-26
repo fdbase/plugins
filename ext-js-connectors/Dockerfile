@@ -14,12 +14,18 @@ LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
       org.opencontainers.image.title="fdbase-js-connectors" \
       org.opencontainers.image.description="FDBase Tier D Node 22 runtime for MIT Activepieces pieces and clean-room MIT community connector shim (UID 10002, Debian glibc)"
 
-# Ensure CA certificates are present and activate pnpm via corepack cleanly.
+# Ensure CA certificates are present and activate pnpm in a shared read-only COREPACK_HOME
+# accessible to non-root UID 10002 (prevents runtime network fetches and EACCES on --read-only).
+ENV COREPACK_HOME=/usr/local/share/corepack \
+    COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
+    mkdir -p "${COREPACK_HOME}" && \
     corepack enable && \
-    corepack prepare pnpm@10.6.5 --activate
+    corepack prepare pnpm@10.6.5 --activate && \
+    chmod -R a+rX "${COREPACK_HOME}"
 
 # Create non-root UID/GID 10002 user (fdbase-agent) and runtime/offline cache paths.
 RUN groupadd --gid 10002 fdbase-agent && \

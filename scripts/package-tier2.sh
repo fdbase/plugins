@@ -338,6 +338,10 @@ EOF
         echo "ERROR: 'ext-dify-runtime' is a Tier D container runtime (Python 3.12 + uv); build its OCI image via ext-dify-runtime/Dockerfile instead of Tier 2 .fdbpkg" >&2
         exit 2
         ;;
+      ext-js-connectors)
+        echo "ERROR: 'ext-js-connectors' is a Tier D container runtime (Node 22 + pnpm); build its OCI image via ext-js-connectors/Dockerfile instead of Tier 2 .fdbpkg" >&2
+        exit 2
+        ;;
       *)
         echo "ERROR: unsupported plugin slug '${slug}'" >&2
         exit 2

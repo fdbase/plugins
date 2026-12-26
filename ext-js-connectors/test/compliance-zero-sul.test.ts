@@ -99,6 +99,8 @@ test("Tier D Dockerfile compliance: Debian glibc node:22-slim, UID/GID 10002 fdb
   assert.equal(/alpine/i.test(dockerfile.split("\n").filter((l) => !l.trim().startsWith("#")).join("\n")), false);
   assert.match(dockerfile, /groupadd\s+--gid\s+10002\s+fdbase-agent/);
   assert.match(dockerfile, /useradd\s+--uid\s+10002\s+--gid\s+10002/);
+  assert.match(dockerfile, /COREPACK_HOME=\/usr\/local\/share\/corepack/);
+  assert.match(dockerfile, /chmod -R a\+rX "\$\{COREPACK_HOME\}"/);
   assert.match(dockerfile, /\/var\/lib\/fdbase-js-connectors/);
   assert.match(dockerfile, /\/var\/cache\/fdbase-js-connectors/);
   assert.match(dockerfile, /^USER\s+10002:10002$/m);
