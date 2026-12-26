@@ -15,6 +15,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 //go:embed fdbase-extension.json
@@ -46,7 +47,8 @@ type Config struct {
 	Dialer            func(ctx context.Context) (wireclient.Transport, error)
 }
 
-// Plugin serves the 5 Executive Profit Cockpit tools, REST API, and embedded Tone UI SPA over FDBase ext/wire v2.
+// Plugin serves the 5 Executive Profit Cockpit tools, REST API, mobile Tone IR summary,
+// ontology provider hooks, and embedded Tone UI SPA over FDBase ext/wire v2.
 type Plugin struct {
 	cfg      Config
 	manifest *extsdk.ManifestV2
@@ -56,7 +58,8 @@ type Plugin struct {
 }
 
 // NewPlugin validates the embedded ManifestV2 and builds the ext-ceo-cockpit L2 plugin.
-// When Store is nil and DatabaseURL is empty, it falls back automatically to an in-memory store.
+// When Store is nil and DatabaseURL is empty, it uses an in-memory store (startup fail-closed
+// enforcement is handled in main.go via appstorekit.RegisterDBFlags).
 func NewPlugin(cfg Config) (*Plugin, error) {
 	m, err := extsdk.ParseManifestV2(embeddedManifest)
 	if err != nil {
@@ -137,12 +140,16 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			"cap.ceo.cockpit/v1",
+			"cap.wire.ontology_provider/v1",
 			"http.assets",
 			wireclient.MethodPluginHealth,
 			wireclient.MethodRPCCancel,
 			wireclient.MethodHTTPInvoke,
 			wireclient.MethodToolList,
 			wireclient.MethodToolInvoke,
+			wireclient.MethodOntologyQuery,
+			wireclient.MethodOntologyGet,
+			wireclient.MethodOntologyMutate,
 		},
 		Reconnect: cfg.Dialer == nil,
 		Dialer:    p.wrapDialer(cfg),
@@ -150,7 +157,10 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 
 	p.client.HandleHealth(p.handleHealth).
 		HandleTools(CockpitToolSpecs(cfg.Slug), p.executeTool).
-		HandleHTTP(p.handleWireHTTP)
+		HandleHTTP(p.handleWireHTTP).
+		HandleOntologyQuery(p.handleOntologyQuery).
+		HandleOntologyGet(p.handleOntologyGet).
+		HandleOntologyMutate(p.handleOntologyMutate)
 
 	return p, nil
 }
@@ -357,23 +367,52 @@ func (p *Plugin) Dispatch(ctx context.Context, method string, params json.RawMes
 	return p.client.Dispatch(ctx, method, params)
 }
 
-func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
+func resolveToolPrincipal(inv extsdk.ToolInvocation) extsdk.Principal {
+	principal := inv.Principal
+	if extsdk.IsPublicChannelVisibility(inv.ConversationVisibility) && !principal.IsPublicChannelPrincipal() {
+		principal = extsdk.DerivePublicChannelPrincipal(principal, inv.SpaceSlug, nil)
+	}
+	if principal.SpaceSlug == "" && strings.TrimSpace(inv.SpaceSlug) != "" {
+		principal.SpaceSlug = strings.TrimSpace(inv.SpaceSlug)
+	}
+	return principal
+}
+
+func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
+	principal := resolveToolPrincipal(inv)
 	switch inv.ToolName {
-	case ToolProfitBreakdown:
-		return p.handleProfitBreakdown(inv.Arguments)
-	case ToolReceivablesAging:
-		return p.handleReceivablesAging(inv.Arguments)
-	case ToolStagnantInventory:
-		return p.handleStagnantInventory(inv.Arguments)
-	case ToolAnomalyAlerts:
-		return p.handleAnomalyAlerts(inv.Arguments)
-	case ToolMorningBrief:
-		return p.handleMorningBrief(inv.Arguments)
+	case ToolProfitBreakdown, ToolReceivablesAging, ToolStagnantInventory, ToolAnomalyAlerts, ToolMorningBrief:
+		if err := appstorekit.RequireReadAccess(principal); err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
+		txCtx, scope, err := appstorekit.WithPrincipalAndTenant(ctx, principal)
+		if err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
+		// Only principals with write permission persist audit/brief records; viewers and
+		// downgraded public #channel principals execute strictly read-only calculations.
+		canPersist := appstorekit.RequireWriteAccess(principal) == nil
+		switch inv.ToolName {
+		case ToolProfitBreakdown:
+			return p.handleProfitBreakdown(txCtx, scope, canPersist, inv.Arguments)
+		case ToolReceivablesAging:
+			return p.handleReceivablesAging(txCtx, scope, canPersist, inv.Arguments)
+		case ToolStagnantInventory:
+			return p.handleStagnantInventory(txCtx, scope, canPersist, inv.Arguments)
+		case ToolAnomalyAlerts:
+			return p.handleAnomalyAlerts(txCtx, scope, canPersist, inv.Arguments)
+		case ToolMorningBrief:
+			return p.handleMorningBrief(txCtx, scope, canPersist, inv.Arguments)
+		}
 	default:
 		return nil, &wireclient.RPCError{
 			Code:    wireclient.CodeMethodNotFound,
 			Message: fmt.Sprintf("unknown cockpit tool %q", inv.ToolName),
 		}
+	}
+	return nil, &wireclient.RPCError{
+		Code:    wireclient.CodeMethodNotFound,
+		Message: fmt.Sprintf("unknown cockpit tool %q", inv.ToolName),
 	}
 }
 
@@ -383,12 +422,16 @@ func decodeStrictJSON(raw []byte, dst any) error {
 	return dec.Decode(dst)
 }
 
-func (p *Plugin) handleProfitBreakdown(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleProfitBreakdown(ctx context.Context, scope appstorekit.TenantScope, persist bool, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in ProfitBreakdownRequest
 	if err := decodeStrictJSON(rawArgs, &in); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 	}
-	res, err := AnalyzeProfitBreakdown(in, p.store.Thresholds())
+	th, err := p.store.Thresholds(ctx, scope)
+	if err != nil {
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
+	}
+	res, err := AnalyzeProfitBreakdown(in, th)
 	if err != nil {
 		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
@@ -400,17 +443,23 @@ func (p *Plugin) handleProfitBreakdown(rawArgs json.RawMessage) (*extsdk.ToolRes
 	} else if res.Summary.LowMarginOrderCount > 0 {
 		sig = "yellow"
 	}
-	p.store.RecordAnalysis(ToolProfitBreakdown, "", sig, summary)
+	if persist {
+		_, _ = p.store.RecordAnalysis(ctx, scope, ToolProfitBreakdown, "", sig, summary)
+	}
 	data, _ := json.Marshal(res)
 	return &extsdk.ToolResult{Content: summary, Data: data}, nil
 }
 
-func (p *Plugin) handleReceivablesAging(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleReceivablesAging(ctx context.Context, scope appstorekit.TenantScope, persist bool, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in ReceivablesAgingRequest
 	if err := decodeStrictJSON(rawArgs, &in); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 	}
-	res, err := AnalyzeReceivablesAging(in, p.store.Thresholds(), p.now)
+	th, err := p.store.Thresholds(ctx, scope)
+	if err != nil {
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
+	}
+	res, err := AnalyzeReceivablesAging(in, th, p.now)
 	if err != nil {
 		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
@@ -422,17 +471,23 @@ func (p *Plugin) handleReceivablesAging(rawArgs json.RawMessage) (*extsdk.ToolRe
 	} else if res.TotalOverdueCents > 0 {
 		sig = "yellow"
 	}
-	p.store.RecordAnalysis(ToolReceivablesAging, res.AsOfDate, sig, summary)
+	if persist {
+		_, _ = p.store.RecordAnalysis(ctx, scope, ToolReceivablesAging, res.AsOfDate, sig, summary)
+	}
 	data, _ := json.Marshal(res)
 	return &extsdk.ToolResult{Content: summary, Data: data}, nil
 }
 
-func (p *Plugin) handleStagnantInventory(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleStagnantInventory(ctx context.Context, scope appstorekit.TenantScope, persist bool, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in StagnantInventoryRequest
 	if err := decodeStrictJSON(rawArgs, &in); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 	}
-	res, err := AnalyzeStagnantInventory(in, p.store.Thresholds(), p.now)
+	th, err := p.store.Thresholds(ctx, scope)
+	if err != nil {
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
+	}
+	res, err := AnalyzeStagnantInventory(in, th, p.now)
 	if err != nil {
 		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
@@ -444,17 +499,23 @@ func (p *Plugin) handleStagnantInventory(rawArgs json.RawMessage) (*extsdk.ToolR
 	} else if res.InventorySummary.StagnantSKUCount > 0 || res.DeliverySummary.AtRiskCount > 0 {
 		sig = "yellow"
 	}
-	p.store.RecordAnalysis(ToolStagnantInventory, res.AsOfDate, sig, summary)
+	if persist {
+		_, _ = p.store.RecordAnalysis(ctx, scope, ToolStagnantInventory, res.AsOfDate, sig, summary)
+	}
 	data, _ := json.Marshal(res)
 	return &extsdk.ToolResult{Content: summary, Data: data}, nil
 }
 
-func (p *Plugin) handleAnomalyAlerts(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleAnomalyAlerts(ctx context.Context, scope appstorekit.TenantScope, persist bool, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in AnomalyAlertsRequest
 	if err := decodeStrictJSON(rawArgs, &in); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 	}
-	res, err := AnalyzeAnomalyAlerts(in, p.store.Thresholds(), p.now)
+	th, err := p.store.Thresholds(ctx, scope)
+	if err != nil {
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
+	}
+	res, err := AnalyzeAnomalyAlerts(in, th, p.now)
 	if err != nil {
 		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
@@ -466,27 +527,43 @@ func (p *Plugin) handleAnomalyAlerts(rawArgs json.RawMessage) (*extsdk.ToolResul
 	} else if res.Summary.HighCount > 0 || res.Summary.MediumCount > 0 {
 		sig = "yellow"
 	}
-	p.store.RecordAnalysis(ToolAnomalyAlerts, res.AsOfDate, sig, summary)
+	if persist {
+		_, _ = p.store.RecordAnalysis(ctx, scope, ToolAnomalyAlerts, res.AsOfDate, sig, summary)
+	}
 	data, _ := json.Marshal(res)
 	return &extsdk.ToolResult{Content: summary, Data: data}, nil
 }
 
-func (p *Plugin) handleMorningBrief(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleMorningBrief(ctx context.Context, scope appstorekit.TenantScope, persist bool, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in MorningBriefRequest
 	if err := decodeStrictJSON(rawArgs, &in); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 	}
-	res, err := GenerateMorningBrief(in, p.store.Thresholds(), p.now)
+	th, err := p.store.Thresholds(ctx, scope)
 	if err != nil {
 		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
-	p.store.SaveLatestBrief(res)
-	p.store.RecordAnalysis(ToolMorningBrief, res.AsOfDate, res.HealthSignal, res.Headline)
+	res, err := GenerateMorningBrief(in, th, p.now)
+	if err != nil {
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
+	}
+	if persist {
+		_ = p.store.SaveLatestBrief(ctx, scope, res)
+		_, _ = p.store.RecordAnalysis(ctx, scope, ToolMorningBrief, res.AsOfDate, res.HealthSignal, res.Headline)
+	}
 	data, _ := json.Marshal(res)
 	return &extsdk.ToolResult{Content: res.MarkdownBrief, Data: data}, nil
 }
 
-func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
+func cockpitAuthErrorResponse(err error) wireclient.HTTPInvokeResult {
+	status := http.StatusForbidden
+	if errors.Is(err, appstorekit.ErrUnauthenticated) {
+		status = http.StatusUnauthorized
+	}
+	return wireclient.JSONResponse(status, map[string]string{"error": err.Error()})
+}
+
+func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 	rawPath := strings.TrimSpace(req.Path)
 	if rawPath == "" {
@@ -526,7 +603,13 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 
 	switch {
 	case cleanPath == "/healthz" && method == http.MethodGet:
-		histCount, hasBrief := p.store.Stats()
+		histCount := 0
+		hasBrief := false
+		if scope, err := appstorekit.RequireTenant(req.Principal); err == nil {
+			if err := appstorekit.RequireReadAccess(req.Principal); err == nil {
+				histCount, hasBrief, _ = p.store.Stats(ctx, scope)
+			}
+		}
 		return wireclient.JSONResponse(http.StatusOK, map[string]any{
 			"healthy":          true,
 			"state":            "ready",
@@ -539,68 +622,129 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			"checked_at":       p.now().UTC(),
 		}), nil
 
+	case cleanPath == "/mobile/summary" && method == http.MethodGet:
+		return p.handleMobileSummary(ctx, req.Principal), nil
+
 	case cleanPath == "/config" && method == http.MethodGet:
-		return wireclient.JSONResponse(http.StatusOK, p.store.Thresholds()), nil
+		if err := appstorekit.RequireReadAccess(req.Principal); err != nil {
+			return cockpitAuthErrorResponse(err), nil
+		}
+		txCtx, scope, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
+			return cockpitAuthErrorResponse(err), nil
+		}
+		th, err := p.store.Thresholds(txCtx, scope)
+		if err != nil {
+			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"error": err.Error()}), nil
+		}
+		return wireclient.JSONResponse(http.StatusOK, th), nil
 
 	case cleanPath == "/config" && (method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch):
+		if err := appstorekit.RequireAdminAccess(req.Principal); err != nil {
+			return cockpitAuthErrorResponse(err), nil
+		}
+		txCtx, scope, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
+			return cockpitAuthErrorResponse(err), nil
+		}
 		var patch ThresholdPatch
 		if err := decodeStrictJSON(req.Body, &patch); err != nil {
 			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid config payload"}), nil
 		}
-		updated, err := p.store.UpdateThresholds(patch)
+		updated, err := p.store.UpdateThresholds(txCtx, scope, patch)
 		if err != nil {
 			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": err.Error()}), nil
 		}
 		return wireclient.JSONResponse(http.StatusOK, updated), nil
 
 	case cleanPath == "/history" && method == http.MethodGet:
+		if err := appstorekit.RequireReadAccess(req.Principal); err != nil {
+			return cockpitAuthErrorResponse(err), nil
+		}
+		txCtx, scope, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
+			return cockpitAuthErrorResponse(err), nil
+		}
 		limit := parseLimitQuery(req.Query, 50)
-		records := p.store.History(limit)
+		records, err := p.store.History(txCtx, scope, limit)
+		if err != nil {
+			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"error": err.Error()}), nil
+		}
 		return wireclient.JSONResponse(http.StatusOK, map[string]any{
 			"count":   len(records),
 			"records": records,
 		}), nil
 
 	case cleanPath == "/brief/latest" && method == http.MethodGet:
-		brief, ok := p.store.LatestBrief()
+		if err := appstorekit.RequireReadAccess(req.Principal); err != nil {
+			return cockpitAuthErrorResponse(err), nil
+		}
+		txCtx, scope, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
+			return cockpitAuthErrorResponse(err), nil
+		}
+		brief, ok, err := p.store.LatestBrief(txCtx, scope)
+		if err != nil {
+			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"error": err.Error()}), nil
+		}
 		if !ok {
 			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "no morning brief generated yet"}), nil
 		}
 		return wireclient.JSONResponse(http.StatusOK, brief), nil
 
 	case cleanPath == "/briefs" && method == http.MethodGet:
+		if err := appstorekit.RequireReadAccess(req.Principal); err != nil {
+			return cockpitAuthErrorResponse(err), nil
+		}
+		txCtx, scope, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
+			return cockpitAuthErrorResponse(err), nil
+		}
 		limit := parseLimitQuery(req.Query, 20)
-		briefs := p.store.ListBriefs(limit)
+		briefs, err := p.store.ListBriefs(txCtx, scope, limit)
+		if err != nil {
+			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"error": err.Error()}), nil
+		}
 		return wireclient.JSONResponse(http.StatusOK, map[string]any{
 			"count":  len(briefs),
 			"briefs": briefs,
 		}), nil
 
 	case strings.HasPrefix(cleanPath, "/briefs/") && method == http.MethodGet:
+		if err := appstorekit.RequireReadAccess(req.Principal); err != nil {
+			return cockpitAuthErrorResponse(err), nil
+		}
+		txCtx, scope, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
+			return cockpitAuthErrorResponse(err), nil
+		}
 		id := strings.TrimPrefix(cleanPath, "/briefs/")
 		if strings.Contains(id, "/") || strings.TrimSpace(id) == "" {
 			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "brief not found"}), nil
 		}
-		brief, ok := p.store.GetBrief(id)
+		brief, ok, err := p.store.GetBrief(txCtx, scope, id)
+		if err != nil {
+			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"error": err.Error()}), nil
+		}
 		if !ok {
 			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "brief not found"}), nil
 		}
 		return wireclient.JSONResponse(http.StatusOK, brief), nil
 
 	case cleanPath == "/profit-breakdown" && method == http.MethodPost:
-		return p.httpRunTool(p.handleProfitBreakdown, req.Body), nil
+		return p.httpRunWriteTool(ctx, req.Principal, p.handleProfitBreakdown, req.Body), nil
 
 	case cleanPath == "/receivables-aging" && method == http.MethodPost:
-		return p.httpRunTool(p.handleReceivablesAging, req.Body), nil
+		return p.httpRunWriteTool(ctx, req.Principal, p.handleReceivablesAging, req.Body), nil
 
 	case cleanPath == "/stagnant-inventory" && method == http.MethodPost:
-		return p.httpRunTool(p.handleStagnantInventory, req.Body), nil
+		return p.httpRunWriteTool(ctx, req.Principal, p.handleStagnantInventory, req.Body), nil
 
 	case cleanPath == "/anomaly-alerts" && method == http.MethodPost:
-		return p.httpRunTool(p.handleAnomalyAlerts, req.Body), nil
+		return p.httpRunWriteTool(ctx, req.Principal, p.handleAnomalyAlerts, req.Body), nil
 
 	case cleanPath == "/morning-brief" && method == http.MethodPost:
-		return p.httpRunTool(p.handleMorningBrief, req.Body), nil
+		return p.httpRunWriteTool(ctx, req.Principal, p.handleMorningBrief, req.Body), nil
 
 	default:
 		return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "route not found"}), nil
@@ -619,8 +763,20 @@ func parseLimitQuery(rawQuery string, fallback int) int {
 	return limit
 }
 
-func (p *Plugin) httpRunTool(fn func(json.RawMessage) (*extsdk.ToolResult, error), body json.RawMessage) wireclient.HTTPInvokeResult {
-	res, rpcErr := fn(body)
+func (p *Plugin) httpRunWriteTool(
+	ctx context.Context,
+	principal extsdk.Principal,
+	fn func(context.Context, appstorekit.TenantScope, bool, json.RawMessage) (*extsdk.ToolResult, error),
+	body json.RawMessage,
+) wireclient.HTTPInvokeResult {
+	if err := appstorekit.RequireWriteAccess(principal); err != nil {
+		return cockpitAuthErrorResponse(err)
+	}
+	txCtx, scope, err := appstorekit.WithPrincipalAndTenant(ctx, principal)
+	if err != nil {
+		return cockpitAuthErrorResponse(err)
+	}
+	res, rpcErr := fn(txCtx, scope, true, body)
 	if rpcErr != nil {
 		return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": rpcErr.Error()})
 	}

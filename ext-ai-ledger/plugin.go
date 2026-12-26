@@ -15,6 +15,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 //go:embed fdbase-extension.json
@@ -41,6 +42,7 @@ type Config struct {
 	SocketPath        string
 	Token             string
 	DatabaseURL       string
+	DevEphemeral      bool
 	HeartbeatInterval time.Duration
 	Settings          LedgerSettings
 	Store             LedgerStore
@@ -58,7 +60,7 @@ type Plugin struct {
 }
 
 // NewPlugin validates the embedded ManifestV2 and builds the ext-ai-ledger L2 plugin.
-// When Store is nil and DatabaseURL is empty, it falls back automatically to an in-memory store.
+// Production boot is fail-closed: Store or DatabaseURL is required unless DevEphemeral is true.
 func NewPlugin(cfg Config) (*Plugin, error) {
 	m, err := extsdk.ParseManifestV2(embeddedManifest)
 	if err != nil {
@@ -116,8 +118,10 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 				return nil, fmt.Errorf("init pg17 store: %s", scrubSecrets(pgErr.Error(), dsn, cfg.Token))
 			}
 			store = pgStore
-		} else {
+		} else if cfg.DevEphemeral {
 			store = NewMemStore(cfg.Settings, cfg.Now)
+		} else {
+			return nil, fmt.Errorf("ext-ai-ledger: %w", appstorekit.ErrDatabaseURLRequired)
 		}
 	}
 
@@ -343,20 +347,77 @@ func (p *Plugin) Dispatch(ctx context.Context, method string, params json.RawMes
 	return p.client.Dispatch(ctx, method, params)
 }
 
-func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
+func ledgerAuthErrorResponse(err error) wireclient.HTTPInvokeResult {
+	switch {
+	case errors.Is(err, appstorekit.ErrUnauthenticated):
+		return wireclient.JSONResponse(http.StatusUnauthorized, map[string]string{"error": err.Error()})
+	case errors.Is(err, appstorekit.ErrMissingTenantScope):
+		return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": err.Error()})
+	default:
+		return wireclient.JSONResponse(http.StatusForbidden, map[string]string{"error": err.Error()})
+	}
+}
+
+func ledgerToolAuthError(err error) (*extsdk.ToolResult, error) {
+	return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+}
+
+func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
 	switch inv.ToolName {
 	case ToolRecordUsage:
-		return p.handleRecordUsage(inv.Arguments)
+		if err := appstorekit.RequireWriteAccess(inv.Principal); err != nil {
+			return ledgerToolAuthError(err)
+		}
+		tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, inv.Principal)
+		if err != nil {
+			return ledgerToolAuthError(err)
+		}
+		return p.handleRecordUsage(tenantCtx, inv.Arguments)
 	case ToolSetBudget:
-		return p.handleSetBudget(inv.Arguments)
+		if err := appstorekit.RequireAdminAccess(inv.Principal); err != nil {
+			return ledgerToolAuthError(err)
+		}
+		tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, inv.Principal)
+		if err != nil {
+			return ledgerToolAuthError(err)
+		}
+		return p.handleSetBudget(tenantCtx, inv.Arguments)
 	case ToolSummary:
-		return p.handleSummary(inv.Arguments)
+		if err := appstorekit.RequireReadAccess(inv.Principal); err != nil {
+			return ledgerToolAuthError(err)
+		}
+		tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, inv.Principal)
+		if err != nil {
+			return ledgerToolAuthError(err)
+		}
+		return p.handleSummary(tenantCtx, inv.Arguments)
 	case ToolBreakdown:
-		return p.handleBreakdown(inv.Arguments)
+		if err := appstorekit.RequireReadAccess(inv.Principal); err != nil {
+			return ledgerToolAuthError(err)
+		}
+		tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, inv.Principal)
+		if err != nil {
+			return ledgerToolAuthError(err)
+		}
+		return p.handleBreakdown(tenantCtx, inv.Arguments)
 	case ToolCheckAlerts:
-		return p.handleCheckAlerts(inv.Arguments)
+		if err := appstorekit.RequireReadAccess(inv.Principal); err != nil {
+			return ledgerToolAuthError(err)
+		}
+		tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, inv.Principal)
+		if err != nil {
+			return ledgerToolAuthError(err)
+		}
+		return p.handleCheckAlerts(tenantCtx, inv.Arguments)
 	case ToolExportStatement:
-		return p.handleExportStatement(inv.Arguments)
+		if err := appstorekit.RequireReadAccess(inv.Principal); err != nil {
+			return ledgerToolAuthError(err)
+		}
+		tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, inv.Principal)
+		if err != nil {
+			return ledgerToolAuthError(err)
+		}
+		return p.handleExportStatement(tenantCtx, inv.Arguments)
 	default:
 		return nil, &wireclient.RPCError{
 			Code:    wireclient.CodeMethodNotFound,
@@ -375,25 +436,25 @@ func decodeStrictJSON(raw []byte, dst any) error {
 	return dec.Decode(dst)
 }
 
-func (p *Plugin) handleRecordUsage(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleRecordUsage(ctx context.Context, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var req RecordUsageRequest
 	if err := decodeStrictJSON(rawArgs, &req); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 	}
-	settings := p.store.Settings()
-	catalog := p.store.PricingCatalog()
+	settings := p.store.Settings(ctx)
+	catalog := p.store.PricingCatalog(ctx)
 	ev, err := PrepareUsageEvent(req, settings, catalog, p.now)
 	if err != nil {
 		return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 	}
-	stored, dedup, err := p.store.RecordUsage(ev)
+	stored, dedup, err := p.store.RecordUsage(ctx, ev)
 	if err != nil {
 		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
 
 	// Evaluate live alerts for the affected period to immediately signal throttle risk.
-	periodEvents, _ := p.store.ListUsageByPeriod(stored.PeriodMonth)
-	budgets, _ := p.store.ListBudgets()
+	periodEvents, _ := p.store.ListUsageByPeriod(ctx, stored.PeriodMonth)
+	budgets, _ := p.store.ListBudgets(ctx)
 	alerts := EvaluateAlerts(stored.PeriodMonth, periodEvents, budgets, settings)
 
 	res := RecordUsageResult{
@@ -412,16 +473,16 @@ func (p *Plugin) handleRecordUsage(rawArgs json.RawMessage) (*extsdk.ToolResult,
 	return &extsdk.ToolResult{Content: msg, Data: data}, nil
 }
 
-func (p *Plugin) handleSetBudget(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleSetBudget(ctx context.Context, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var req SetBudgetRequest
 	if err := decodeStrictJSON(rawArgs, &req); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 	}
-	policy, err := PrepareBudgetPolicy(req, p.store.Settings(), p.now)
+	policy, err := PrepareBudgetPolicy(req, p.store.Settings(ctx), p.now)
 	if err != nil {
 		return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 	}
-	saved, err := p.store.UpsertBudget(policy)
+	saved, err := p.store.UpsertBudget(ctx, policy)
 	if err != nil {
 		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
@@ -431,7 +492,7 @@ func (p *Plugin) handleSetBudget(rawArgs json.RawMessage) (*extsdk.ToolResult, e
 	return &extsdk.ToolResult{Content: msg, Data: data}, nil
 }
 
-func (p *Plugin) handleSummary(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleSummary(ctx context.Context, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var req SummaryRequest
 	if err := decodeStrictJSON(rawArgs, &req); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
@@ -440,16 +501,16 @@ func (p *Plugin) handleSummary(rawArgs json.RawMessage) (*extsdk.ToolResult, err
 	if err != nil {
 		return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 	}
-	events, err := p.store.ListUsageByPeriod(period)
+	events, err := p.store.ListUsageByPeriod(ctx, period)
 	if err != nil {
 		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
 	events = filterEventsForScope(events, req.Department, req.Project, req.Employee)
-	budgets, err := p.store.ListBudgets()
+	budgets, err := p.store.ListBudgets(ctx)
 	if err != nil {
 		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
-	res := BuildSummary(period, events, budgets, p.store.Settings(), req.HourlyRateCents)
+	res := BuildSummary(period, events, budgets, p.store.Settings(ctx), req.HourlyRateCents)
 	data, _ := json.Marshal(res)
 	msg := fmt.Sprintf("%s AI 花费总览：总花费 %s，完成 %d/%d 笔任务，节省人工 %s 小时（折算 %s，回本倍数 %s）。",
 		res.PeriodMonth, res.TotalCostDisplay, res.CompletedTasks, res.TotalTasks,
@@ -457,7 +518,7 @@ func (p *Plugin) handleSummary(rawArgs json.RawMessage) (*extsdk.ToolResult, err
 	return &extsdk.ToolResult{Content: msg, Data: data}, nil
 }
 
-func (p *Plugin) handleBreakdown(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleBreakdown(ctx context.Context, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var req BreakdownRequest
 	if err := decodeStrictJSON(rawArgs, &req); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
@@ -470,22 +531,22 @@ func (p *Plugin) handleBreakdown(rawArgs json.RawMessage) (*extsdk.ToolResult, e
 	if err != nil {
 		return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 	}
-	events, err := p.store.ListUsageByPeriod(period)
+	events, err := p.store.ListUsageByPeriod(ctx, period)
 	if err != nil {
 		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
 	events = filterEventsForScope(events, req.Department, req.Project, req.Employee)
-	budgets, err := p.store.ListBudgets()
+	budgets, err := p.store.ListBudgets(ctx)
 	if err != nil {
 		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
-	res := BuildBreakdown(period, groupBy, events, budgets, p.store.Settings(), req.HourlyRateCents, req.Limit)
+	res := BuildBreakdown(period, groupBy, events, budgets, p.store.Settings(ctx), req.HourlyRateCents, req.Limit)
 	data, _ := json.Marshal(res)
 	msg := fmt.Sprintf("%s 按%s拆解完成：共 %d 项，总花费 %s。", period, groupByLabelZH(groupBy), res.RowCount, res.TotalCostDisplay)
 	return &extsdk.ToolResult{Content: msg, Data: data}, nil
 }
 
-func (p *Plugin) handleCheckAlerts(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleCheckAlerts(ctx context.Context, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var req CheckAlertsRequest
 	if err := decodeStrictJSON(rawArgs, &req); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
@@ -494,22 +555,22 @@ func (p *Plugin) handleCheckAlerts(rawArgs json.RawMessage) (*extsdk.ToolResult,
 	if err != nil {
 		return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 	}
-	events, err := p.store.ListUsageByPeriod(period)
+	events, err := p.store.ListUsageByPeriod(ctx, period)
 	if err != nil {
 		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
-	budgets, err := p.store.ListBudgets()
+	budgets, err := p.store.ListBudgets(ctx)
 	if err != nil {
 		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
-	res := EvaluateAlerts(period, events, budgets, p.store.Settings())
+	res := EvaluateAlerts(period, events, budgets, p.store.Settings(ctx))
 	data, _ := json.Marshal(res)
 	msg := fmt.Sprintf("%s 预算与异常巡检：共 %d 条告警（超限 %d / 预警 %d / 突增 %d），限流建议=%v。",
 		period, res.TotalAlerts, res.ExceededCount, res.WarningCount, res.SpikeCount, res.SuggestThrottle)
 	return &extsdk.ToolResult{Content: msg, Data: data}, nil
 }
 
-func (p *Plugin) handleExportStatement(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleExportStatement(ctx context.Context, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var req ExportStatementRequest
 	if err := decodeStrictJSON(rawArgs, &req); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
@@ -518,15 +579,15 @@ func (p *Plugin) handleExportStatement(rawArgs json.RawMessage) (*extsdk.ToolRes
 	if err != nil {
 		return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 	}
-	events, err := p.store.ListUsageByPeriod(period)
+	events, err := p.store.ListUsageByPeriod(ctx, period)
 	if err != nil {
 		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
-	budgets, err := p.store.ListBudgets()
+	budgets, err := p.store.ListBudgets(ctx)
 	if err != nil {
 		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
-	res, err := BuildExportStatement(period, req.GroupBy, req.Format, events, budgets, p.store.Settings(), req.HourlyRateCents)
+	res, err := BuildExportStatement(period, req.GroupBy, req.Format, events, budgets, p.store.Settings(ctx), req.HourlyRateCents)
 	if err != nil {
 		return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 	}
@@ -561,7 +622,7 @@ func filterEventsForScope(events []UsageEvent, dept, proj, emp string) []UsageEv
 	return out
 }
 
-func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
+func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 	rawPath := strings.TrimSpace(req.Path)
 	if rawPath == "" {
@@ -601,8 +662,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 
 	q, _ := url.ParseQuery(req.Query)
 
-	switch {
-	case cleanPath == "/healthz" && method == http.MethodGet:
+	if cleanPath == "/healthz" && method == http.MethodGet {
 		evCount, bCount := p.store.Stats()
 		return wireclient.JSONResponse(http.StatusOK, map[string]any{
 			"healthy":      true,
@@ -615,45 +675,112 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			"budget_count": bCount,
 			"checked_at":   p.now().UTC(),
 		}), nil
+	}
 
+	if cleanPath == "/mobile/summary" && method == http.MethodGet {
+		return p.handleMobileSummary(ctx, req.Principal, q), nil
+	}
+
+	requireReadCtx := func() (context.Context, *wireclient.HTTPInvokeResult) {
+		if err := appstorekit.RequireReadAccess(req.Principal); err != nil {
+			res := ledgerAuthErrorResponse(err)
+			return nil, &res
+		}
+		tctx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
+			res := ledgerAuthErrorResponse(err)
+			return nil, &res
+		}
+		return tctx, nil
+	}
+	requireWriteCtx := func() (context.Context, *wireclient.HTTPInvokeResult) {
+		if err := appstorekit.RequireWriteAccess(req.Principal); err != nil {
+			res := ledgerAuthErrorResponse(err)
+			return nil, &res
+		}
+		tctx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
+			res := ledgerAuthErrorResponse(err)
+			return nil, &res
+		}
+		return tctx, nil
+	}
+	requireAdminCtx := func() (context.Context, *wireclient.HTTPInvokeResult) {
+		if err := appstorekit.RequireAdminAccess(req.Principal); err != nil {
+			res := ledgerAuthErrorResponse(err)
+			return nil, &res
+		}
+		tctx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
+			res := ledgerAuthErrorResponse(err)
+			return nil, &res
+		}
+		return tctx, nil
+	}
+
+	switch {
 	case cleanPath == "/settings" && method == http.MethodGet:
-		return wireclient.JSONResponse(http.StatusOK, p.store.Settings()), nil
+		tctx, errRes := requireReadCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
+		return wireclient.JSONResponse(http.StatusOK, p.store.Settings(tctx)), nil
 
 	case cleanPath == "/settings" && (method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch):
+		tctx, errRes := requireAdminCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
 		var patch SettingsPatch
 		if err := decodeStrictJSON(req.Body, &patch); err != nil {
 			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid settings payload"}), nil
 		}
-		updated, err := p.store.UpdateSettings(patch)
+		updated, err := p.store.UpdateSettings(tctx, patch)
 		if err != nil {
 			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": err.Error()}), nil
 		}
 		return wireclient.JSONResponse(http.StatusOK, updated), nil
 
 	case cleanPath == "/pricing" && method == http.MethodGet:
-		rules := SortedPricingRules(p.store.PricingCatalog())
+		tctx, errRes := requireReadCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
+		rules := SortedPricingRules(p.store.PricingCatalog(tctx))
 		return wireclient.JSONResponse(http.StatusOK, map[string]any{
 			"count": len(rules),
 			"rules": rules,
 		}), nil
 
 	case cleanPath == "/pricing" && (method == http.MethodPost || method == http.MethodPut):
+		tctx, errRes := requireAdminCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
 		var rule PricingRule
 		if err := decodeStrictJSON(req.Body, &rule); err != nil {
 			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid pricing payload"}), nil
 		}
-		saved, err := p.store.UpsertPricingRule(rule)
+		saved, err := p.store.UpsertPricingRule(tctx, rule)
 		if err != nil {
 			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": err.Error()}), nil
 		}
 		return wireclient.JSONResponse(http.StatusOK, saved), nil
 
 	case cleanPath == "/usage" && method == http.MethodPost:
-		return p.httpRunTool(p.handleRecordUsage, req.Body), nil
+		tctx, errRes := requireWriteCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
+		return p.httpRunTool(tctx, p.handleRecordUsage, req.Body), nil
 
 	case cleanPath == "/usage" && method == http.MethodGet:
+		tctx, errRes := requireReadCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
 		limit := parsePositiveInt(q.Get("limit"), 100)
-		events, err := p.store.ListUsage(UsageFilter{
+		events, err := p.store.ListUsage(tctx, UsageFilter{
 			PeriodMonth: strings.TrimSpace(q.Get("period_month")),
 			Department:  strings.TrimSpace(q.Get("department")),
 			Employee:    strings.TrimSpace(q.Get("employee")),
@@ -672,7 +799,11 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		}), nil
 
 	case cleanPath == "/budgets" && method == http.MethodGet:
-		budgets, err := p.store.ListBudgets()
+		tctx, errRes := requireReadCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
+		budgets, err := p.store.ListBudgets(tctx)
 		if err != nil {
 			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"error": scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}), nil
 		}
@@ -682,15 +813,23 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		}), nil
 
 	case cleanPath == "/budgets" && (method == http.MethodPost || method == http.MethodPut):
-		return p.httpRunTool(p.handleSetBudget, req.Body), nil
+		tctx, errRes := requireAdminCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
+		return p.httpRunTool(tctx, p.handleSetBudget, req.Body), nil
 
 	case strings.HasPrefix(cleanPath, "/budgets/") && method == http.MethodDelete:
+		tctx, errRes := requireAdminCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
 		rawID := strings.TrimPrefix(cleanPath, "/budgets/")
 		id, err := url.PathUnescape(rawID)
 		if err != nil || strings.TrimSpace(id) == "" {
 			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "budget not found"}), nil
 		}
-		deleted, err := p.store.DeleteBudget(id)
+		deleted, err := p.store.DeleteBudget(tctx, id)
 		if err != nil {
 			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"error": scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}), nil
 		}
@@ -700,18 +839,30 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		return wireclient.JSONResponse(http.StatusOK, map[string]any{"deleted": true, "id": id}), nil
 
 	case cleanPath == "/summary" && method == http.MethodGet:
+		tctx, errRes := requireReadCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
 		raw, _ := json.Marshal(SummaryRequest{
 			PeriodMonth: strings.TrimSpace(q.Get("period_month")),
 			Department:  strings.TrimSpace(q.Get("department")),
 			Project:     strings.TrimSpace(q.Get("project")),
 			Employee:    strings.TrimSpace(q.Get("employee")),
 		})
-		return p.httpRunTool(p.handleSummary, raw), nil
+		return p.httpRunTool(tctx, p.handleSummary, raw), nil
 
 	case cleanPath == "/summary" && method == http.MethodPost:
-		return p.httpRunTool(p.handleSummary, req.Body), nil
+		tctx, errRes := requireReadCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
+		return p.httpRunTool(tctx, p.handleSummary, req.Body), nil
 
 	case cleanPath == "/breakdown" && method == http.MethodGet:
+		tctx, errRes := requireReadCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
 		raw, _ := json.Marshal(BreakdownRequest{
 			PeriodMonth: strings.TrimSpace(q.Get("period_month")),
 			GroupBy:     strings.TrimSpace(q.Get("group_by")),
@@ -720,21 +871,37 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			Employee:    strings.TrimSpace(q.Get("employee")),
 			Limit:       parsePositiveInt(q.Get("limit"), 0),
 		})
-		return p.httpRunTool(p.handleBreakdown, raw), nil
+		return p.httpRunTool(tctx, p.handleBreakdown, raw), nil
 
 	case cleanPath == "/breakdown" && method == http.MethodPost:
-		return p.httpRunTool(p.handleBreakdown, req.Body), nil
+		tctx, errRes := requireReadCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
+		return p.httpRunTool(tctx, p.handleBreakdown, req.Body), nil
 
 	case cleanPath == "/alerts" && method == http.MethodGet:
+		tctx, errRes := requireReadCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
 		raw, _ := json.Marshal(CheckAlertsRequest{
 			PeriodMonth: strings.TrimSpace(q.Get("period_month")),
 		})
-		return p.httpRunTool(p.handleCheckAlerts, raw), nil
+		return p.httpRunTool(tctx, p.handleCheckAlerts, raw), nil
 
 	case cleanPath == "/alerts" && method == http.MethodPost:
-		return p.httpRunTool(p.handleCheckAlerts, req.Body), nil
+		tctx, errRes := requireReadCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
+		return p.httpRunTool(tctx, p.handleCheckAlerts, req.Body), nil
 
 	case cleanPath == "/export" && (method == http.MethodGet || method == http.MethodPost):
+		tctx, errRes := requireReadCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
 		var expReq ExportStatementRequest
 		if method == http.MethodPost && len(bytes.TrimSpace(req.Body)) > 0 {
 			if err := decodeStrictJSON(req.Body, &expReq); err != nil {
@@ -752,9 +919,9 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			if err != nil {
 				return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": err.Error()}), nil
 			}
-			events, _ := p.store.ListUsageByPeriod(period)
-			budgets, _ := p.store.ListBudgets()
-			expRes, err := BuildExportStatement(period, expReq.GroupBy, expReq.Format, events, budgets, p.store.Settings(), expReq.HourlyRateCents)
+			events, _ := p.store.ListUsageByPeriod(tctx, period)
+			budgets, _ := p.store.ListBudgets(tctx)
+			expRes, err := BuildExportStatement(period, expReq.GroupBy, expReq.Format, events, budgets, p.store.Settings(tctx), expReq.HourlyRateCents)
 			if err != nil {
 				return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": err.Error()}), nil
 			}
@@ -768,23 +935,27 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			}), nil
 		}
 		raw, _ := json.Marshal(expReq)
-		return p.httpRunTool(p.handleExportStatement, raw), nil
+		return p.httpRunTool(tctx, p.handleExportStatement, raw), nil
 
 	case cleanPath == "/demo-seed" && method == http.MethodPost:
-		return p.handleDemoSeed(q.Get("period_month")), nil
+		tctx, errRes := requireWriteCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
+		return p.handleDemoSeed(tctx, q.Get("period_month")), nil
 
 	default:
 		return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "route not found"}), nil
 	}
 }
 
-func (p *Plugin) handleDemoSeed(rawPeriod string) wireclient.HTTPInvokeResult {
+func (p *Plugin) handleDemoSeed(ctx context.Context, rawPeriod string) wireclient.HTTPInvokeResult {
 	period, err := ParsePeriodMonth(rawPeriod, p.now)
 	if err != nil {
 		return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": err.Error()})
 	}
-	settings := p.store.Settings()
-	catalog := p.store.PricingCatalog()
+	settings := p.store.Settings(ctx)
+	catalog := p.store.PricingCatalog(ctx)
 
 	samples := []RecordUsageRequest{
 		{IdempotencyKey: "demo-" + period + "-01", OccurredAt: period + "-03T09:30:00Z", Department: "研发部", Employee: "陈志远", Project: "智能ERP重构", PluginSlug: "ext-pm", Model: "claude-sonnet-4", TaskType: "code_review", Status: "completed", InputTokens: 650000, OutputTokens: 180000, CachedTokens: 240000, SavedMinutes: 240, Note: "核心结算模块重构与代码审查"},
@@ -802,7 +973,7 @@ func (p *Plugin) handleDemoSeed(rawPeriod string) wireclient.HTTPInvokeResult {
 		if err != nil {
 			continue
 		}
-		_, dedup, err := p.store.RecordUsage(ev)
+		_, dedup, err := p.store.RecordUsage(ctx, ev)
 		if err == nil && !dedup {
 			inserted++
 		}
@@ -819,7 +990,7 @@ func (p *Plugin) handleDemoSeed(rawPeriod string) wireclient.HTTPInvokeResult {
 		{ScopeType: "department", ScopeValue: "外贸销售部", PeriodMonth: period, HardCapCents: &salesCap, WarnBps: &warn80, Note: "外贸销售部报价与客服额度"},
 	} {
 		if pol, err := PrepareBudgetPolicy(bReq, settings, p.now); err == nil {
-			_, _ = p.store.UpsertBudget(pol)
+			_, _ = p.store.UpsertBudget(ctx, pol)
 		}
 	}
 
@@ -830,8 +1001,8 @@ func (p *Plugin) handleDemoSeed(rawPeriod string) wireclient.HTTPInvokeResult {
 	})
 }
 
-func (p *Plugin) httpRunTool(fn func(json.RawMessage) (*extsdk.ToolResult, error), body json.RawMessage) wireclient.HTTPInvokeResult {
-	res, rpcErr := fn(body)
+func (p *Plugin) httpRunTool(ctx context.Context, fn func(context.Context, json.RawMessage) (*extsdk.ToolResult, error), body json.RawMessage) wireclient.HTTPInvokeResult {
+	res, rpcErr := fn(ctx, body)
 	if rpcErr != nil {
 		return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": rpcErr.Error()})
 	}

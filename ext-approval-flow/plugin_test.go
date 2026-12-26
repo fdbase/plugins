@@ -11,7 +11,15 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
+
+func testTenantCtx() context.Context {
+	return appstorekit.WithTenant(context.Background(), appstorekit.TenantScope{
+		OrgID:   "org_demo",
+		SpaceID: "ops",
+	})
+}
 
 type fakeClock struct {
 	mu  sync.Mutex
@@ -40,7 +48,7 @@ func newTestPlugin(t *testing.T, clock *fakeClock) *Plugin {
 	if clock != nil {
 		nowFn = clock.Now
 	}
-	p, err := NewPlugin(Config{Now: nowFn})
+	p, err := NewPlugin(Config{Now: nowFn, DevEphemeral: true})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
 	}
@@ -49,8 +57,9 @@ func newTestPlugin(t *testing.T, clock *fakeClock) *Plugin {
 }
 
 func TestBuiltinTemplatesAndCustomUpsert(t *testing.T) {
+	ctx := testTenantCtx()
 	p := newTestPlugin(t, newFakeClock(time.Date(2026, 12, 25, 8, 0, 0, 0, time.UTC)))
-	tpls, err := p.Store().ListTemplates(true)
+	tpls, err := p.Store().ListTemplates(ctx, true)
 	if err != nil {
 		t.Fatalf("ListTemplates: %v", err)
 	}
@@ -58,7 +67,7 @@ func TestBuiltinTemplatesAndCustomUpsert(t *testing.T) {
 		t.Fatalf("expected >= 4 built-in templates, got %d", len(tpls))
 	}
 	for _, code := range []string{"low_margin_discount", "procurement_payment", "contract_seal", "general_expense"} {
-		tpl, err := p.Store().GetTemplate(code)
+		tpl, err := p.Store().GetTemplate(ctx, code)
 		if err != nil {
 			t.Fatalf("expected built-in template %q: %v", code, err)
 		}
@@ -68,7 +77,7 @@ func TestBuiltinTemplatesAndCustomUpsert(t *testing.T) {
 	}
 
 	// Custom template upsert & version increment
-	created, err := p.Store().UpsertTemplate(UpsertTemplateInput{
+	created, err := p.Store().UpsertTemplate(ctx, UpsertTemplateInput{
 		Code:        "ai_high_risk_action",
 		Name:        "高危 AI 操作审批",
 		Category:    "high_risk",
@@ -90,7 +99,7 @@ func TestBuiltinTemplatesAndCustomUpsert(t *testing.T) {
 		t.Fatalf("unexpected created template: %+v", created)
 	}
 
-	updated, err := p.Store().UpsertTemplate(UpsertTemplateInput{
+	updated, err := p.Store().UpsertTemplate(ctx, UpsertTemplateInput{
 		TemplateID: created.TemplateID,
 		Code:       "ai_high_risk_action",
 		Name:       "高危 AI 操作审批（加强版）",
@@ -113,7 +122,7 @@ func TestBuiltinTemplatesAndCustomUpsert(t *testing.T) {
 	}
 
 	// Invalid mode rejected
-	if _, err := p.Store().UpsertTemplate(UpsertTemplateInput{
+	if _, err := p.Store().UpsertTemplate(ctx, UpsertTemplateInput{
 		Code: "bad_mode",
 		Name: "坏模板",
 		Stages: []StageDef{
@@ -125,11 +134,12 @@ func TestBuiltinTemplatesAndCustomUpsert(t *testing.T) {
 }
 
 func TestConditionalRoutingExactInt64CentsAndBps(t *testing.T) {
+	ctx := testTenantCtx()
 	p := newTestPlugin(t, newFakeClock(time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)))
 
 	// Case 1: Low-margin template with healthy margin (18.00% = 1800 bps) and small amount (¥10,000 = 1,000,000 cents)
 	// Should match ONLY Stage 1 (sales_mgr).
-	r1, _, err := p.Store().Submit(SubmitApprovalInput{
+	r1, _, err := p.Store().Submit(ctx, SubmitApprovalInput{
 		TemplateCode: "low_margin_discount",
 		Title:        "正常毛利小额报价",
 		Applicant:    "sales_alice",
@@ -144,7 +154,7 @@ func TestConditionalRoutingExactInt64CentsAndBps(t *testing.T) {
 	}
 
 	// Case 2: Margin 12.50% (1250 bps < 1500, >= 1000) and ¥80,000 -> Stage 1 + Stage 2 (finance_mgr).
-	r2, _, err := p.Store().Submit(SubmitApprovalInput{
+	r2, _, err := p.Store().Submit(ctx, SubmitApprovalInput{
 		TemplateCode: "low_margin_discount",
 		Title:        "中度低毛利报价",
 		Applicant:    "sales_alice",
@@ -160,7 +170,7 @@ func TestConditionalRoutingExactInt64CentsAndBps(t *testing.T) {
 
 	// Case 3: Extreme low margin 8.50% (850 bps < 1000) AND big deal ¥250,000 (25,000,000 cents >= 20,000,000)
 	// Should match all 4 stages including final joint sign-off!
-	r3, _, err := p.Store().Submit(SubmitApprovalInput{
+	r3, _, err := p.Store().Submit(ctx, SubmitApprovalInput{
 		TemplateCode: "low_margin_discount",
 		Title:        "战略大单超低毛利特批",
 		Applicant:    "sales_alice",
@@ -175,7 +185,7 @@ func TestConditionalRoutingExactInt64CentsAndBps(t *testing.T) {
 	}
 
 	// Case 4: Department + category conditional routing on custom template
-	_, err = p.Store().UpsertTemplate(UpsertTemplateInput{
+	_, err = p.Store().UpsertTemplate(ctx, UpsertTemplateInput{
 		Code:     "dept_branch",
 		Name:     "部门定向审批",
 		Category: "discount",
@@ -197,7 +207,7 @@ func TestConditionalRoutingExactInt64CentsAndBps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertTemplate dept_branch: %v", err)
 	}
-	r4, _, err := p.Store().Submit(SubmitApprovalInput{
+	r4, _, err := p.Store().Submit(ctx, SubmitApprovalInput{
 		TemplateCode: "dept_branch",
 		Title:        "海外紧急特批",
 		Applicant:    "rep_1",
@@ -214,9 +224,10 @@ func TestConditionalRoutingExactInt64CentsAndBps(t *testing.T) {
 }
 
 func TestAllRoutingModesSerialAllAnyAndGuards(t *testing.T) {
+	ctx := testTenantCtx()
 	p := newTestPlugin(t, newFakeClock(time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)))
 
-	_, err := p.Store().UpsertTemplate(UpsertTemplateInput{
+	_, err := p.Store().UpsertTemplate(ctx, UpsertTemplateInput{
 		Code:             "tri_mode",
 		Name:             "三模式全测流程",
 		Category:         "procurement",
@@ -232,7 +243,7 @@ func TestAllRoutingModesSerialAllAnyAndGuards(t *testing.T) {
 	}
 
 	// Idempotency check: submitting twice with same idempotency_key returns same request_id
-	req, dedup1, err := p.Store().Submit(SubmitApprovalInput{
+	req, dedup1, err := p.Store().Submit(ctx, SubmitApprovalInput{
 		TemplateCode:   "tri_mode",
 		Title:          "设备采购三模式审批",
 		Applicant:      "mgr_1", // intentionally also listed in stage 1 to test anti-self-approval!
@@ -242,7 +253,7 @@ func TestAllRoutingModesSerialAllAnyAndGuards(t *testing.T) {
 	if err != nil || dedup1 {
 		t.Fatalf("first submit failed: dedup=%v err=%v", dedup1, err)
 	}
-	reqDup, dedup2, err := p.Store().Submit(SubmitApprovalInput{
+	reqDup, dedup2, err := p.Store().Submit(ctx, SubmitApprovalInput{
 		TemplateCode:   "tri_mode",
 		Title:          "设备采购三模式审批",
 		Applicant:      "mgr_1",
@@ -254,7 +265,7 @@ func TestAllRoutingModesSerialAllAnyAndGuards(t *testing.T) {
 	}
 
 	// Anti-self-approval guard: mgr_1 is applicant & stage 1 approver -> MUST fail with ErrSelfApprovalForbidden!
-	if _, _, err := p.Store().Decide(DecideApprovalInput{
+	if _, _, err := p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID: req.RequestID,
 		Action:    ActionApprove,
 		Actor:     "mgr_1",
@@ -263,7 +274,7 @@ func TestAllRoutingModesSerialAllAnyAndGuards(t *testing.T) {
 	}
 
 	// Now test normal applicant (`emp_1`) through serial -> all -> any
-	r, _, err := p.Store().Submit(SubmitApprovalInput{
+	r, _, err := p.Store().Submit(ctx, SubmitApprovalInput{
 		TemplateCode: "tri_mode",
 		Title:        "正常员工采购审批",
 		Applicant:    "emp_1",
@@ -274,7 +285,7 @@ func TestAllRoutingModesSerialAllAnyAndGuards(t *testing.T) {
 	}
 
 	// Stage 0 (serial: mgr_1 -> mgr_2): out-of-order mgr_2 MUST be rejected
-	if _, _, err := p.Store().Decide(DecideApprovalInput{
+	if _, _, err := p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID: r.RequestID,
 		Action:    ActionApprove,
 		Actor:     "mgr_2",
@@ -283,7 +294,7 @@ func TestAllRoutingModesSerialAllAnyAndGuards(t *testing.T) {
 	}
 
 	// Non-assigned outsider MUST be rejected
-	if _, _, err := p.Store().Decide(DecideApprovalInput{
+	if _, _, err := p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID: r.RequestID,
 		Action:    ActionApprove,
 		Actor:     "random_user",
@@ -293,7 +304,7 @@ func TestAllRoutingModesSerialAllAnyAndGuards(t *testing.T) {
 
 	// mgr_1 delegates to mgr_1_backup (preserves serial slot 0!)
 	// First verify delegating to applicant is blocked
-	if _, _, err := p.Store().Decide(DecideApprovalInput{
+	if _, _, err := p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID:  r.RequestID,
 		Action:     ActionDelegate,
 		Actor:      "mgr_1",
@@ -302,7 +313,7 @@ func TestAllRoutingModesSerialAllAnyAndGuards(t *testing.T) {
 		t.Fatalf("expected ErrSelfApprovalForbidden delegating to applicant, got %v", err)
 	}
 
-	r, _, err = p.Store().Decide(DecideApprovalInput{
+	r, _, err = p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID:  r.RequestID,
 		Action:     ActionDelegate,
 		Actor:      "mgr_1",
@@ -317,7 +328,7 @@ func TestAllRoutingModesSerialAllAnyAndGuards(t *testing.T) {
 	}
 
 	// mgr_1_backup approves -> now mgr_2 becomes active on stage 0
-	r, _, err = p.Store().Decide(DecideApprovalInput{
+	r, _, err = p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID: r.RequestID,
 		Action:    ActionApprove,
 		Actor:     "mgr_1_backup",
@@ -331,7 +342,7 @@ func TestAllRoutingModesSerialAllAnyAndGuards(t *testing.T) {
 	}
 
 	// Duplicate vote guard on serial stage: mgr_1_backup cannot vote again
-	if _, _, err := p.Store().Decide(DecideApprovalInput{
+	if _, _, err := p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID: r.RequestID,
 		Action:    ActionApprove,
 		Actor:     "mgr_1_backup",
@@ -340,7 +351,7 @@ func TestAllRoutingModesSerialAllAnyAndGuards(t *testing.T) {
 	}
 
 	// mgr_2 approves -> advances to Stage 1 (all: fin_1, legal_1)
-	r, _, err = p.Store().Decide(DecideApprovalInput{
+	r, _, err = p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID: r.RequestID,
 		Action:    ActionApprove,
 		Actor:     "mgr_2",
@@ -353,7 +364,7 @@ func TestAllRoutingModesSerialAllAnyAndGuards(t *testing.T) {
 	}
 
 	// Stage 1 (all): fin_1 approves -> still on stage 1 waiting for legal_1
-	r, _, err = p.Store().Decide(DecideApprovalInput{
+	r, _, err = p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID: r.RequestID,
 		Action:    ActionApprove,
 		Actor:     "fin_1",
@@ -366,7 +377,7 @@ func TestAllRoutingModesSerialAllAnyAndGuards(t *testing.T) {
 	}
 
 	// Duplicate vote guard on `all` stage: fin_1 cannot vote twice
-	if _, _, err := p.Store().Decide(DecideApprovalInput{
+	if _, _, err := p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID: r.RequestID,
 		Action:    ActionApprove,
 		Actor:     "fin_1",
@@ -375,7 +386,7 @@ func TestAllRoutingModesSerialAllAnyAndGuards(t *testing.T) {
 	}
 
 	// legal_1 approves -> advances to Stage 2 (any: vp_1 | ceo_1)
-	r, _, err = p.Store().Decide(DecideApprovalInput{
+	r, _, err = p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID: r.RequestID,
 		Action:    ActionApprove,
 		Actor:     "legal_1",
@@ -388,7 +399,7 @@ func TestAllRoutingModesSerialAllAnyAndGuards(t *testing.T) {
 	}
 
 	// Stage 2 (any): ceo_1 approves alone -> entire request is immediately APPROVED!
-	r, _, err = p.Store().Decide(DecideApprovalInput{
+	r, _, err = p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID: r.RequestID,
 		Action:    ActionApprove,
 		Actor:     "ceo_1",
@@ -402,7 +413,7 @@ func TestAllRoutingModesSerialAllAnyAndGuards(t *testing.T) {
 	}
 
 	// Once approved, applicant cannot cancel and vp_1 cannot vote
-	if _, _, err := p.Store().Decide(DecideApprovalInput{
+	if _, _, err := p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID: r.RequestID,
 		Action:    ActionCancel,
 		Actor:     "emp_1",
@@ -412,10 +423,11 @@ func TestAllRoutingModesSerialAllAnyAndGuards(t *testing.T) {
 }
 
 func TestReturnResubmitCancelAndAllowSelfApprove(t *testing.T) {
+	ctx := testTenantCtx()
 	p := newTestPlugin(t, newFakeClock(time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)))
 
 	// Submit low-margin request (8% margin -> 3 stages)
-	r, _, err := p.Store().Submit(SubmitApprovalInput{
+	r, _, err := p.Store().Submit(ctx, SubmitApprovalInput{
 		TemplateCode: "low_margin_discount",
 		Title:        "大客户价格特批",
 		Applicant:    "rep_bob",
@@ -430,7 +442,7 @@ func TestReturnResubmitCancelAndAllowSelfApprove(t *testing.T) {
 	}
 
 	// sales_mgr returns for modification
-	r, _, err = p.Store().Decide(DecideApprovalInput{
+	r, _, err = p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID: r.RequestID,
 		Action:    ActionReturn,
 		Actor:     "sales_mgr",
@@ -444,7 +456,7 @@ func TestReturnResubmitCancelAndAllowSelfApprove(t *testing.T) {
 	}
 
 	// Non-applicant cannot resubmit
-	if _, _, err := p.Store().Decide(DecideApprovalInput{
+	if _, _, err := p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID: r.RequestID,
 		Action:    ActionResubmit,
 		Actor:     "sales_mgr",
@@ -453,7 +465,7 @@ func TestReturnResubmitCancelAndAllowSelfApprove(t *testing.T) {
 	}
 
 	// Applicant raises margin to 16.50% (1650 bps) and resubmits -> conditional routing drops finance & ceo stages!
-	r, _, err = p.Store().Decide(DecideApprovalInput{
+	r, _, err = p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID: r.RequestID,
 		Action:    ActionResubmit,
 		Actor:     "rep_bob",
@@ -468,7 +480,7 @@ func TestReturnResubmitCancelAndAllowSelfApprove(t *testing.T) {
 	}
 
 	// Applicant can withdraw (cancel) their pending request
-	r, _, err = p.Store().Decide(DecideApprovalInput{
+	r, _, err = p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID: r.RequestID,
 		Action:    ActionCancel,
 		Actor:     "rep_bob",
@@ -482,7 +494,7 @@ func TestReturnResubmitCancelAndAllowSelfApprove(t *testing.T) {
 	}
 
 	// Verify allow_self_approve=true template allows self-approval
-	_, err = p.Store().UpsertTemplate(UpsertTemplateInput{
+	_, err = p.Store().UpsertTemplate(ctx, UpsertTemplateInput{
 		Code:             "self_ok",
 		Name:             "自批测试模板",
 		Category:         "general",
@@ -492,7 +504,7 @@ func TestReturnResubmitCancelAndAllowSelfApprove(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertTemplate self_ok: %v", err)
 	}
-	rs, _, err := p.Store().Submit(SubmitApprovalInput{
+	rs, _, err := p.Store().Submit(ctx, SubmitApprovalInput{
 		TemplateCode: "self_ok",
 		Title:        "创始人自批测试",
 		Applicant:    "founder",
@@ -501,7 +513,7 @@ func TestReturnResubmitCancelAndAllowSelfApprove(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Submit self_ok: %v", err)
 	}
-	rs, _, err = p.Store().Decide(DecideApprovalInput{
+	rs, _, err = p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID: rs.RequestID,
 		Action:    ActionApprove,
 		Actor:     "founder",
@@ -512,10 +524,11 @@ func TestReturnResubmitCancelAndAllowSelfApprove(t *testing.T) {
 }
 
 func TestSLAOverdueAndHashChainTamperDetection(t *testing.T) {
+	ctx := testTenantCtx()
 	clock := newFakeClock(time.Date(2026, 12, 25, 8, 0, 0, 0, time.UTC))
 	p := newTestPlugin(t, clock)
 
-	r, _, err := p.Store().Submit(SubmitApprovalInput{
+	r, _, err := p.Store().Submit(ctx, SubmitApprovalInput{
 		TemplateCode: "low_margin_discount", // stage 1 SLA = 12h
 		Title:        "超时测试特批",
 		Applicant:    "emp_a",
@@ -528,7 +541,7 @@ func TestSLAOverdueAndHashChainTamperDetection(t *testing.T) {
 
 	// Not overdue after 6 hours
 	clock.Advance(6 * time.Hour)
-	rep1, err := p.Store().CheckSLAAndAudit(CheckSLAAndAuditInput{})
+	rep1, err := p.Store().CheckSLAAndAudit(ctx, CheckSLAAndAuditInput{})
 	if err != nil {
 		t.Fatalf("CheckSLAAndAudit 6h: %v", err)
 	}
@@ -538,7 +551,7 @@ func TestSLAOverdueAndHashChainTamperDetection(t *testing.T) {
 
 	// Overdue after +8 hours (total 14h > 12h SLA)
 	clock.Advance(8 * time.Hour)
-	rep2, err := p.Store().CheckSLAAndAudit(CheckSLAAndAuditInput{AutoRemind: true, Actor: "sla_bot"})
+	rep2, err := p.Store().CheckSLAAndAudit(ctx, CheckSLAAndAuditInput{AutoRemind: true, Actor: "sla_bot"})
 	if err != nil {
 		t.Fatalf("CheckSLAAndAudit 14h: %v", err)
 	}
@@ -550,7 +563,7 @@ func TestSLAOverdueAndHashChainTamperDetection(t *testing.T) {
 	}
 
 	// Approve to add a 3rd entry
-	if _, _, err := p.Store().Decide(DecideApprovalInput{
+	if _, _, err := p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID: r.RequestID,
 		Action:    ActionApprove,
 		Actor:     "sales_mgr",
@@ -561,12 +574,14 @@ func TestSLAOverdueAndHashChainTamperDetection(t *testing.T) {
 
 	// Tamper detection test: mutate entry #2 comment directly in MemStore ledger
 	mem := p.Store().(*MemStore)
+	scope, _ := appstorekit.TenantFromContext(ctx)
 	mem.mu.Lock()
-	origComment := mem.auditLedger[1].Comment
-	mem.auditLedger[1].Comment = "TAMPERED COMMENT"
+	part := mem.partitionReadLocked(scope)
+	origComment := part.auditLedger[1].Comment
+	part.auditLedger[1].Comment = "TAMPERED COMMENT"
 	mem.mu.Unlock()
 
-	verBad, err := p.Store().VerifyAuditChain()
+	verBad, err := p.Store().VerifyAuditChain(ctx)
 	if err != nil {
 		t.Fatalf("VerifyAuditChain after tamper: %v", err)
 	}
@@ -576,11 +591,11 @@ func TestSLAOverdueAndHashChainTamperDetection(t *testing.T) {
 
 	// Restore comment, tamper prev_hash on entry #3 -> detected at seq 3
 	mem.mu.Lock()
-	mem.auditLedger[1].Comment = origComment
-	mem.auditLedger[2].PrevHash = "deadbeef"
+	part.auditLedger[1].Comment = origComment
+	part.auditLedger[2].PrevHash = "deadbeef"
 	mem.mu.Unlock()
 
-	verBrokenLink, err := p.Store().VerifyAuditChain()
+	verBrokenLink, err := p.Store().VerifyAuditChain(ctx)
 	if err != nil {
 		t.Fatalf("VerifyAuditChain broken link: %v", err)
 	}
@@ -590,6 +605,7 @@ func TestSLAOverdueAndHashChainTamperDetection(t *testing.T) {
 }
 
 func TestConcurrencyUnderRaceDetector(t *testing.T) {
+	ctx := testTenantCtx()
 	p := newTestPlugin(t, newFakeClock(time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)))
 
 	const workers = 12
@@ -601,7 +617,7 @@ func TestConcurrencyUnderRaceDetector(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			req, _, err := p.Store().Submit(SubmitApprovalInput{
+			req, _, err := p.Store().Submit(ctx, SubmitApprovalInput{
 				TemplateCode: "general_expense",
 				Title:        fmt.Sprintf("并发报销单 #%d", i),
 				Applicant:    fmt.Sprintf("emp_%d", i),
@@ -611,7 +627,7 @@ func TestConcurrencyUnderRaceDetector(t *testing.T) {
 				errs <- err
 				return
 			}
-			if _, _, err := p.Store().Decide(DecideApprovalInput{
+			if _, _, err := p.Store().Decide(ctx, DecideApprovalInput{
 				RequestID: req.RequestID,
 				Action:    ActionApprove,
 				Actor:     "dept_lead",
@@ -619,11 +635,11 @@ func TestConcurrencyUnderRaceDetector(t *testing.T) {
 				errs <- err
 				return
 			}
-			if _, err := p.Store().ListInbox(ListInboxFilter{Actor: "finance_mgr", Scope: "inbox"}); err != nil {
+			if _, err := p.Store().ListInbox(ctx, ListInboxFilter{Actor: "finance_mgr", Scope: "inbox"}); err != nil {
 				errs <- err
 				return
 			}
-			if _, _, err := p.Store().Decide(DecideApprovalInput{
+			if _, _, err := p.Store().Decide(ctx, DecideApprovalInput{
 				RequestID: req.RequestID,
 				Action:    ActionApprove,
 				Actor:     "finance_mgr",
@@ -639,7 +655,7 @@ func TestConcurrencyUnderRaceDetector(t *testing.T) {
 		t.Fatalf("concurrent error: %v", err)
 	}
 
-	ver, err := p.Store().VerifyAuditChain()
+	ver, err := p.Store().VerifyAuditChain(ctx)
 	if err != nil {
 		t.Fatalf("VerifyAuditChain: %v", err)
 	}
@@ -753,11 +769,12 @@ func TestWireV2AllSixToolsAndHealthDispatch(t *testing.T) {
 }
 
 func TestAuditHashMicrosecondPrecisionAndCaseInsensitiveApprover(t *testing.T) {
+	ctx := testTenantCtx()
 	// Clock with sub-microsecond nanoseconds (123456789 ns) to simulate PG17 TIMESTAMPTZ truncation.
 	nanoTime := time.Date(2026, 12, 25, 15, 30, 45, 123456789, time.UTC)
 	p := newTestPlugin(t, newFakeClock(nanoTime))
 
-	req, _, err := p.Store().Submit(SubmitApprovalInput{
+	req, _, err := p.Store().Submit(ctx, SubmitApprovalInput{
 		TemplateCode: "procurement_payment",
 		Title:        "PG17 微秒精度与大小写一致测试",
 		Applicant:    "emp_case",
@@ -768,7 +785,7 @@ func TestAuditHashMicrosecondPrecisionAndCaseInsensitiveApprover(t *testing.T) {
 	}
 
 	// Stage 0 (any): approve with uppercase actor ("DEPT_LEAD" vs template "dept_lead")
-	req, _, err = p.Store().Decide(DecideApprovalInput{
+	req, _, err = p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID: req.RequestID,
 		Action:    ActionApprove,
 		Actor:     "DEPT_LEAD",
@@ -783,7 +800,7 @@ func TestAuditHashMicrosecondPrecisionAndCaseInsensitiveApprover(t *testing.T) {
 
 	// Stage 1 (all: finance_mgr, legal_mgr): approve with uppercase "FINANCE_MGR"
 	// ActivePendingApprovers must recognize FINANCE_MGR already voted and list ONLY legal_mgr!
-	req, _, err = p.Store().Decide(DecideApprovalInput{
+	req, _, err = p.Store().Decide(ctx, DecideApprovalInput{
 		RequestID: req.RequestID,
 		Action:    ActionApprove,
 		Actor:     "FINANCE_MGR",
@@ -796,7 +813,7 @@ func TestAuditHashMicrosecondPrecisionAndCaseInsensitiveApprover(t *testing.T) {
 	}
 
 	// Verify audit entries survive PG17 TIMESTAMPTZ microsecond truncation round-trip identically
-	det, err := p.Store().GetDetail(req.RequestID)
+	det, err := p.Store().GetDetail(ctx, req.RequestID)
 	if err != nil {
 		t.Fatalf("GetDetail: %v", err)
 	}

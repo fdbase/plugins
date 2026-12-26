@@ -216,6 +216,12 @@ func TestWireHTTPRoutesAndDualSinkFlow(t *testing.T) {
 			Method: method,
 			Path:   p,
 			Body:   rawBody,
+			Principal: extsdk.Principal{
+				UserID:    "u_admin",
+				OrgID:     "org_wemeet_test",
+				SpaceSlug: "eng",
+				Role:      extsdk.RoleAdmin,
+			},
 		})
 		if err != nil {
 			t.Fatalf("handleWireHTTP(%s %s) error: %v", method, p, err)

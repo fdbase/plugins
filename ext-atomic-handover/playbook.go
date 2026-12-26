@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/fdbase/fdbase/server/pkg/extsdk"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 type customerAccumulator struct {
@@ -19,13 +23,18 @@ type customerAccumulator struct {
 // inline source citations and the successor's top urgent next-week action list.
 // When req.PlanID is set, it hydrates employee & asset context from the stored plan
 // and appends a playbook.generated audit event to the plan's hash chain.
-func (e *HandoverEngine) GeneratePlaybook(req PlaybookRequest) (*PlaybookResult, error) {
-	now := e.cfg.Now().UTC()
+func (e *HandoverEngine) GeneratePlaybook(ctx context.Context, req PlaybookRequest) (*PlaybookResult, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cfg := e.snapshotConfig()
+	now := cfg.Now().UTC()
 
 	var linkedPlan *HandoverPlan
 	planID := strings.TrimSpace(req.PlanID)
 	if planID != "" {
-		p, ok := e.store.GetPlan(planID)
+		p, ok := e.store.GetPlan(ctx, scope, planID)
 		if !ok {
 			return nil, fmt.Errorf("%w: %s", ErrPlanNotFound, planID)
 		}
@@ -58,7 +67,7 @@ func (e *HandoverEngine) GeneratePlaybook(req PlaybookRequest) (*PlaybookResult,
 
 	topLimit := req.TopTodoLimit
 	if topLimit <= 0 {
-		topLimit = e.cfg.MaxPlaybookTodos
+		topLimit = cfg.MaxPlaybookTodos
 	}
 	if topLimit > 50 {
 		topLimit = 50
@@ -607,9 +616,13 @@ func (e *HandoverEngine) GeneratePlaybook(req PlaybookRequest) (*PlaybookResult,
 	res.Markdown = renderPlaybookMarkdown(res)
 	res.ContentSHA256 = sha256Hex([]byte(res.Markdown))
 
-	// If bound to a plan, attach playbook and append audit trail entry.
-	if planID != "" {
-		_ = e.store.Mutate(func(plans map[string]*HandoverPlan, _ map[string]*LiveAssetState) error {
+	// If bound to a plan and caller has write authorization, attach playbook and append audit trail entry.
+	canPersist := true
+	if p, ok := extsdk.PrincipalFromContext(ctx); ok {
+		canPersist = appstorekit.RequireWriteAccess(p) == nil
+	}
+	if planID != "" && canPersist {
+		_ = e.store.Mutate(ctx, scope, func(plans map[string]*HandoverPlan, _ map[string]*LiveAssetState) error {
 			p, ok := plans[planID]
 			if !ok {
 				return nil

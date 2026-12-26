@@ -7,10 +7,10 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
+	"github.com/fdbase/plugins/internal/appstorekit"
 	"github.com/fdbase/plugins/internal/wireenv"
 )
 
@@ -19,9 +19,9 @@ var Version = defaultLedgerVersion
 
 func main() {
 	wireFlags := wireenv.RegisterFlags(flag.CommandLine, wireenv.TransportUnixSocket)
+	dbFlags := appstorekit.RegisterDBFlags(flag.CommandLine, AppLedgerSchemaName)
 	var (
 		token           = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
-		dbURL           = flag.String("database-url", firstNonEmpty(os.Getenv("FDBASE_PLUGIN_DATABASE_URL"), os.Getenv("FDBASE_APP_DSN")), "isolated PostgreSQL 17 app_ai_ledger database URL (memory mode when empty)")
 		heartbeat       = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
 		currency        = flag.String("currency", defaultCurrency, "default settlement currency code (e.g. CNY, USD, EUR)")
 		hourlyRateCents = flag.Int64("hourly-rate-cents", defaultHourlyRateCents, "default human hourly rate in integer cents for ROI calculation")
@@ -31,6 +31,12 @@ func main() {
 	)
 	flag.Parse()
 	wireCfg := wireFlags.Resolve()
+
+	dbCfg, err := dbFlags.Resolve()
+	if err != nil {
+		slog.Error("ext-ai-ledger startup refused (fail-closed database check)", "error", err)
+		os.Exit(1)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -43,20 +49,6 @@ func main() {
 		SpikeMinCents:      *spikeMinCents,
 	}
 
-	var store LedgerStore
-	if strings.TrimSpace(*dbURL) != "" {
-		pgStore, err := NewPGStore(ctx, *dbURL, settings, time.Now)
-		if err != nil {
-			slog.Error("init app_ai_ledger pg17 store failed", "error", scrubSecrets(err.Error(), *dbURL, *token))
-			os.Exit(1)
-		}
-		store = pgStore
-		slog.Info("ext-ai-ledger connected to isolated PostgreSQL 17 schema", "schema", AppLedgerSchemaName)
-	} else {
-		store = NewMemStore(settings, time.Now)
-		slog.Warn("FDBASE_PLUGIN_DATABASE_URL not set; running ext-ai-ledger with in-memory store")
-	}
-
 	plug, err := NewPlugin(Config{
 		Slug:              defaultLedgerSlug,
 		Version:           Version,
@@ -64,20 +56,25 @@ func main() {
 		SocketPath:        wireCfg.SocketPath,
 		Endpoint:          wireCfg.Endpoint,
 		Token:             *token,
-		DatabaseURL:       *dbURL,
+		DatabaseURL:       dbCfg.DatabaseURL,
+		DevEphemeral:      dbCfg.DevEphemeral,
 		HeartbeatInterval: *heartbeat,
 		Settings:          settings,
-		Store:             store,
 	})
 	if err != nil {
-		store.Close()
-		slog.Error("init ext-ai-ledger plugin failed", "error", scrubSecrets(err.Error(), *dbURL, *token))
+		slog.Error("init ext-ai-ledger plugin failed", "error", scrubSecrets(err.Error(), dbCfg.DatabaseURL, *token))
 		os.Exit(1)
 	}
 	defer func() { _ = plug.Close() }()
 
+	if plug.store.StorageMode() == appstorekit.StorageModePG17 {
+		slog.Info("ext-ai-ledger connected to isolated PostgreSQL 17 schema", "schema", AppLedgerSchemaName, "max_conns", dbCfg.MaxConns)
+	} else {
+		slog.Warn("running ext-ai-ledger in explicit --dev-ephemeral in-memory mode")
+	}
+
 	if err := plug.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-		slog.Error("ext-ai-ledger plugin exited with error", "error", scrubSecrets(err.Error(), *dbURL, *token))
+		slog.Error("ext-ai-ledger plugin exited with error", "error", scrubSecrets(err.Error(), dbCfg.DatabaseURL, *token))
 		os.Exit(1)
 	}
 }

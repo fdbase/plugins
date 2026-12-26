@@ -2,8 +2,12 @@
 -- Runs strictly inside isolated PostgreSQL 17 schema `app_ceo_cockpit`
 -- (zero cross-schema foreign keys, BIGINT integer-cent columns only).
 
+CREATE SCHEMA IF NOT EXISTS app_ceo_cockpit;
+
 CREATE TABLE IF NOT EXISTS cockpit_settings (
-    id                          TEXT PRIMARY KEY DEFAULT 'default',
+    id                          TEXT PRIMARY KEY,
+    org_id                      TEXT NOT NULL DEFAULT '',
+    space_id                    TEXT NOT NULL DEFAULT '',
     default_currency            TEXT NOT NULL DEFAULT 'CNY',
     low_margin_threshold_bps    BIGINT NOT NULL DEFAULT 1500
                                 CHECK (low_margin_threshold_bps >= 0 AND low_margin_threshold_bps <= 10000),

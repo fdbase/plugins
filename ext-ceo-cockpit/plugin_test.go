@@ -759,7 +759,11 @@ func TestValidationErrors_GroupBy_AllHTTPRoutes_AndSecretScrubbing(t *testing.T)
 	}
 
 	// Invalid JSON -> RPC InvalidParams
-	badInvBytes, _ := json.Marshal(extsdk.ToolInvocation{ToolName: ToolProfitBreakdown, Arguments: json.RawMessage(`{not-json}`)})
+	badInvBytes, _ := json.Marshal(extsdk.ToolInvocation{
+		ToolName:  ToolProfitBreakdown,
+		Arguments: json.RawMessage(`{not-json}`),
+		Principal: testAdminPrincipal(),
+	})
 	if _, rpcErr := plug.Dispatch(ctx, wireclient.MethodToolInvoke, badInvBytes); rpcErr == nil || rpcErr.Code != wireclient.CodeInvalidParams {
 		t.Fatalf("expected CodeInvalidParams, got %v", rpcErr)
 	}
@@ -829,11 +833,27 @@ func TestValidationErrors_GroupBy_AllHTTPRoutes_AndSecretScrubbing(t *testing.T)
 	}
 }
 
+func testAdminPrincipal() extsdk.Principal {
+	return extsdk.Principal{
+		UserID:    "u_ceo_admin",
+		OrgID:     "org_acme",
+		SpaceSlug: "sp_exec",
+		Role:      extsdk.RoleAdmin,
+		Scopes:    []string{"space:read", "space:write", "space:admin"},
+	}
+}
+
 func invokeWireTool(t *testing.T, plug *Plugin, ctx context.Context, toolName string, args json.RawMessage) extsdk.ToolResult {
+	t.Helper()
+	return invokeWireToolWithPrincipal(t, plug, ctx, toolName, args, testAdminPrincipal())
+}
+
+func invokeWireToolWithPrincipal(t *testing.T, plug *Plugin, ctx context.Context, toolName string, args json.RawMessage, principal extsdk.Principal) extsdk.ToolResult {
 	t.Helper()
 	invBytes, err := json.Marshal(extsdk.ToolInvocation{
 		ToolName:  toolName,
 		Arguments: args,
+		Principal: principal,
 	})
 	if err != nil {
 		t.Fatalf("marshal invocation: %v", err)
@@ -850,6 +870,14 @@ func invokeWireTool(t *testing.T, plug *Plugin, ctx context.Context, toolName st
 }
 
 func invokeWireHTTP(t *testing.T, plug *Plugin, ctx context.Context, req wireclient.HTTPInvokeParams) wireclient.HTTPInvokeResult {
+	t.Helper()
+	if req.Principal.UserID == "" && !req.Principal.IsPublicChannelPrincipal() {
+		req.Principal = testAdminPrincipal()
+	}
+	return invokeWireHTTPRaw(t, plug, ctx, req)
+}
+
+func invokeWireHTTPRaw(t *testing.T, plug *Plugin, ctx context.Context, req wireclient.HTTPInvokeParams) wireclient.HTTPInvokeResult {
 	t.Helper()
 	reqBytes, err := json.Marshal(req)
 	if err != nil {

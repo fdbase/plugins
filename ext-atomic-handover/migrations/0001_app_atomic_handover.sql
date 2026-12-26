@@ -1,12 +1,16 @@
 -- ext-atomic-handover PostgreSQL 17 isolated schema DDL (app_atomic_handover)
 -- Strict L2 invariants:
 --   1. Idempotent (IF NOT EXISTS on all objects)
---   2. Schema-agnostic DDL (host provisions schema & pins search_path)
---   3. Zero cross-schema references or foreign keys
+--   2. Isolated app_atomic_handover schema with zero cross-schema references or foreign keys
+--   3. Tenant columns (org_id, space_id) on every table for PG17 FORCE RLS
 --   4. Exact integer-cent BIGINT monetary columns
+
+CREATE SCHEMA IF NOT EXISTS app_atomic_handover;
 
 CREATE TABLE IF NOT EXISTS handover_plans (
     plan_id            TEXT PRIMARY KEY,
+    org_id             TEXT        NOT NULL DEFAULT '',
+    space_id           TEXT        NOT NULL DEFAULT '',
     handover_type      TEXT        NOT NULL,
     status             TEXT        NOT NULL,
     reason             TEXT        NOT NULL DEFAULT '',
@@ -42,6 +46,8 @@ CREATE INDEX IF NOT EXISTS idx_handover_plans_created_plan
 
 CREATE TABLE IF NOT EXISTS handover_live_assets (
     asset_id         TEXT PRIMARY KEY,
+    org_id           TEXT        NOT NULL DEFAULT '',
+    space_id         TEXT        NOT NULL DEFAULT '',
     asset_type       TEXT        NOT NULL,
     title            TEXT        NOT NULL DEFAULT '',
     current_owner_id TEXT        NOT NULL DEFAULT '',
@@ -63,6 +69,8 @@ CREATE INDEX IF NOT EXISTS idx_handover_live_assets_last_plan
 
 CREATE TABLE IF NOT EXISTS handover_snapshots (
     id            BIGSERIAL   PRIMARY KEY,
+    org_id        TEXT        NOT NULL DEFAULT '',
+    space_id      TEXT        NOT NULL DEFAULT '',
     plan_id       TEXT        NOT NULL REFERENCES handover_plans(plan_id) ON DELETE CASCADE,
     execution_id  TEXT        NOT NULL,
     asset_id      TEXT        NOT NULL,
@@ -86,6 +94,8 @@ CREATE INDEX IF NOT EXISTS idx_handover_snapshots_plan
 
 CREATE TABLE IF NOT EXISTS handover_audit_logs (
     plan_id          TEXT        NOT NULL REFERENCES handover_plans(plan_id) ON DELETE CASCADE,
+    org_id           TEXT        NOT NULL DEFAULT '',
+    space_id         TEXT        NOT NULL DEFAULT '',
     seq              INT         NOT NULL,
     event_id         TEXT        NOT NULL,
     event_type       TEXT        NOT NULL,
@@ -107,6 +117,8 @@ CREATE INDEX IF NOT EXISTS idx_handover_audit_logs_plan_seq
 
 CREATE TABLE IF NOT EXISTS handover_playbooks (
     playbook_id         TEXT PRIMARY KEY,
+    org_id              TEXT        NOT NULL DEFAULT '',
+    space_id            TEXT        NOT NULL DEFAULT '',
     plan_id             TEXT        NOT NULL UNIQUE REFERENCES handover_plans(plan_id) ON DELETE CASCADE,
     reference_date      TEXT        NOT NULL DEFAULT '',
     customer_count      INT         NOT NULL DEFAULT 0,

@@ -15,6 +15,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 func testMemberPrincipal(userID string) extsdk.Principal {
@@ -223,22 +224,22 @@ func TestWebStaticAssetsServing_AndSecurityAndToneUIGates(t *testing.T) {
 
 func TestMigrationsSQLLintAndL2ManifestContract(t *testing.T) {
 	migs, err := LoadMigrations()
-	if err != nil || len(migs) == 0 {
+	if err != nil || len(migs) < 2 {
 		t.Fatalf("LoadMigrations failed: err=%v count=%d", err, len(migs))
 	}
 	if migs[0].Name != "0001_app_external_portal.sql" {
 		t.Fatalf("unexpected first migration name: %q", migs[0].Name)
 	}
-	sqlText := migs[0].SQL
-	lowerSQL := strings.ToLower(sqlText)
-	if strings.Contains(lowerSQL, "create schema") {
-		t.Fatalf("migration must NEVER contain CREATE SCHEMA")
+	if err := appstorekit.AuditRLSMigrations(AppExternalPortalSchemaName, migs, AppExternalPortalTableNames); err != nil {
+		t.Fatalf("AuditRLSMigrations failed: %v", err)
 	}
-	if strings.Contains(lowerSQL, "public.") {
-		t.Fatalf("migration must NEVER reference public schema")
+	for _, mig := range migs {
+		if strings.Contains(strings.ToLower(mig.SQL), "public.") {
+			t.Fatalf("migration %s must NEVER reference public schema", mig.Name)
+		}
 	}
 	for _, tbl := range AppExternalPortalTableNames {
-		if !strings.Contains(sqlText, "CREATE TABLE IF NOT EXISTS "+tbl) {
+		if !strings.Contains(migs[0].SQL, "CREATE TABLE IF NOT EXISTS "+tbl) {
 			t.Fatalf("migration missing idempotent table %s", tbl)
 		}
 	}

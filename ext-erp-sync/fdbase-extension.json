@@ -99,6 +99,7 @@
   },
   "provides": [
     "cap.erp.sync/v1",
+    "cap.wire.ontology_provider/v1",
     "http.invoke",
     "http.assets",
     "fdb.tool.provider",
@@ -206,7 +207,9 @@
         "nav_key": "ext-erp-sync",
         "route_slugs": [
           "ext-erp-sync"
-        ]
+        ],
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-erp-sync/mobile/summary"
       }
     },
     {
@@ -235,7 +238,8 @@
           "web",
           "desktop"
         ],
-        "mobile_fallback": "summary_card",
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-erp-sync/mobile/summary",
         "api_base": "/api/v1/ext/routes/ext-erp-sync",
         "static_base": "/apps/ext-erp-sync"
       }

@@ -170,7 +170,9 @@
         "nav_key": "ext-ai-ledger",
         "route_slugs": [
           "ext-ai-ledger"
-        ]
+        ],
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-ai-ledger/mobile/summary"
       }
     },
     {
@@ -199,7 +201,8 @@
           "web",
           "desktop"
         ],
-        "mobile_fallback": "summary_card",
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-ai-ledger/mobile/summary",
         "api_base": "/api/v1/ext/routes/ext-ai-ledger",
         "static_base": "/apps/ext-ai-ledger"
       }

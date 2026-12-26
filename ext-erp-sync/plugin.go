@@ -16,6 +16,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 const (
@@ -38,6 +39,8 @@ type Config struct {
 	SocketPath        string
 	Token             string
 	DatabaseURL       string
+	DevEphemeral      bool
+	SecretBox         *appstorekit.SecretBox
 	HeartbeatInterval time.Duration
 	DefaultBatchLimit int
 	DefaultTimeoutSec int
@@ -85,15 +88,25 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 	store := cfg.Store
 	if store == nil {
 		if strings.TrimSpace(cfg.DatabaseURL) != "" {
+			box := cfg.SecretBox
+			if box == nil {
+				var boxErr error
+				box, boxErr = appstorekit.NewSecretBoxFromEnv(cfg.Token)
+				if boxErr != nil {
+					return nil, fmt.Errorf("init app_erp_sync secretbox (set %s or FDBASE_PLUGIN_TOKEN): %w", appstorekit.EnvSecretKey, boxErr)
+				}
+			}
 			initCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			pgStore, err := NewPGStore(initCtx, cfg.DatabaseURL)
+			pgStore, err := NewPGStore(initCtx, cfg.DatabaseURL, box)
 			if err != nil {
 				return nil, fmt.Errorf("init app_erp_sync pg17 store: %s", ScrubSecrets(err.Error(), cfg.DatabaseURL, cfg.Token))
 			}
 			store = pgStore
+		} else if cfg.DevEphemeral {
+			store = NewMemStoreWithSecretBox(cfg.SecretBox)
 		} else {
-			store = NewMemStore()
+			return nil, appstorekit.ErrDatabaseURLRequired
 		}
 	}
 
@@ -144,12 +157,16 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			"cap.erp.sync/v1",
+			"cap.wire.ontology_provider/v1",
 			"http.assets",
 			wireclient.MethodHTTPInvoke,
 			wireclient.MethodToolList,
 			wireclient.MethodToolInvoke,
 			wireclient.MethodPluginHealth,
 			wireclient.MethodRPCCancel,
+			wireclient.MethodOntologyQuery,
+			wireclient.MethodOntologyGet,
+			wireclient.MethodOntologyMutate,
 		},
 		Reconnect: cfg.Dialer == nil,
 		Dialer:    p.wrapDialer(cfg),
@@ -173,7 +190,10 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 			},
 		}
 	}).HandleTools(ERPToolSpecs(cfg.Slug), p.executeTool).
-		HandleHTTP(p.handleWireHTTP)
+		HandleHTTP(p.handleWireHTTP).
+		HandleOntologyQuery(p.handleOntologyQuery).
+		HandleOntologyGet(p.handleOntologyGet).
+		HandleOntologyMutate(p.handleOntologyMutate)
 
 	return p, nil
 }
@@ -349,10 +369,20 @@ func (p *Plugin) scrub(msg string) string {
 }
 
 func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
-	actor := strings.TrimSpace(inv.Principal.UserID)
-	if actor == "" {
-		actor = "system"
+	principal := inv.Principal
+	if extsdk.IsPublicChannelVisibility(inv.ConversationVisibility) && !principal.IsPublicChannelPrincipal() {
+		principal = extsdk.DerivePublicChannelPrincipal(principal, inv.SpaceSlug, nil)
 	}
+	isWriteTool := inv.ToolName == ToolERPUpsertConnection || inv.ToolName == ToolERPSyncRun || inv.ToolName == ToolERPResolveConflict
+	if err := checkAuth(principal, isWriteTool); err != nil {
+		return &extsdk.ToolResult{IsError: true, Content: p.scrub(err.Error())}, nil
+	}
+	tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, principal)
+	if err != nil {
+		return &extsdk.ToolResult{IsError: true, Content: p.scrub(err.Error())}, nil
+	}
+	ctx = tenantCtx
+	actor := strings.TrimSpace(principal.UserID)
 	switch inv.ToolName {
 	case ToolERPUpsertConnection:
 		var in UpsertConnectionInput
@@ -503,9 +533,20 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 	}
 
 	// 4. All business REST endpoints require authenticated internal principal (zero channel_public).
+	if apiPath == "/mobile/summary" {
+		if method != http.MethodGet {
+			return jsonHTTPResult(http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"}), nil
+		}
+		return p.handleMobileSummary(ctx, req.Principal, nil), nil
+	}
 	if err := checkAuth(req.Principal, isWriteMethod(method, apiPath)); err != nil {
 		return p.errorHTTPResult(err), nil
 	}
+	tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+	if err != nil {
+		return p.errorHTTPResult(err), nil
+	}
+	ctx = tenantCtx
 
 	queryVals, _ := url.ParseQuery(req.Query)
 	segs := splitPathSegments(apiPath)
@@ -680,6 +721,9 @@ func isWriteMethod(method, apiPath string) bool {
 }
 
 func checkAuth(pr extsdk.Principal, requireWrite bool) error {
+	if requireWrite {
+		return appstorekit.RequireAdminAccess(pr)
+	}
 	if strings.TrimSpace(pr.UserID) == "" {
 		return ErrUnauthorized
 	}
@@ -687,12 +731,7 @@ func checkAuth(pr extsdk.Principal, requireWrite bool) error {
 	if pr.IsPublicChannelPrincipal() || role == "channel_public" || role == "guest" {
 		return fmt.Errorf("%w: public channel principals cannot access ERP sync endpoints", ErrForbidden)
 	}
-	if requireWrite {
-		if !pr.HasMinRole(extsdk.RoleAdmin) {
-			return fmt.Errorf("%w: admin role required for ERP sync write operations", ErrForbidden)
-		}
-	}
-	return nil
+	return appstorekit.RequireReadAccess(pr)
 }
 
 func decodeHTTPJSON(raw json.RawMessage, dst any) error {
@@ -724,12 +763,15 @@ func (p *Plugin) errorHTTPResult(err error) wireclient.HTTPInvokeResult {
 	status := http.StatusInternalServerError
 	code := "INTERNAL_ERROR"
 	switch {
-	case errors.Is(err, ErrUnauthorized):
+	case errors.Is(err, ErrUnauthorized), errors.Is(err, appstorekit.ErrUnauthenticated):
 		status = http.StatusUnauthorized
 		code = "UNAUTHORIZED"
-	case errors.Is(err, ErrForbidden):
+	case errors.Is(err, ErrForbidden), errors.Is(err, appstorekit.ErrForbidden), errors.Is(err, appstorekit.ErrPublicChannelWriteDenied):
 		status = http.StatusForbidden
 		code = "FORBIDDEN"
+	case errors.Is(err, appstorekit.ErrMissingTenantScope):
+		status = http.StatusBadRequest
+		code = "MISSING_TENANT_SCOPE"
 	case errors.Is(err, ErrNotFound):
 		status = http.StatusNotFound
 		code = "NOT_FOUND"

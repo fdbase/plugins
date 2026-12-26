@@ -19,8 +19,20 @@ func fixedNow() time.Time {
 	return time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 }
 
+func testAdminPrincipal() extsdk.Principal {
+	return extsdk.Principal{
+		UserID:    "usr-admin-1",
+		OrgID:     "org-ledger-a",
+		SpaceSlug: "space-finance",
+		Role:      extsdk.RoleAdmin,
+	}
+}
+
 func invokeWireHTTP(t *testing.T, p *Plugin, ctx context.Context, req wireclient.HTTPInvokeParams) wireclient.HTTPInvokeResult {
 	t.Helper()
+	if req.Principal.UserID == "" && req.Principal.OrgID == "" && req.Principal.SpaceSlug == "" && req.Principal.Role == "" {
+		req.Principal = testAdminPrincipal()
+	}
 	rawParams, err := json.Marshal(req)
 	if err != nil {
 		t.Fatalf("marshal http params: %v", err)
@@ -45,6 +57,7 @@ func invokeTool(t *testing.T, p *Plugin, ctx context.Context, toolName string, a
 	rawParams, err := json.Marshal(extsdk.ToolInvocation{
 		ToolName:  toolName,
 		Arguments: rawArgs,
+		Principal: testAdminPrincipal(),
 	})
 	if err != nil {
 		t.Fatalf("marshal tool invocation: %v", err)
@@ -138,7 +151,7 @@ func TestIntegerMicroUnitArithmeticPrecision(t *testing.T) {
 }
 
 func TestLedgerTools_EndToEnd_Idempotency_Alerts_AndExports(t *testing.T) {
-	plug, err := NewPlugin(Config{Now: fixedNow})
+	plug, err := NewPlugin(Config{Now: fixedNow, DevEphemeral: true})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
 	}
@@ -328,7 +341,7 @@ func TestLedgerTools_EndToEnd_Idempotency_Alerts_AndExports(t *testing.T) {
 }
 
 func TestConcurrentIngestionAndDedupUnderRace(t *testing.T) {
-	plug, err := NewPlugin(Config{Now: fixedNow})
+	plug, err := NewPlugin(Config{Now: fixedNow, DevEphemeral: true})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
 	}
@@ -373,7 +386,7 @@ func TestConcurrentIngestionAndDedupUnderRace(t *testing.T) {
 }
 
 func TestHTTPEndpoints_DemoSeed_Settings_Pricing_AndCSVDownload(t *testing.T) {
-	plug, err := NewPlugin(Config{Now: fixedNow})
+	plug, err := NewPlugin(Config{Now: fixedNow, DevEphemeral: true})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
 	}

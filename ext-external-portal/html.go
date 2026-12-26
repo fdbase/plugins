@@ -446,9 +446,10 @@ const portalPageTemplateHTML = `<!DOCTYPE html>
       }).catch(function(){ msg.textContent = "网络异常，请稍后重试。"; });
     });
   }
-  bindForm("dispute-form", "./api/disputes", "dispute-msg");
-  bindForm("comment-form", "./api/comments", "comment-msg");
-  bindForm("signoff-form", "./api/signoff", "signoff-msg");
+  var basePath = window.location.pathname.replace(/\/+$/, "").replace(/\/(portal|p|view)$/, "");
+  bindForm("dispute-form", basePath + "/api/disputes", "dispute-msg");
+  bindForm("comment-form", basePath + "/api/comments", "comment-msg");
+  bindForm("signoff-form", basePath + "/api/signoff", "signoff-msg");
 })();
 </script>
 {{end}}

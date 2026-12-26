@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -23,20 +24,20 @@ func normalizeStoreConfig(cfg StoreConfig) StoreConfig {
 	return cfg
 }
 
-// ExamStorage abstracts in-memory and isolated PG17 persistence for ext-ai-exam-bench.
+// ExamStorage abstracts tenant-scoped in-memory and isolated PG17 persistence for ext-ai-exam-bench.
 type ExamStorage interface {
 	Mode() string
 	Close()
 	Stats() (suites, runs, passed, blocked, hold int)
-	UpsertSuite(in UpsertSuiteInput) (*ExamSuite, error)
-	GetSuite(idOrSlug string) (*ExamSuite, error)
-	ListSuites() ([]*ExamSuite, error)
-	RunExam(in RunExamInput) (*RunExamOutput, error)
-	GetRun(runID string) (*ExamRun, error)
-	ListRuns(in ListRunsInput) (*ListRunsOutput, error)
-	CompareRuns(in CompareRunsInput) (*RunComparison, error)
-	CertifyGate(in CertifyGateInput) (*CertificationRecord, error)
-	ListCertifications(runID string) ([]*CertificationRecord, error)
+	UpsertSuite(ctx context.Context, in UpsertSuiteInput) (*ExamSuite, error)
+	GetSuite(ctx context.Context, idOrSlug string) (*ExamSuite, error)
+	ListSuites(ctx context.Context) ([]*ExamSuite, error)
+	RunExam(ctx context.Context, in RunExamInput) (*RunExamOutput, error)
+	GetRun(ctx context.Context, runID string) (*ExamRun, error)
+	ListRuns(ctx context.Context, in ListRunsInput) (*ListRunsOutput, error)
+	CompareRuns(ctx context.Context, in CompareRunsInput) (*RunComparison, error)
+	CertifyGate(ctx context.Context, in CertifyGateInput) (*CertificationRecord, error)
+	ListCertifications(ctx context.Context, runID string) ([]*CertificationRecord, error)
 }
 
 func evaluateCertificationDecision(run *ExamRun, baseline *ExamRun, in CertifyGateInput, certID string, now time.Time) (*CertificationRecord, error) {

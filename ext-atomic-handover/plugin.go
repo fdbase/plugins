@@ -12,6 +12,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 // Config configures the ext-atomic-handover sidecar plugin.
@@ -33,7 +34,8 @@ type Config struct {
 	Dialer                  func(ctx context.Context) (wireclient.Transport, error)
 }
 
-// Plugin serves the 5 employee handover tools, REST API routes, and embedded Tone UI over FDBase ext/wire v2.
+// Plugin serves the 5 employee handover tools, REST API routes, mobile Tone IR summary,
+// ontology provider hooks, and embedded Tone UI over FDBase ext/wire v2.
 type Plugin struct {
 	cfg        Config
 	manifestV1 *extsdk.Manifest
@@ -54,7 +56,7 @@ func loadEmbeddedManifest() (*extsdk.Manifest, *extsdk.ManifestV2, error) {
 }
 
 // NewPlugin validates the embedded manifest, initializes dual-mode storage & engine,
-// and wires ext/wire v2 handlers (tools, HTTP API, and static web assets).
+// and wires ext/wire v2 handlers (tools, HTTP API, mobile Tone IR, ontology provider, and static web assets).
 func NewPlugin(cfg Config) (*Plugin, error) {
 	m1, m2, err := loadEmbeddedManifest()
 	if err != nil {
@@ -150,23 +152,26 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			"cap.handover.atomic/v1",
+			"cap.wire.ontology_provider/v1",
 			"http.assets",
 			wireclient.MethodToolList,
 			wireclient.MethodToolInvoke,
 			wireclient.MethodHTTPInvoke,
 			wireclient.MethodPluginHealth,
 			wireclient.MethodRPCCancel,
+			wireclient.MethodOntologyQuery,
+			wireclient.MethodOntologyGet,
+			wireclient.MethodOntologyMutate,
 		},
 		Reconnect: cfg.Dialer == nil,
 		Dialer:    p.wrapDialer(cfg),
 	})
 
 	p.client.HandleHealth(func(_ context.Context) extsdk.HealthStatus {
-		st := p.store.Stats()
 		return extsdk.HealthStatus{
 			Healthy:   true,
 			State:     "ready",
-			Message:   fmt.Sprintf("ext-atomic-handover ready (plans=%d, executed=%d, assets=%d)", st.TotalPlans, st.ExecutedPlans, st.TrackedAssets),
+			Message:   "ext-atomic-handover ready",
 			CheckedAt: p.now().UTC(),
 			Details: map[string]string{
 				"slug":         p.cfg.Slug,
@@ -176,7 +181,10 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 			},
 		}
 	}).HandleTools(HandoverToolSpecs(cfg.Slug), p.executeTool).
-		HandleHTTP(p.handleWireHTTP)
+		HandleHTTP(p.handleWireHTTP).
+		HandleOntologyQuery(p.handleOntologyQuery).
+		HandleOntologyGet(p.handleOntologyGet).
+		HandleOntologyMutate(p.handleOntologyMutate)
 
 	return p, nil
 }
@@ -377,17 +385,37 @@ func (p *Plugin) Dispatch(ctx context.Context, method string, params json.RawMes
 	return p.client.Dispatch(ctx, method, params)
 }
 
-func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
+func resolveHandoverToolPrincipal(inv extsdk.ToolInvocation) extsdk.Principal {
+	principal := inv.Principal
+	if extsdk.IsPublicChannelVisibility(inv.ConversationVisibility) && !principal.IsPublicChannelPrincipal() {
+		principal = extsdk.DerivePublicChannelPrincipal(principal, inv.SpaceSlug, nil)
+	}
+	if principal.SpaceSlug == "" && strings.TrimSpace(inv.SpaceSlug) != "" {
+		principal.SpaceSlug = strings.TrimSpace(inv.SpaceSlug)
+	}
+	return principal
+}
+
+func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
+	principal := resolveHandoverToolPrincipal(inv)
+
 	switch inv.ToolName {
 	case ToolCreatePlan:
+		if err := appstorekit.RequireWriteAccess(principal); err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
+		txCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, principal)
+		if err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
 		var req CreatePlanRequest
 		if err := json.Unmarshal(inv.Arguments, &req); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
-		if req.CreatedBy == "" && inv.Principal.UserID != "" {
-			req.CreatedBy = inv.Principal.UserID
+		if req.CreatedBy == "" && principal.UserID != "" {
+			req.CreatedBy = principal.UserID
 		}
-		plan, err := p.engine.CreatePlan(req)
+		plan, err := p.engine.CreatePlan(txCtx, req)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
@@ -397,14 +425,21 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		return &extsdk.ToolResult{Content: summary, Data: raw}, nil
 
 	case ToolExecute:
+		if err := appstorekit.RequireWriteAccess(principal); err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
+		txCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, principal)
+		if err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
 		var req ExecutePlanRequest
 		if err := json.Unmarshal(inv.Arguments, &req); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
-		if req.Executor == "" && inv.Principal.UserID != "" {
-			req.Executor = inv.Principal.UserID
+		if req.Executor == "" && principal.UserID != "" {
+			req.Executor = principal.UserID
 		}
-		res, err := p.engine.ExecutePlan(req)
+		res, err := p.engine.ExecutePlan(txCtx, req)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
@@ -418,14 +453,21 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		return &extsdk.ToolResult{Content: summary, Data: raw}, nil
 
 	case ToolRollback:
+		if err := appstorekit.RequireWriteAccess(principal); err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
+		txCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, principal)
+		if err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
 		var req RollbackPlanRequest
 		if err := json.Unmarshal(inv.Arguments, &req); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
-		if req.Operator == "" && inv.Principal.UserID != "" {
-			req.Operator = inv.Principal.UserID
+		if req.Operator == "" && principal.UserID != "" {
+			req.Operator = principal.UserID
 		}
-		res, err := p.engine.RollbackPlan(req)
+		res, err := p.engine.RollbackPlan(txCtx, req)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
@@ -439,11 +481,18 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		return &extsdk.ToolResult{Content: summary, Data: raw}, nil
 
 	case ToolGeneratePlaybook:
+		if err := appstorekit.RequireReadAccess(principal); err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
+		txCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, principal)
+		if err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
 		var req PlaybookRequest
 		if err := json.Unmarshal(inv.Arguments, &req); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
-		res, err := p.engine.GeneratePlaybook(req)
+		res, err := p.engine.GeneratePlaybook(txCtx, req)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
@@ -453,13 +502,20 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		return &extsdk.ToolResult{Content: summary, Data: raw}, nil
 
 	case ToolGetAuditReport:
+		if err := appstorekit.RequireReadAccess(principal); err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
+		txCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, principal)
+		if err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
 		var req AuditReportRequest
 		if len(inv.Arguments) > 0 {
 			if err := json.Unmarshal(inv.Arguments, &req); err != nil {
 				return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 			}
 		}
-		res, err := p.engine.GetAuditReport(req)
+		res, err := p.engine.GetAuditReport(txCtx, req)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
@@ -478,9 +534,23 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 	}
 }
 
+func handoverAuthErrorResponse(err error) wireclient.HTTPInvokeResult {
+	status := http.StatusForbidden
+	if errors.Is(err, appstorekit.ErrUnauthenticated) {
+		status = http.StatusUnauthorized
+	}
+	return wireclient.JSONResponse(status, map[string]string{"error": err.Error()})
+}
+
 func (p *Plugin) httpErrorResponse(err error) wireclient.HTTPInvokeResult {
 	status := http.StatusInternalServerError
 	switch {
+	case errors.Is(err, appstorekit.ErrUnauthenticated):
+		status = http.StatusUnauthorized
+	case errors.Is(err, appstorekit.ErrForbidden),
+		errors.Is(err, appstorekit.ErrPublicChannelWriteDenied),
+		errors.Is(err, appstorekit.ErrMissingTenantScope):
+		status = http.StatusForbidden
 	case errors.Is(err, ErrPlanNotFound):
 		status = http.StatusNotFound
 	case errors.Is(err, ErrInvalidInput):

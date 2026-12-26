@@ -15,6 +15,16 @@ import (
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
 )
 
+func testMemberPrincipal(userID string) extsdk.Principal {
+	return extsdk.Principal{
+		UserID:    userID,
+		OrgID:     "org_acme",
+		SpaceSlug: "space_sales",
+		Role:      extsdk.RoleMember,
+		Scopes:    []string{"space:read", "space:write"},
+	}
+}
+
 func fixedNow() time.Time {
 	return time.Date(2026, time.May, 11, 10, 30, 0, 0, time.UTC) // 2026-W20 (Monday)
 }
@@ -692,12 +702,13 @@ func TestHTTPInvokeRoutesAndConcurrentRace(t *testing.T) {
 	}
 
 	// 2. POST /ingest using Principal.UserID fallback for owner
+	pHTTP := testMemberPrincipal("user_http_1")
 	bodyIn, _ := json.Marshal(IngestInput{
 		SourceType: SourceTypeEmail,
 		RawText:    "Customer: HTTP Client Ltd\n1. Widget X - 20 pcs x $30.00 = $600.00\nTotal: $600.00",
 	})
 	ingRes := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Principal: extsdk.Principal{UserID: "user_http_1"},
+		Principal: pHTTP,
 		Method:    http.MethodPost,
 		Path:      "/ingest",
 		Body:      bodyIn,
@@ -713,16 +724,18 @@ func TestHTTPInvokeRoutesAndConcurrentRace(t *testing.T) {
 
 	// 3. GET /drafts & GET /drafts/{id}
 	listRes := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Method: http.MethodGet,
-		Path:   "/drafts",
-		Query:  "status=pending&owner=user_http_1",
+		Principal: pHTTP,
+		Method:    http.MethodGet,
+		Path:      "/drafts",
+		Query:     "status=pending&owner=user_http_1",
 	})
 	if listRes.StatusCode != http.StatusOK {
 		t.Fatalf("GET /drafts status=%d", listRes.StatusCode)
 	}
 	getRes := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Method: http.MethodGet,
-		Path:   "/drafts/" + ingOut.Draft.ID,
+		Principal: pHTTP,
+		Method:    http.MethodGet,
+		Path:      "/drafts/" + ingOut.Draft.ID,
 	})
 	if getRes.StatusCode != http.StatusOK {
 		t.Fatalf("GET /drafts/{id} status=%d", getRes.StatusCode)
@@ -730,7 +743,7 @@ func TestHTTPInvokeRoutesAndConcurrentRace(t *testing.T) {
 
 	// 4. POST /drafts/{id}/confirm
 	confRes := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Principal: extsdk.Principal{UserID: "approver_1"},
+		Principal: testMemberPrincipal("approver_1"),
 		Method:    http.MethodPost,
 		Path:      "/drafts/" + ingOut.Draft.ID + "/confirm",
 		Body:      json.RawMessage(`{"language":"zh-CN"}`),
@@ -741,9 +754,10 @@ func TestHTTPInvokeRoutesAndConcurrentRace(t *testing.T) {
 
 	// 5. POST /drafts/{id}/reject on confirmed draft -> 409 Conflict
 	rejRes := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Method: http.MethodPost,
-		Path:   "/drafts/" + ingOut.Draft.ID + "/reject",
-		Body:   json.RawMessage(`{"reason":"too late"}`),
+		Principal: pHTTP,
+		Method:    http.MethodPost,
+		Path:      "/drafts/" + ingOut.Draft.ID + "/reject",
+		Body:      json.RawMessage(`{"reason":"too late"}`),
 	})
 	if rejRes.StatusCode != http.StatusConflict {
 		t.Fatalf("expected 409 Conflict rejecting confirmed draft, got %d", rejRes.StatusCode)
@@ -751,17 +765,19 @@ func TestHTTPInvokeRoutesAndConcurrentRace(t *testing.T) {
 
 	// 6. GET /drafts/{id}/quote & GET /reports/weekly
 	qRes := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Method: http.MethodGet,
-		Path:   "/drafts/" + ingOut.Draft.ID + "/quote",
-		Query:  "lang=en&valid_days=20",
+		Principal: pHTTP,
+		Method:    http.MethodGet,
+		Path:      "/drafts/" + ingOut.Draft.ID + "/quote",
+		Query:     "lang=en&valid_days=20",
 	})
 	if qRes.StatusCode != http.StatusOK {
 		t.Fatalf("GET /quote status=%d", qRes.StatusCode)
 	}
 	wRes := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Method: http.MethodGet,
-		Path:   "/reports/weekly",
-		Query:  "week=2026-W20&owner=user_http_1",
+		Principal: pHTTP,
+		Method:    http.MethodGet,
+		Path:      "/reports/weekly",
+		Query:     "week=2026-W20&owner=user_http_1",
 	})
 	if wRes.StatusCode != http.StatusOK {
 		t.Fatalf("GET /reports/weekly status=%d", wRes.StatusCode)
@@ -814,9 +830,15 @@ func TestHTTPInvokeRoutesAndConcurrentRace(t *testing.T) {
 
 func invokeWireTool(t *testing.T, plug *Plugin, ctx context.Context, toolName string, args json.RawMessage) extsdk.ToolResult {
 	t.Helper()
+	return invokeWireToolWithPrincipal(t, plug, ctx, testMemberPrincipal("user_test"), toolName, args)
+}
+
+func invokeWireToolWithPrincipal(t *testing.T, plug *Plugin, ctx context.Context, principal extsdk.Principal, toolName string, args json.RawMessage) extsdk.ToolResult {
+	t.Helper()
 	invBytes, err := json.Marshal(extsdk.ToolInvocation{
 		ToolName:  toolName,
 		Arguments: args,
+		Principal: principal,
 	})
 	if err != nil {
 		t.Fatalf("marshal invocation: %v", err)

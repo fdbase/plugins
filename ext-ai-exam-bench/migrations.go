@@ -3,11 +3,8 @@ package main
 import (
 	"context"
 	"embed"
-	"fmt"
-	"io/fs"
-	"sort"
-	"strings"
 
+	"github.com/fdbase/plugins/internal/appstorekit"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -25,58 +22,18 @@ var AppExamBenchTableNames = []string{
 }
 
 // MigrationFile represents a single embedded SQL migration script.
-type MigrationFile struct {
-	Name string
-	SQL  string
-}
+type MigrationFile = appstorekit.MigrationFile
 
 // LoadMigrations reads and returns all embedded SQL migrations in deterministic lexical order.
 func LoadMigrations() ([]MigrationFile, error) {
-	entries, err := fs.ReadDir(embeddedMigrationsFS, "migrations")
-	if err != nil {
-		return nil, fmt.Errorf("read embedded migrations: %w", err)
-	}
-	names := make([]string, 0, len(entries))
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".sql") {
-			continue
-		}
-		names = append(names, e.Name())
-	}
-	sort.Strings(names)
-	out := make([]MigrationFile, 0, len(names))
-	for _, name := range names {
-		raw, err := fs.ReadFile(embeddedMigrationsFS, "migrations/"+name)
-		if err != nil {
-			return nil, fmt.Errorf("read migration %s: %w", name, err)
-		}
-		out = append(out, MigrationFile{Name: name, SQL: string(raw)})
-	}
-	return out, nil
+	return appstorekit.LoadMigrationsFromFS(embeddedMigrationsFS, "migrations")
 }
 
 // RunPGMigrations applies all embedded DDL migrations strictly inside schema `app_ai_exam_bench`.
 func RunPGMigrations(ctx context.Context, pool *pgxpool.Pool) error {
-	if pool == nil {
-		return fmt.Errorf("pgx pool is nil")
-	}
 	migrations, err := LoadMigrations()
 	if err != nil {
 		return err
 	}
-	conn, err := pool.Acquire(ctx)
-	if err != nil {
-		return fmt.Errorf("acquire connection for migrations: %w", err)
-	}
-	defer conn.Release()
-
-	if _, err := conn.Exec(ctx, "SET search_path TO "+AppExamBenchSchemaName); err != nil {
-		return fmt.Errorf("pin search_path to %s: %w", AppExamBenchSchemaName, err)
-	}
-	for _, m := range migrations {
-		if _, err := conn.Exec(ctx, m.SQL); err != nil {
-			return fmt.Errorf("apply migration %s: %w", m.Name, err)
-		}
-	}
-	return nil
+	return appstorekit.RunMigrations(ctx, pool, AppExamBenchSchemaName, migrations)
 }

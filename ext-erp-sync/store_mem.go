@@ -7,23 +7,25 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
-// MemStore is a concurrency-safe in-memory ERPStore used when PostgreSQL 17 is not configured.
-type MemStore struct {
-	mu          sync.RWMutex
+type erpMemTenantPartition struct {
 	connections map[string]*ERPConnection
-	creds       map[string]ConnectionCredentials
-	cursors     map[string]*SyncCursor   // key: connID + "|" + entityType
+	encCreds    map[string]string // sealed "enc:v1:..." ciphertext or serialized via SecretBox
+	rawCreds    map[string]ConnectionCredentials
+	cursors     map[string]*SyncCursor // key: connID + "|" + entityType
 	runs        map[string]*SyncRunReport
 	records     map[string]*SyncedRecord // key: recordID
 	extIndex    map[string]string        // key: connID + "|" + entityType + "|" + externalID -> recordID
 }
 
-func NewMemStore() *MemStore {
-	return &MemStore{
+func newERPMemTenantPartition() *erpMemTenantPartition {
+	return &erpMemTenantPartition{
 		connections: make(map[string]*ERPConnection),
-		creds:       make(map[string]ConnectionCredentials),
+		encCreds:    make(map[string]string),
+		rawCreds:    make(map[string]ConnectionCredentials),
 		cursors:     make(map[string]*SyncCursor),
 		runs:        make(map[string]*SyncRunReport),
 		records:     make(map[string]*SyncedRecord),
@@ -31,8 +33,47 @@ func NewMemStore() *MemStore {
 	}
 }
 
-func (s *MemStore) StorageMode() string { return "memory" }
+// MemStore is a concurrency-safe, tenant-partitioned in-memory ERPStore used when --dev-ephemeral is set.
+type MemStore struct {
+	mu        sync.RWMutex
+	secretBox *appstorekit.SecretBox
+	tenants   map[string]*erpMemTenantPartition
+}
+
+func NewMemStore() *MemStore {
+	return &MemStore{
+		tenants: make(map[string]*erpMemTenantPartition),
+	}
+}
+
+func NewMemStoreWithSecretBox(box *appstorekit.SecretBox) *MemStore {
+	return &MemStore{
+		secretBox: box,
+		tenants:   make(map[string]*erpMemTenantPartition),
+	}
+}
+
+func (s *MemStore) StorageMode() string { return appstorekit.StorageModeMemory }
 func (s *MemStore) Close()              {}
+
+func erpTenantKey(scope appstorekit.TenantScope) string {
+	norm := scope.Normalized()
+	return norm.OrgID + "\x00" + norm.SpaceID
+}
+
+func (s *MemStore) partitionLocked(scope appstorekit.TenantScope) *erpMemTenantPartition {
+	k := erpTenantKey(scope)
+	p, ok := s.tenants[k]
+	if !ok {
+		p = newERPMemTenantPartition()
+		s.tenants[k] = p
+	}
+	return p
+}
+
+func (s *MemStore) partitionReadLocked(scope appstorekit.TenantScope) *erpMemTenantPartition {
+	return s.tenants[erpTenantKey(scope)]
+}
 
 func cursorKey(connID, entity string) string {
 	return connID + "|" + entity
@@ -42,12 +83,17 @@ func extRecordKey(connID, entity, extID string) string {
 	return connID + "|" + entity + "|" + extID
 }
 
-func (s *MemStore) UpsertConnection(_ context.Context, conn *ERPConnection, creds *ConnectionCredentials) (*ERPConnection, error) {
+func (s *MemStore) UpsertConnection(ctx context.Context, conn *ERPConnection, creds *ConnectionCredentials) (*ERPConnection, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	part := s.partitionLocked(scope)
 	cp := cloneConnection(conn)
-	if existing, ok := s.connections[cp.ConnectionID]; ok {
+	if existing, ok := part.connections[cp.ConnectionID]; ok {
 		cp.CreatedAt = existing.CreatedAt
 		if cp.CreatedBy == "" {
 			cp.CreatedBy = existing.CreatedBy
@@ -57,31 +103,66 @@ func (s *MemStore) UpsertConnection(_ context.Context, conn *ERPConnection, cred
 			cp.SecretMask = existing.SecretMask
 		}
 	}
-	s.connections[cp.ConnectionID] = cp
 	if creds != nil {
-		s.creds[cp.ConnectionID] = *creds
+		if s.secretBox != nil {
+			sealed, sealErr := sealERPCredentials(s.secretBox, *creds)
+			if sealErr != nil {
+				return nil, sealErr
+			}
+			part.encCreds[cp.ConnectionID] = sealed
+			delete(part.rawCreds, cp.ConnectionID)
+		} else {
+			part.rawCreds[cp.ConnectionID] = *creds
+		}
 	}
-	return s.attachCursorsLocked(cloneConnection(cp)), nil
+	part.connections[cp.ConnectionID] = cp
+	return s.attachCursorsLocked(part, cloneConnection(cp)), nil
 }
 
-func (s *MemStore) GetConnection(_ context.Context, connectionID string) (*ERPConnection, ConnectionCredentials, error) {
+func (s *MemStore) GetConnection(ctx context.Context, connectionID string) (*ERPConnection, ConnectionCredentials, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, ConnectionCredentials{}, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	conn, ok := s.connections[connectionID]
+	part := s.partitionReadLocked(scope)
+	if part == nil {
+		return nil, ConnectionCredentials{}, fmt.Errorf("%w: connection %s", ErrNotFound, connectionID)
+	}
+	conn, ok := part.connections[connectionID]
 	if !ok {
 		return nil, ConnectionCredentials{}, fmt.Errorf("%w: connection %s", ErrNotFound, connectionID)
 	}
-	return s.attachCursorsLocked(cloneConnection(conn)), s.creds[connectionID], nil
+	var creds ConnectionCredentials
+	if enc := part.encCreds[connectionID]; enc != "" && s.secretBox != nil {
+		unsealed, unsealErr := unsealERPCredentials(s.secretBox, enc)
+		if unsealErr != nil {
+			return nil, ConnectionCredentials{}, unsealErr
+		}
+		creds = unsealed
+	} else {
+		creds = part.rawCreds[connectionID]
+	}
+	return s.attachCursorsLocked(part, cloneConnection(conn)), creds, nil
 }
 
-func (s *MemStore) ListConnections(_ context.Context) ([]ERPConnection, error) {
+func (s *MemStore) ListConnections(ctx context.Context) ([]ERPConnection, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	out := make([]ERPConnection, 0, len(s.connections))
-	for _, conn := range s.connections {
-		out = append(out, *s.attachCursorsLocked(cloneConnection(conn)))
+	part := s.partitionReadLocked(scope)
+	if part == nil {
+		return []ERPConnection{}, nil
+	}
+	out := make([]ERPConnection, 0, len(part.connections))
+	for _, conn := range part.connections {
+		out = append(out, *s.attachCursorsLocked(part, cloneConnection(conn)))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
@@ -92,10 +173,10 @@ func (s *MemStore) ListConnections(_ context.Context) ([]ERPConnection, error) {
 	return out, nil
 }
 
-func (s *MemStore) attachCursorsLocked(conn *ERPConnection) *ERPConnection {
+func (s *MemStore) attachCursorsLocked(part *erpMemTenantPartition, conn *ERPConnection) *ERPConnection {
 	var curs []SyncCursor
 	prefix := conn.ConnectionID + "|"
-	for k, c := range s.cursors {
+	for k, c := range part.cursors {
 		if strings.HasPrefix(k, prefix) {
 			curs = append(curs, cloneCursor(*c))
 		}
@@ -105,40 +186,57 @@ func (s *MemStore) attachCursorsLocked(conn *ERPConnection) *ERPConnection {
 	return conn
 }
 
-func (s *MemStore) DeleteConnection(_ context.Context, connectionID string) error {
+func (s *MemStore) DeleteConnection(ctx context.Context, connectionID string) error {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, ok := s.connections[connectionID]; !ok {
+	part := s.partitionReadLocked(scope)
+	if part == nil {
 		return fmt.Errorf("%w: connection %s", ErrNotFound, connectionID)
 	}
-	delete(s.connections, connectionID)
-	delete(s.creds, connectionID)
+	if _, ok := part.connections[connectionID]; !ok {
+		return fmt.Errorf("%w: connection %s", ErrNotFound, connectionID)
+	}
+	delete(part.connections, connectionID)
+	delete(part.encCreds, connectionID)
+	delete(part.rawCreds, connectionID)
 	prefix := connectionID + "|"
-	for k := range s.cursors {
+	for k := range part.cursors {
 		if strings.HasPrefix(k, prefix) {
-			delete(s.cursors, k)
+			delete(part.cursors, k)
 		}
 	}
-	for id, run := range s.runs {
+	for id, run := range part.runs {
 		if run.ConnectionID == connectionID {
-			delete(s.runs, id)
+			delete(part.runs, id)
 		}
 	}
-	for id, rec := range s.records {
+	for id, rec := range part.records {
 		if rec.ConnectionID == connectionID {
-			delete(s.extIndex, extRecordKey(rec.ConnectionID, rec.EntityType, rec.ExternalID))
-			delete(s.records, id)
+			delete(part.extIndex, extRecordKey(rec.ConnectionID, rec.EntityType, rec.ExternalID))
+			delete(part.records, id)
 		}
 	}
 	return nil
 }
 
-func (s *MemStore) UpdateConnectionTestStatus(_ context.Context, connectionID, status, msg string, testedAt time.Time) error {
+func (s *MemStore) UpdateConnectionTestStatus(ctx context.Context, connectionID, status, msg string, testedAt time.Time) error {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	conn, ok := s.connections[connectionID]
+	part := s.partitionReadLocked(scope)
+	if part == nil {
+		return fmt.Errorf("%w: connection %s", ErrNotFound, connectionID)
+	}
+	conn, ok := part.connections[connectionID]
 	if !ok {
 		return fmt.Errorf("%w: connection %s", ErrNotFound, connectionID)
 	}
@@ -150,11 +248,19 @@ func (s *MemStore) UpdateConnectionTestStatus(_ context.Context, connectionID, s
 	return nil
 }
 
-func (s *MemStore) GetCursor(_ context.Context, connectionID, entityType string) (*SyncCursor, error) {
+func (s *MemStore) GetCursor(ctx context.Context, connectionID, entityType string) (*SyncCursor, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	cur, ok := s.cursors[cursorKey(connectionID, entityType)]
+	part := s.partitionReadLocked(scope)
+	if part == nil {
+		return nil, nil
+	}
+	cur, ok := part.cursors[cursorKey(connectionID, entityType)]
 	if !ok {
 		return nil, nil
 	}
@@ -162,70 +268,98 @@ func (s *MemStore) GetCursor(_ context.Context, connectionID, entityType string)
 	return &cp, nil
 }
 
-func (s *MemStore) GetRecordByExternalID(_ context.Context, connectionID, entityType, externalID string) (*SyncedRecord, error) {
+func (s *MemStore) GetRecordByExternalID(ctx context.Context, connectionID, entityType, externalID string) (*SyncedRecord, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	id, ok := s.extIndex[extRecordKey(connectionID, entityType, externalID)]
+	part := s.partitionReadLocked(scope)
+	if part == nil {
+		return nil, nil
+	}
+	id, ok := part.extIndex[extRecordKey(connectionID, entityType, externalID)]
 	if !ok {
 		return nil, nil
 	}
-	rec, ok := s.records[id]
+	rec, ok := part.records[id]
 	if !ok {
 		return nil, nil
 	}
 	return cloneRecord(rec), nil
 }
 
-func (s *MemStore) GetRecordByID(_ context.Context, recordID string) (*SyncedRecord, error) {
+func (s *MemStore) GetRecordByID(ctx context.Context, recordID string) (*SyncedRecord, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	rec, ok := s.records[recordID]
+	part := s.partitionReadLocked(scope)
+	if part == nil {
+		return nil, fmt.Errorf("%w: record %s", ErrNotFound, recordID)
+	}
+	rec, ok := part.records[recordID]
 	if !ok {
 		return nil, fmt.Errorf("%w: record %s", ErrNotFound, recordID)
 	}
 	return cloneRecord(rec), nil
 }
 
-func (s *MemStore) CommitSyncBatch(_ context.Context, run *SyncRunReport, upserts []*SyncedRecord, nextCursor *SyncCursor) error {
+func (s *MemStore) CommitSyncBatch(ctx context.Context, run *SyncRunReport, upserts []*SyncedRecord, nextCursor *SyncCursor) error {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.runs[run.RunID] = cloneSyncRun(run)
+	part := s.partitionLocked(scope)
+	part.runs[run.RunID] = cloneSyncRun(run)
 	if run.DryRun {
 		// Mandatory dry-run zero-mutation invariant: NEVER touch erp_records or erp_cursors.
 		return nil
 	}
 	for _, rec := range upserts {
 		cp := cloneRecord(rec)
-		s.records[cp.RecordID] = cp
-		s.extIndex[extRecordKey(cp.ConnectionID, cp.EntityType, cp.ExternalID)] = cp.RecordID
+		part.records[cp.RecordID] = cp
+		part.extIndex[extRecordKey(cp.ConnectionID, cp.EntityType, cp.ExternalID)] = cp.RecordID
 	}
 	if nextCursor != nil {
-		// Recompute total records for (connection_id, entity_type).
 		var total int64
-		for _, rec := range s.records {
+		for _, rec := range part.records {
 			if rec.ConnectionID == nextCursor.ConnectionID && rec.EntityType == nextCursor.EntityType {
 				total++
 			}
 		}
 		curCopy := cloneCursor(*nextCursor)
 		curCopy.RecordsTotal = total
-		s.cursors[cursorKey(curCopy.ConnectionID, curCopy.EntityType)] = &curCopy
+		part.cursors[cursorKey(curCopy.ConnectionID, curCopy.EntityType)] = &curCopy
 	}
 	return nil
 }
 
-func (s *MemStore) ListSyncRuns(_ context.Context, connectionID string, limit int) ([]SyncRunReport, error) {
+func (s *MemStore) ListSyncRuns(ctx context.Context, connectionID string, limit int) ([]SyncRunReport, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	out := make([]SyncRunReport, 0, len(s.runs))
-	for _, run := range s.runs {
+	part := s.partitionReadLocked(scope)
+	if part == nil {
+		return []SyncRunReport{}, nil
+	}
+	out := make([]SyncRunReport, 0, len(part.runs))
+	for _, run := range part.runs {
 		if connectionID != "" && run.ConnectionID != connectionID {
 			continue
 		}
@@ -243,18 +377,30 @@ func (s *MemStore) ListSyncRuns(_ context.Context, connectionID string, limit in
 	return out, nil
 }
 
-func (s *MemStore) GetSyncRun(_ context.Context, runID string) (*SyncRunReport, error) {
+func (s *MemStore) GetSyncRun(ctx context.Context, runID string) (*SyncRunReport, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	run, ok := s.runs[runID]
+	part := s.partitionReadLocked(scope)
+	if part == nil {
+		return nil, fmt.Errorf("%w: sync run %s", ErrNotFound, runID)
+	}
+	run, ok := part.runs[runID]
 	if !ok {
 		return nil, fmt.Errorf("%w: sync run %s", ErrNotFound, runID)
 	}
 	return cloneSyncRun(run), nil
 }
 
-func (s *MemStore) ListRecords(_ context.Context, filter ListRecordsFilter) ([]SyncedRecord, error) {
+func (s *MemStore) ListRecords(ctx context.Context, filter ListRecordsFilter) ([]SyncedRecord, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -262,9 +408,13 @@ func (s *MemStore) ListRecords(_ context.Context, filter ListRecordsFilter) ([]S
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
+	part := s.partitionReadLocked(scope)
+	if part == nil {
+		return []SyncedRecord{}, nil
+	}
 	q := strings.ToLower(strings.TrimSpace(filter.Query))
-	out := make([]SyncedRecord, 0, len(s.records))
-	for _, rec := range s.records {
+	out := make([]SyncedRecord, 0, len(part.records))
+	for _, rec := range part.records {
 		if filter.ConnectionID != "" && rec.ConnectionID != filter.ConnectionID {
 			continue
 		}
@@ -294,11 +444,19 @@ func (s *MemStore) ListRecords(_ context.Context, filter ListRecordsFilter) ([]S
 	return out, nil
 }
 
-func (s *MemStore) ResolveConflict(_ context.Context, recordID, resolution, resolvedBy, note string, now time.Time) (*SyncedRecord, error) {
+func (s *MemStore) ResolveConflict(ctx context.Context, recordID, resolution, resolvedBy, note string, now time.Time) (*SyncedRecord, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	rec, ok := s.records[recordID]
+	part := s.partitionReadLocked(scope)
+	if part == nil {
+		return nil, fmt.Errorf("%w: record %s", ErrNotFound, recordID)
+	}
+	rec, ok := part.records[recordID]
 	if !ok {
 		return nil, fmt.Errorf("%w: record %s", ErrNotFound, recordID)
 	}
@@ -308,11 +466,19 @@ func (s *MemStore) ResolveConflict(_ context.Context, recordID, resolution, reso
 	return cloneRecord(rec), nil
 }
 
-func (s *MemStore) MarkRecordLocalModified(_ context.Context, recordID string, payloadPatch map[string]any, amountCents *int64, now time.Time) (*SyncedRecord, error) {
+func (s *MemStore) MarkRecordLocalModified(ctx context.Context, recordID string, payloadPatch map[string]any, amountCents *int64, now time.Time) (*SyncedRecord, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	rec, ok := s.records[recordID]
+	part := s.partitionReadLocked(scope)
+	if part == nil {
+		return nil, fmt.Errorf("%w: record %s", ErrNotFound, recordID)
+	}
+	rec, ok := part.records[recordID]
 	if !ok {
 		return nil, fmt.Errorf("%w: record %s", ErrNotFound, recordID)
 	}
@@ -336,20 +502,41 @@ func (s *MemStore) MarkRecordLocalModified(_ context.Context, recordID string, p
 	return cloneRecord(rec), nil
 }
 
-func (s *MemStore) Summary(_ context.Context) (ERPSummary, error) {
+func (s *MemStore) Summary(ctx context.Context) (ERPSummary, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	sum := ERPSummary{
-		ConnectionsTotal: len(s.connections),
-		ActiveRunsTotal:  len(s.runs),
-		RecordsTotal:     len(s.records),
+	if scope, ok := appstorekit.TenantFromContext(ctx); ok {
+		part := s.partitionReadLocked(scope)
+		if part == nil {
+			return ERPSummary{}, nil
+		}
+		return summarizePartition(part), nil
 	}
-	for _, rec := range s.records {
+	// Healthcheck aggregate when called without tenant context.
+	var sum ERPSummary
+	for _, part := range s.tenants {
+		ps := summarizePartition(part)
+		sum.ConnectionsTotal += ps.ConnectionsTotal
+		sum.ActiveRunsTotal += ps.ActiveRunsTotal
+		sum.RecordsTotal += ps.RecordsTotal
+		sum.ConflictsOpen += ps.ConflictsOpen
+		sum.TotalAmountCents += ps.TotalAmountCents
+	}
+	return sum, nil
+}
+
+func summarizePartition(part *erpMemTenantPartition) ERPSummary {
+	sum := ERPSummary{
+		ConnectionsTotal: len(part.connections),
+		ActiveRunsTotal:  len(part.runs),
+		RecordsTotal:     len(part.records),
+	}
+	for _, rec := range part.records {
 		sum.TotalAmountCents += rec.AmountCents
 		if rec.ConflictState == ConflictPending {
 			sum.ConflictsOpen++
 		}
 	}
-	return sum, nil
+	return sum
 }

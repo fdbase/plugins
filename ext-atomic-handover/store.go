@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 const (
@@ -13,17 +16,23 @@ const (
 	StorageModeFile   = "file"
 )
 
-// HandoverStorage defines the dual-mode persistence contract for ext-atomic-handover:
-// isolated PostgreSQL 17 (`app_atomic_handover`) in production, and thread-safe
-// memory / atomic local JSON file fallback when DatabaseURL is empty.
+func handoverTenantKey(scope appstorekit.TenantScope) string {
+	norm := scope.Normalized()
+	return norm.OrgID + ":" + norm.SpaceID
+}
+
+// HandoverStorage defines the dual-mode tenant-isolated persistence contract for ext-atomic-handover:
+// isolated PostgreSQL 17 (`app_atomic_handover` with FORCE RLS) in production, and thread-safe
+// tenant-partitioned memory / atomic local JSON file fallback in explicit --dev-ephemeral mode.
 type HandoverStorage interface {
 	Mode() string
 	Close()
-	GetPlan(planID string) (*HandoverPlan, bool)
-	GetAsset(assetID string) (*LiveAssetState, bool)
-	ListPlans() []PlanListItem
-	Stats() StoreStats
-	Mutate(fn func(plans map[string]*HandoverPlan, assets map[string]*LiveAssetState) error) error
+	GetPlan(ctx context.Context, scope appstorekit.TenantScope, planID string) (*HandoverPlan, bool)
+	GetAsset(ctx context.Context, scope appstorekit.TenantScope, assetID string) (*LiveAssetState, bool)
+	ListPlans(ctx context.Context, scope appstorekit.TenantScope) []PlanListItem
+	ListAssets(ctx context.Context, scope appstorekit.TenantScope) []LiveAssetState
+	Stats(ctx context.Context, scope appstorekit.TenantScope) StoreStats
+	Mutate(ctx context.Context, scope appstorekit.TenantScope, fn func(plans map[string]*HandoverPlan, assets map[string]*LiveAssetState) error) error
 }
 
 // validateStatePath rejects null/control bytes, parent-directory traversal segments,

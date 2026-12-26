@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/fdbase/plugins/internal/appstorekit"
 	"github.com/fdbase/plugins/internal/wireenv"
 )
 
@@ -28,14 +29,20 @@ func firstNonEmpty(vals ...string) string {
 
 func main() {
 	wireFlags := wireenv.RegisterFlags(flag.CommandLine, wireenv.TransportUnixSocket)
+	dbFlags := appstorekit.RegisterDBFlags(flag.CommandLine, AppApprovalFlowSchemaName)
 	var (
 		token     = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
-		dbURL     = flag.String("database-url", firstNonEmpty(os.Getenv("FDBASE_PLUGIN_DATABASE_URL"), os.Getenv("FDBASE_APP_DSN")), "isolated PostgreSQL 17 app_approval_flow database URL (memory fallback when empty)")
 		heartbeat = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
 		currency  = flag.String("default-currency", firstNonEmpty(os.Getenv("APPROVAL_DEFAULT_CURRENCY"), DefaultCurrency), "default ISO-4217 currency code")
 	)
 	flag.Parse()
 	wireCfg := wireFlags.Resolve()
+
+	dbCfg, err := dbFlags.Resolve()
+	if err != nil {
+		slog.Error("ext-approval-flow startup refused (fail-closed database check)", "error", err)
+		os.Exit(1)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -47,24 +54,25 @@ func main() {
 		SocketPath:        wireCfg.SocketPath,
 		Endpoint:          wireCfg.Endpoint,
 		Token:             *token,
-		DatabaseURL:       *dbURL,
+		DatabaseURL:       dbCfg.DatabaseURL,
+		DevEphemeral:      dbCfg.DevEphemeral,
 		HeartbeatInterval: *heartbeat,
 		DefaultCurrency:   *currency,
 	})
 	if err != nil {
-		slog.Error("init ext-approval-flow failed", "error", scrubSecrets(err.Error(), *dbURL, *token))
+		slog.Error("init ext-approval-flow failed", "error", scrubSecrets(err.Error(), dbCfg.DatabaseURL, *token))
 		os.Exit(1)
 	}
 	defer func() { _ = plug.Close() }()
 
-	if plug.StorageMode() == "pg17" {
-		slog.Info("ext-approval-flow connected to isolated PostgreSQL 17 schema", "schema", AppApprovalFlowSchemaName)
+	if plug.StorageMode() == appstorekit.StorageModePG17 {
+		slog.Info("ext-approval-flow connected to isolated PostgreSQL 17 schema", "schema", AppApprovalFlowSchemaName, "max_conns", dbCfg.MaxConns)
 	} else {
-		slog.Warn("FDBASE_PLUGIN_DATABASE_URL not set; running ext-approval-flow with in-memory store")
+		slog.Warn("running ext-approval-flow in explicit --dev-ephemeral in-memory mode")
 	}
 
 	if err := plug.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-		slog.Error("ext-approval-flow exited with error", "error", scrubSecrets(err.Error(), *dbURL, *token))
+		slog.Error("ext-approval-flow exited with error", "error", scrubSecrets(err.Error(), dbCfg.DatabaseURL, *token))
 		os.Exit(1)
 	}
 }

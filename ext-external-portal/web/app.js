@@ -1,4 +1,4 @@
-import { HostRPCClient } from "./rpc.js";
+import { HostRPCClient, buildPublicPortalURL } from "./rpc.js";
 
 const rpc = new HostRPCClient();
 
@@ -960,11 +960,12 @@ function bindGlobalEvents() {
       const created = await rpc.api("POST", "/portals", { body: payload });
       if (elModalNew.open) elModalNew.close();
       state.lastCreatedId = created.portal_id;
-      if (created.portal_url) {
-        state.linkCache.set(created.portal_id, created.portal_url);
+      const shareURL = buildPublicPortalURL(created.portal_url, created.public_path, created.token);
+      if (shareURL) {
+        state.linkCache.set(created.portal_id, shareURL);
       }
       document.getElementById("share-result-meta").textContent = `单据 ${created.doc_no}（${created.partner_name}）的专属免登录链接有效期至 ${fmtTime(created.expires_at)}。`;
-      document.getElementById("share-result-url").value = created.portal_url || "";
+      document.getElementById("share-result-url").value = shareURL || "";
       const strippedCount = Array.isArray(created.stripped_fields) ? created.stripped_fields.length : 0;
       document.getElementById("share-result-stripped").textContent =
         strippedCount > 0

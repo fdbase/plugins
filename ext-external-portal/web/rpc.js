@@ -6,6 +6,23 @@ const RPC_CHANNEL = "fdbase.shell.rpc";
 const RPC_INIT_TYPE = "fdbase:rpc-init";
 const RPC_THEME_EVENT = "theme_state_changed";
 const API_PREFIX = "/api/v1/ext/routes/ext-external-portal";
+export const PUBLIC_PORTAL_PREFIX = "/public/ext/ext-external-portal";
+
+export function buildPublicPortalURL(portalURL, publicPath, token) {
+  const path =
+    (typeof publicPath === "string" && publicPath.trim()) ||
+    (token ? `${PUBLIC_PORTAL_PREFIX}/portal?token=${encodeURIComponent(token)}` : "");
+  if (typeof portalURL === "string" && portalURL.trim() !== "") {
+    if (portalURL.startsWith("/") && window.location && window.location.origin && window.location.origin !== "null") {
+      return `${window.location.origin}${portalURL}`;
+    }
+    return portalURL;
+  }
+  if (path && window.location && window.location.origin && window.location.origin !== "null") {
+    return `${window.location.origin}${path}`;
+  }
+  return path;
+}
 
 export class HostRPCClient {
   constructor() {

@@ -178,7 +178,9 @@
         "nav_key": "ext-scenario-sandbox",
         "route_slugs": [
           "ext-scenario-sandbox"
-        ]
+        ],
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-scenario-sandbox/mobile/summary"
       }
     },
     {
@@ -207,7 +209,8 @@
           "web",
           "desktop"
         ],
-        "mobile_fallback": "summary_card",
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-scenario-sandbox/mobile/summary",
         "api_base": "/api/v1/ext/routes/ext-scenario-sandbox",
         "static_base": "/apps/ext-scenario-sandbox"
       }

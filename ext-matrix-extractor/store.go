@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 var (
@@ -15,16 +18,16 @@ var (
 	ErrColumnNotFound = errors.New("column not found")
 )
 
-// MatrixStorage defines the persistence contract implemented by both in-memory
+// MatrixStorage defines the tenant-scoped persistence contract implemented by both in-memory
 // and isolated PostgreSQL 17 (`app_matrix_extractor`) backends.
 type MatrixStorage interface {
 	StorageMode() string
-	Put(task *MatrixTask) error
-	Get(matrixID string) (*MatrixTask, bool)
+	Put(ctx context.Context, scope appstorekit.TenantScope, task *MatrixTask) error
+	Get(ctx context.Context, scope appstorekit.TenantScope, matrixID string) (*MatrixTask, bool)
 	Count() int
-	List() []MatrixSummary
-	SaveAudit(matrixID string, report *AuditReport) error
-	UpdateCell(in UpdateCellInput) (*CellValue, error)
+	List(ctx context.Context, scope appstorekit.TenantScope) []MatrixSummary
+	SaveAudit(ctx context.Context, scope appstorekit.TenantScope, matrixID string, report *AuditReport) error
+	UpdateCell(ctx context.Context, scope appstorekit.TenantScope, in UpdateCellInput) (*CellValue, error)
 	Close()
 }
 

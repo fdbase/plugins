@@ -25,6 +25,11 @@ const testSigningSecret = "portal-test-hmac-signing-secret-32-bytes-key"
 
 func invokeTool(t *testing.T, p *Plugin, toolName string, args any) extsdk.ToolResult {
 	t.Helper()
+	return invokeToolAs(t, p, testMemberPrincipal("usr_test_member"), toolName, args)
+}
+
+func invokeToolAs(t *testing.T, p *Plugin, principal extsdk.Principal, toolName string, args any) extsdk.ToolResult {
+	t.Helper()
 	rawArgs, err := json.Marshal(args)
 	if err != nil {
 		t.Fatalf("marshal args for %s: %v", toolName, err)
@@ -32,6 +37,7 @@ func invokeTool(t *testing.T, p *Plugin, toolName string, args any) extsdk.ToolR
 	params, err := json.Marshal(extsdk.ToolInvocation{
 		ToolName:  toolName,
 		Arguments: rawArgs,
+		Principal: principal,
 	})
 	if err != nil {
 		t.Fatalf("marshal tool invocation for %s: %v", toolName, err)

@@ -135,6 +135,8 @@ type ConfirmedArtifacts struct {
 // OrderDraft represents a captured, pre-checked, and confirmable order record.
 type OrderDraft struct {
 	ID                string                   `json:"id"`
+	OrgID             string                   `json:"org_id,omitempty"`
+	SpaceID           string                   `json:"space_id,omitempty"`
 	QuoteNo           string                   `json:"quote_no"`
 	IdempotencyKey    string                   `json:"idempotency_key,omitempty"`
 	Status            string                   `json:"status"` // pending | confirmed | rejected

@@ -1,10 +1,14 @@
 -- FDBase Instant Capture & Auto-Fill Plugin (ext-ambient-capture) Migration 0001
 -- Runs strictly inside isolated PostgreSQL 17 schema app_ambient_capture (zero cross-schema FKs).
 
+CREATE SCHEMA IF NOT EXISTS app_ambient_capture;
+
 CREATE SEQUENCE IF NOT EXISTS capture_draft_seq START 1;
 
 CREATE TABLE IF NOT EXISTS capture_drafts (
     id                 TEXT PRIMARY KEY,
+    org_id             TEXT NOT NULL DEFAULT '',
+    space_id           TEXT NOT NULL DEFAULT '',
     quote_no           TEXT NOT NULL,
     idempotency_key    TEXT NOT NULL DEFAULT '',
     status             TEXT NOT NULL CHECK (status IN ('pending', 'confirmed', 'rejected')),
@@ -42,15 +46,18 @@ CREATE TABLE IF NOT EXISTS capture_drafts (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_capture_drafts_idempotency
-    ON capture_drafts (idempotency_key)
+    ON capture_drafts (org_id, space_id, idempotency_key)
     WHERE idempotency_key <> '';
 
+CREATE INDEX IF NOT EXISTS idx_capture_drafts_tenant_created
+    ON capture_drafts (org_id, space_id, created_at DESC);
+
 CREATE INDEX IF NOT EXISTS idx_capture_drafts_status_created
-    ON capture_drafts (status, created_at DESC);
+    ON capture_drafts (org_id, space_id, status, created_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_capture_drafts_owner_status
-    ON capture_drafts (owner, status);
+    ON capture_drafts (org_id, space_id, owner, status);
 
 CREATE INDEX IF NOT EXISTS idx_capture_drafts_confirmed_at
-    ON capture_drafts (confirmed_at DESC)
+    ON capture_drafts (org_id, space_id, confirmed_at DESC)
     WHERE status = 'confirmed';

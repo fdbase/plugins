@@ -153,7 +153,9 @@
         "nav_key": "ext-matrix-extractor",
         "route_slugs": [
           "ext-matrix-extractor"
-        ]
+        ],
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-matrix-extractor/mobile/summary"
       }
     },
     {
@@ -182,7 +184,8 @@
           "web",
           "desktop"
         ],
-        "mobile_fallback": "summary_card",
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-matrix-extractor/mobile/summary",
         "api_base": "/api/v1/ext/routes/ext-matrix-extractor",
         "static_base": "/apps/ext-matrix-extractor"
       }

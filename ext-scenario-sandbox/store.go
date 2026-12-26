@@ -1,6 +1,9 @@
 package main
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 const (
 	StorageModeMemory = "memory"
@@ -63,24 +66,24 @@ type StorageStats struct {
 	ComparisonCount int `json:"comparison_count"`
 }
 
-// SandboxStorage abstracts in-memory and isolated PostgreSQL 17 persistence.
+// SandboxStorage abstracts tenant-scoped in-memory and isolated PostgreSQL 17 persistence.
 type SandboxStorage interface {
 	StorageMode() string
-	Thresholds() SandboxThresholds
-	UpdateThresholds(patch ThresholdPatch) (SandboxThresholds, error)
+	Thresholds(ctx context.Context) SandboxThresholds
+	UpdateThresholds(ctx context.Context, patch ThresholdPatch) (SandboxThresholds, error)
 
-	SaveBaseline(base BaselineModel) (BaselineModel, error)
-	GetBaseline(id string) (BaselineModel, bool)
-	ListBaselines(limit int) []BaselineModel
-	DeleteBaseline(id string) bool
+	SaveBaseline(ctx context.Context, base BaselineModel) (BaselineModel, error)
+	GetBaseline(ctx context.Context, id string) (BaselineModel, bool)
+	ListBaselines(ctx context.Context, limit int) []BaselineModel
+	DeleteBaseline(ctx context.Context, id string) bool
 
-	SaveSnapshot(snap ScenarioSnapshot) (ScenarioSnapshot, error)
-	GetSnapshot(id string) (ScenarioSnapshot, bool)
-	ListSnapshots(baselineID string, limit int) []SnapshotSummary
+	SaveSnapshot(ctx context.Context, snap ScenarioSnapshot) (ScenarioSnapshot, error)
+	GetSnapshot(ctx context.Context, id string) (ScenarioSnapshot, bool)
+	ListSnapshots(ctx context.Context, baselineID string, limit int) []SnapshotSummary
 
-	SaveComparison(comp ComparisonResult) (ComparisonResult, error)
-	GetComparison(id string) (ComparisonResult, bool)
-	ListComparisons(limit int) []ComparisonSummary
+	SaveComparison(ctx context.Context, comp ComparisonResult) (ComparisonResult, error)
+	GetComparison(ctx context.Context, id string) (ComparisonResult, bool)
+	ListComparisons(ctx context.Context, limit int) []ComparisonSummary
 
 	Stats() StorageStats
 	Close()

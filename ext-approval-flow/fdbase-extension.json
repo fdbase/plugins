@@ -43,6 +43,7 @@
   },
   "provides": [
     "cap.approval.flow/v1",
+    "cap.wire.ontology_provider/v1",
     "http.invoke",
     "http.assets",
     "fdb.tool.provider",
@@ -146,7 +147,9 @@
         "nav_key": "ext-approval-flow",
         "route_slugs": [
           "ext-approval-flow"
-        ]
+        ],
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-approval-flow/mobile/summary"
       }
     },
     {
@@ -175,7 +178,8 @@
           "web",
           "desktop"
         ],
-        "mobile_fallback": "summary_card",
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-approval-flow/mobile/summary",
         "api_base": "/api/v1/ext/routes/ext-approval-flow",
         "static_base": "/apps/ext-approval-flow"
       }

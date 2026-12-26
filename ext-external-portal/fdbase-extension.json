@@ -36,7 +36,7 @@
       "public_base_url": {
         "type": "string",
         "format": "uri",
-        "default": "http://127.0.0.1:8080/api/v1/ext/ext-external-portal",
+        "default": "http://127.0.0.1:8080/public/ext/ext-external-portal",
         "title": "Public Portal Base URL",
         "description": "Base URL used to assemble shareable reconciliation links returned to customers and suppliers."
       },
@@ -142,6 +142,48 @@
     "space:read",
     "space:write"
   ],
+  "publicRoutes": [
+    {
+      "path": "/portal",
+      "methods": [
+        "GET"
+      ],
+      "auth": "signed_guest_token",
+      "description": "Login-free partner reconciliation page verified by HMAC-SHA256 tenant-bound guest link token."
+    },
+    {
+      "path": "/api/portal",
+      "methods": [
+        "GET"
+      ],
+      "auth": "signed_guest_token",
+      "description": "Sanitized partner reconciliation JSON view verified by HMAC-SHA256 tenant-bound guest link token."
+    },
+    {
+      "path": "/api/disputes",
+      "methods": [
+        "POST"
+      ],
+      "auth": "signed_guest_token",
+      "description": "Submit line-item dispute authenticated via signed guest link token."
+    },
+    {
+      "path": "/api/comments",
+      "methods": [
+        "POST"
+      ],
+      "auth": "signed_guest_token",
+      "description": "Submit external partner comment or receipt note authenticated via signed guest link token."
+    },
+    {
+      "path": "/api/signoff",
+      "methods": [
+        "POST"
+      ],
+      "auth": "signed_guest_token",
+      "description": "Submit immutable electronic signoff authenticated via signed guest link token."
+    }
+  ],
   "permissions": {
     "requiredRole": "member",
     "scopes": [
@@ -169,7 +211,9 @@
         "nav_key": "ext-external-portal",
         "route_slugs": [
           "ext-external-portal"
-        ]
+        ],
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-external-portal/mobile/summary"
       }
     },
     {
@@ -198,8 +242,10 @@
           "web",
           "desktop"
         ],
-        "mobile_fallback": "summary_card",
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-external-portal/mobile/summary",
         "api_base": "/api/v1/ext/routes/ext-external-portal",
+        "public_base": "/public/ext/ext-external-portal",
         "static_base": "/apps/ext-external-portal"
       }
     }

@@ -36,11 +36,20 @@ var (
 	ErrInvalidInput = errors.New("invalid input")
 )
 
+// TableNames lists all 4 tables provisioned inside schema `app_tencent_meeting`.
+var TableNames = []string{
+	"sync_bindings",
+	"meeting_imports",
+	"webhook_events",
+	"ingest_jobs",
+}
+
 // SyncBinding stores Space-level sync metadata, cursor, and 500246 quota circuit breaker state.
 // Zero plaintext secrets are stored here.
 type SyncBinding struct {
 	ID                string         `json:"id"`
 	OrgID             string         `json:"org_id"`
+	SpaceID           string         `json:"space_id,omitempty"`
 	SpaceSlug         string         `json:"space_slug"`
 	AuthMode          string         `json:"auth_mode"` // enterprise_aksk | tmeet_cli | manual_only
 	SyncCursor        string         `json:"sync_cursor"`
@@ -55,6 +64,8 @@ type SyncBinding struct {
 // MeetingImportRecord is the canonical source-of-truth row for an imported Tencent Meeting.
 type MeetingImportRecord struct {
 	ID            string                             `json:"id"`
+	OrgID         string                             `json:"org_id,omitempty"`
+	SpaceID       string                             `json:"space_id,omitempty"`
 	SpaceSlug     string                             `json:"space_slug"`
 	CanonicalKey  string                             `json:"canonical_key"`
 	RecordFileID  string                             `json:"record_file_id,omitempty"`
@@ -73,6 +84,8 @@ type MeetingImportRecord struct {
 
 // WebhookEventRecord tracks Webhook/WSS trace_id deduplication.
 type WebhookEventRecord struct {
+	OrgID        string     `json:"org_id,omitempty"`
+	SpaceID      string     `json:"space_id,omitempty"`
 	TraceID      string     `json:"trace_id"`
 	EventType    string     `json:"event_type"`
 	ReceivedAt   time.Time  `json:"received_at"`
@@ -84,6 +97,8 @@ type WebhookEventRecord struct {
 // IngestJobRecord tracks async transcript/audio/sink processing jobs.
 type IngestJobRecord struct {
 	ID              string     `json:"id"`
+	OrgID           string     `json:"org_id,omitempty"`
+	SpaceID         string     `json:"space_id,omitempty"`
 	SpaceSlug       string     `json:"space_slug"`
 	Channel         string     `json:"channel"`
 	Status          string     `json:"status"` // queued | running | completed | failed
@@ -111,6 +126,8 @@ type UploadSession struct {
 
 // ListMeetingsFilter filters and paginates meeting_imports.
 type ListMeetingsFilter struct {
+	OrgID     string
+	SpaceID   string
 	SpaceSlug string
 	Cursor    string
 	Limit     int

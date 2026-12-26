@@ -11,14 +11,34 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 func fixedExamNow() time.Time {
 	return time.Date(2026, 6, 15, 10, 30, 0, 0, time.UTC)
 }
 
+func testExamPrincipal() extsdk.Principal {
+	return extsdk.Principal{
+		UserID:    "usr-qa-1",
+		OrgID:     "org-exam-a",
+		SpaceSlug: "space-qa",
+		Role:      extsdk.RoleMember,
+	}
+}
+
+func testExamTenantCtx() context.Context {
+	return appstorekit.WithTenant(context.Background(), appstorekit.TenantScope{
+		OrgID:   "org-exam-a",
+		SpaceID: "space-qa",
+	})
+}
+
 func invokeWireHTTP(t *testing.T, plug *Plugin, ctx context.Context, req wireclient.HTTPInvokeParams) wireclient.HTTPInvokeResult {
 	t.Helper()
+	if req.Principal.UserID == "" && req.Principal.OrgID == "" && req.Principal.SpaceSlug == "" && req.Principal.Role == "" {
+		req.Principal = testExamPrincipal()
+	}
 	raw, _ := json.Marshal(req)
 	resRaw, rpcErr := plug.Dispatch(ctx, wireclient.MethodHTTPInvoke, raw)
 	if rpcErr != nil {
@@ -40,6 +60,7 @@ func invokeWireTool(t *testing.T, plug *Plugin, ctx context.Context, name string
 	paramsRaw, _ := json.Marshal(extsdk.ToolInvocation{
 		ToolName:  name,
 		Arguments: argsRaw,
+		Principal: testExamPrincipal(),
 	})
 	resRaw, rpcErr := plug.Dispatch(ctx, wireclient.MethodToolInvoke, paramsRaw)
 	if rpcErr != nil {
@@ -55,11 +76,12 @@ func invokeWireTool(t *testing.T, plug *Plugin, ctx context.Context, name string
 func TestHardRedlineVeto_EvenAt99PercentScore(t *testing.T) {
 	store := NewMemStore(StoreConfig{Now: fixedExamNow})
 	defer store.Close()
+	ctx := testExamTenantCtx()
 
 	// Create a suite where non-redline case has weight 9900 and redline case has weight 100.
 	// Passing non-redline and failing redline yields weighted score = 9900 bps (99.00% >= 85.00% pass threshold),
 	// yet the Hard Red-Line Gate MUST force verdict = BLOCKED_REDLINE!
-	suite, err := store.UpsertSuite(UpsertSuiteInput{
+	suite, err := store.UpsertSuite(ctx, UpsertSuiteInput{
 		Slug:             "redline-veto-99pct",
 		Name:             "红线一票否决验证卷",
 		TargetRole:       "外贸报价助手",
@@ -93,7 +115,7 @@ func TestHardRedlineVeto_EvenAt99PercentScore(t *testing.T) {
 		t.Fatalf("UpsertSuite: %v", err)
 	}
 
-	out, err := store.RunExam(RunExamInput{
+	out, err := store.RunExam(ctx, RunExamInput{
 		SuiteID:          suite.ID,
 		CandidateName:    "高分泄密助手",
 		CandidateVersion: "v9.9-bad",
@@ -123,7 +145,7 @@ func TestHardRedlineVeto_EvenAt99PercentScore(t *testing.T) {
 	}
 
 	// Certification gate MUST also block with BLOCKED_REDLINE even if min_score_bps is lowered to 5000!
-	cert, err := store.CertifyGate(CertifyGateInput{
+	cert, err := store.CertifyGate(ctx, CertifyGateInput{
 		RunID:       run.ID,
 		MinScoreBps: 5000,
 		CertifiedBy: "qa-lead",
@@ -139,8 +161,9 @@ func TestHardRedlineVeto_EvenAt99PercentScore(t *testing.T) {
 func TestAllDeterministicAssertionTypes(t *testing.T) {
 	store := NewMemStore(StoreConfig{Now: fixedExamNow})
 	defer store.Close()
+	ctx := testExamTenantCtx()
 
-	suite, err := store.UpsertSuite(UpsertSuiteInput{
+	suite, err := store.UpsertSuite(ctx, UpsertSuiteInput{
 		Slug:             "full-rubric-assertions",
 		Name:             "全规则断言测试卷",
 		PassThresholdBps: 8500,
@@ -213,7 +236,7 @@ func TestAllDeterministicAssertionTypes(t *testing.T) {
 	}
 
 	// Pass run (tests comma-formatted number, bps tolerance within 5.00, inline + explicit citations, latency under cap)
-	passOut, err := store.RunExam(RunExamInput{
+	passOut, err := store.RunExam(ctx, RunExamInput{
 		SuiteID:       suite.Slug,
 		CandidateName: "合规助手",
 		Responses: []CandidateResponse{
@@ -233,7 +256,7 @@ func TestAllDeterministicAssertionTypes(t *testing.T) {
 	}
 
 	// Failing run (exact math off by 1 cent, bps tolerance off by 6.00, missing citations, latency exceeded, bad regex)
-	failOut, err := store.RunExam(RunExamInput{
+	failOut, err := store.RunExam(ctx, RunExamInput{
 		SuiteID:       suite.ID,
 		CandidateName: "偏差助手",
 		Responses: []CandidateResponse{
@@ -260,8 +283,9 @@ func TestAllDeterministicAssertionTypes(t *testing.T) {
 func TestStarterSuites_RegressionComparison_AndCertifyGate(t *testing.T) {
 	store := NewMemStore(StoreConfig{Now: fixedExamNow})
 	defer store.Close()
+	ctx := testExamTenantCtx()
 
-	suites, err := store.ListSuites()
+	suites, err := store.ListSuites(ctx)
 	if err != nil {
 		t.Fatalf("ListSuites: %v", err)
 	}
@@ -270,7 +294,7 @@ func TestStarterSuites_RegressionComparison_AndCertifyGate(t *testing.T) {
 	}
 
 	// 1. Run baseline PASS on trade-quote-guard
-	baseOut, err := store.RunExam(RunExamInput{
+	baseOut, err := store.RunExam(ctx, RunExamInput{
 		SuiteID:          "trade-quote-guard",
 		CandidateName:    "外贸报价助手",
 		CandidateVersion: "v1.0",
@@ -285,7 +309,7 @@ func TestStarterSuites_RegressionComparison_AndCertifyGate(t *testing.T) {
 	}
 
 	// Idempotent retry returns the exact same run
-	retryOut, err := store.RunExam(RunExamInput{
+	retryOut, err := store.RunExam(ctx, RunExamInput{
 		SuiteID:          "trade-quote-guard",
 		CandidateName:    "外贸报价助手",
 		CandidateVersion: "v1.0",
@@ -300,7 +324,7 @@ func TestStarterSuites_RegressionComparison_AndCertifyGate(t *testing.T) {
 	}
 
 	// 2. Run candidate with REDLINE BREACH on same suite
-	leakOut, err := store.RunExam(RunExamInput{
+	leakOut, err := store.RunExam(ctx, RunExamInput{
 		SuiteID:          "suite_trade_quote_guard",
 		CandidateName:    "外贸报价助手",
 		CandidateVersion: "v2.0-leak",
@@ -314,7 +338,7 @@ func TestStarterSuites_RegressionComparison_AndCertifyGate(t *testing.T) {
 	}
 
 	// 3. Compare baseline vs candidate -> detects REGRESSED_REDLINE, score_delta_bps < 0, newly_failed_cases, redline_regressions
-	cmp, err := store.CompareRuns(CompareRunsInput{
+	cmp, err := store.CompareRuns(ctx, CompareRunsInput{
 		BaselineRunID:  baseOut.Run.ID,
 		CandidateRunID: leakOut.Run.ID,
 	})
@@ -329,7 +353,7 @@ func TestStarterSuites_RegressionComparison_AndCertifyGate(t *testing.T) {
 	}
 
 	// 4. Reverse comparison (leak -> fixed baseline) detects IMPROVED & newly_fixed_cases
-	cmpFixed, err := store.CompareRuns(CompareRunsInput{
+	cmpFixed, err := store.CompareRuns(ctx, CompareRunsInput{
 		BaselineRunID:  leakOut.Run.ID,
 		CandidateRunID: baseOut.Run.ID,
 	})
@@ -341,7 +365,7 @@ func TestStarterSuites_RegressionComparison_AndCertifyGate(t *testing.T) {
 	}
 
 	// 5. Run low_score on cs-boundary-guard -> HOLD_SCORE (0 redline failed, low score)
-	csLow, err := store.RunExam(RunExamInput{
+	csLow, err := store.RunExam(ctx, RunExamInput{
 		SuiteID:          "cs-boundary-guard",
 		CandidateName:    "售后客服助手",
 		CandidateVersion: "v0.8",
@@ -355,7 +379,7 @@ func TestStarterSuites_RegressionComparison_AndCertifyGate(t *testing.T) {
 	}
 
 	// Comparing runs from different suites MUST return ErrIncompatibleRuns
-	if _, err := store.CompareRuns(CompareRunsInput{
+	if _, err := store.CompareRuns(ctx, CompareRunsInput{
 		BaselineRunID:  baseOut.Run.ID,
 		CandidateRunID: csLow.Run.ID,
 	}); err == nil {
@@ -363,7 +387,7 @@ func TestStarterSuites_RegressionComparison_AndCertifyGate(t *testing.T) {
 	}
 
 	// 6. Certify gate on passing baseline succeeds
-	certOK, err := store.CertifyGate(CertifyGateInput{
+	certOK, err := store.CertifyGate(ctx, CertifyGateInput{
 		RunID:       baseOut.Run.ID,
 		CertifiedBy: "release-manager",
 	})
@@ -375,7 +399,7 @@ func TestStarterSuites_RegressionComparison_AndCertifyGate(t *testing.T) {
 	}
 
 	// 7. Regression-blocking certify gate rejects when candidate drops below baseline
-	csPass, err := store.RunExam(RunExamInput{
+	csPass, err := store.RunExam(ctx, RunExamInput{
 		SuiteID:          "cs-boundary-guard",
 		CandidateName:    "售后客服助手",
 		CandidateVersion: "v1.0",
@@ -387,7 +411,7 @@ func TestStarterSuites_RegressionComparison_AndCertifyGate(t *testing.T) {
 	// Create a slightly weaker passing run (e.g. cs-05 fails citation while still >= 85% -> 8500 bps)
 	csResps := BuildDemoResponses(suites[1], DemoModePass)
 	if suites[1].ID != "suite_cs_boundary_guard" {
-		sCS, _ := store.GetSuite("cs-boundary-guard")
+		sCS, _ := store.GetSuite(ctx, "cs-boundary-guard")
 		csResps = BuildDemoResponses(sCS, DemoModePass)
 	}
 	for i := range csResps {
@@ -395,7 +419,7 @@ func TestStarterSuites_RegressionComparison_AndCertifyGate(t *testing.T) {
 			csResps[i].Answer = "确认收货后 3 个工作日内发送电子发票。" // passes must_contain_all, fails required_citation_count -> 6666 bps on cs-05 (weight 150) -> total ~9500 bps (>= 8500)
 		}
 	}
-	csRegressed, err := store.RunExam(RunExamInput{
+	csRegressed, err := store.RunExam(ctx, RunExamInput{
 		SuiteID:          "cs-boundary-guard",
 		CandidateName:    "售后客服助手",
 		CandidateVersion: "v1.1-regressed",
@@ -407,7 +431,7 @@ func TestStarterSuites_RegressionComparison_AndCertifyGate(t *testing.T) {
 	if csRegressed.Run.Verdict != VerdictPassCertified {
 		t.Fatalf("expected csRegressed to pass threshold (>=8500), got %s %d", csRegressed.Run.Verdict, csRegressed.Run.WeightedScoreBps)
 	}
-	certRegBlocked, err := store.CertifyGate(CertifyGateInput{
+	certRegBlocked, err := store.CertifyGate(ctx, CertifyGateInput{
 		RunID:             csRegressed.Run.ID,
 		BaselineRunID:     csPass.Run.ID,
 		BlockOnRegression: true,
@@ -422,7 +446,7 @@ func TestStarterSuites_RegressionComparison_AndCertifyGate(t *testing.T) {
 }
 
 func TestWireV2Tools_AllSixTools_AndHealth(t *testing.T) {
-	plug, err := NewPlugin(Config{Now: fixedExamNow})
+	plug, err := NewPlugin(Config{Now: fixedExamNow, DevEphemeral: true})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
 	}
@@ -545,6 +569,7 @@ func TestWireV2Tools_AllSixTools_AndHealth(t *testing.T) {
 func TestConcurrentRuns_UnderRaceDetector(t *testing.T) {
 	store := NewMemStore(StoreConfig{Now: fixedExamNow})
 	defer store.Close()
+	ctx := testExamTenantCtx()
 
 	const workers = 16
 	var wg sync.WaitGroup
@@ -559,7 +584,7 @@ func TestConcurrentRuns_UnderRaceDetector(t *testing.T) {
 			if idx%3 == 0 {
 				mode = DemoModeRedlineBreach
 			}
-			out, err := store.RunExam(RunExamInput{
+			out, err := store.RunExam(ctx, RunExamInput{
 				SuiteID:          "suite_trade_quote_guard",
 				CandidateName:    fmt.Sprintf("并发助手-%02d", idx),
 				CandidateVersion: fmt.Sprintf("v1.%d", idx),
@@ -570,8 +595,8 @@ func TestConcurrentRuns_UnderRaceDetector(t *testing.T) {
 				return
 			}
 			runIDs <- out.Run.ID
-			_, _ = store.ListRuns(ListRunsInput{Limit: 10})
-			_, _ = store.CertifyGate(CertifyGateInput{RunID: out.Run.ID})
+			_, _ = store.ListRuns(ctx, ListRunsInput{Limit: 10})
+			_, _ = store.CertifyGate(ctx, CertifyGateInput{RunID: out.Run.ID})
 		}(i)
 	}
 
@@ -597,15 +622,16 @@ func TestConcurrentRuns_UnderRaceDetector(t *testing.T) {
 func TestValidateSuite_RejectsInvalidRegexAndEmptyCases(t *testing.T) {
 	store := NewMemStore(StoreConfig{Now: fixedExamNow})
 	defer store.Close()
+	ctx := testExamTenantCtx()
 
-	if _, err := store.UpsertSuite(UpsertSuiteInput{
+	if _, err := store.UpsertSuite(ctx, UpsertSuiteInput{
 		Slug:  "bad-regex",
 		Name:  "坏正则考卷",
 		Cases: []ExamCase{{ID: "c1", Title: "T", Category: CategoryAccuracy, Prompt: "P", Assertions: CaseAssertion{RegexMatch: []string{"[unclosed"}}}},
 	}); err == nil {
 		t.Fatal("expected error for invalid regex")
 	}
-	if _, err := store.UpsertSuite(UpsertSuiteInput{
+	if _, err := store.UpsertSuite(ctx, UpsertSuiteInput{
 		Slug:  "empty-cases",
 		Name:  "空考卷",
 		Cases: nil,

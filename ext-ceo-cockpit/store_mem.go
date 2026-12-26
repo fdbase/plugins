@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 type briefEntry struct {
@@ -11,100 +14,145 @@ type briefEntry struct {
 	brief   MorningBriefResult
 }
 
-// CockpitStore guards runtime configuration, analysis history, and morning brief snapshots
-// in memory with sync.RWMutex so concurrent wire tool & HTTP calls remain race-free.
-type CockpitStore struct {
-	mu          sync.RWMutex
+type tenantCockpitData struct {
 	thresholds  CockpitThresholds
 	history     []AnalysisRecord
 	briefs      []briefEntry
 	latestBrief *MorningBriefResult
-	seq         uint64
-	briefSeq    uint64
-	now         func() time.Time
+}
+
+// CockpitStore guards per-tenant runtime configuration, analysis history, and morning brief snapshots
+// in memory with sync.RWMutex so concurrent wire tool & HTTP calls remain race-free and strictly isolated.
+type CockpitStore struct {
+	mu       sync.RWMutex
+	defaults CockpitThresholds
+	tenants  map[string]*tenantCockpitData
+	seq      uint64
+	briefSeq uint64
+	now      func() time.Time
 }
 
 var _ CockpitStorage = (*CockpitStore)(nil)
 
-// NewCockpitStore initializes a concurrency-safe in-memory store with normalized thresholds.
+// NewCockpitStore initializes a concurrency-safe tenant-partitioned in-memory store.
 func NewCockpitStore(thresholds CockpitThresholds, now func() time.Time) *CockpitStore {
 	if now == nil {
 		now = time.Now
 	}
 	norm := thresholds.normalized()
 	return &CockpitStore{
-		thresholds: norm,
-		history:    make([]AnalysisRecord, 0, minInt(norm.MaxHistoryRecords, 64)),
-		briefs:     make([]briefEntry, 0, 16),
-		now:        now,
+		defaults: norm,
+		tenants:  make(map[string]*tenantCockpitData),
+		now:      now,
 	}
 }
 
 // StorageMode identifies this store as the zero-PG in-memory backend.
-func (s *CockpitStore) StorageMode() string { return "memory" }
+func (s *CockpitStore) StorageMode() string { return appstorekit.StorageModeMemory }
 
 // Close satisfies CockpitStorage lifecycle symmetry.
 func (s *CockpitStore) Close() {}
 
-// Thresholds returns a value copy of the current thresholds.
-func (s *CockpitStore) Thresholds() CockpitThresholds {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.thresholds
+func (s *CockpitStore) getOrCreateTenantLocked(scope appstorekit.TenantScope) *tenantCockpitData {
+	key := tenantSettingsID(scope)
+	td, ok := s.tenants[key]
+	if !ok {
+		td = &tenantCockpitData{
+			thresholds: s.defaults,
+			history:    make([]AnalysisRecord, 0, minInt(s.defaults.MaxHistoryRecords, 64)),
+			briefs:     make([]briefEntry, 0, 16),
+		}
+		s.tenants[key] = td
+	}
+	return td
 }
 
-// UpdateThresholds applies a partial patch atomically after strict validation.
-func (s *CockpitStore) UpdateThresholds(patch ThresholdPatch) (CockpitThresholds, error) {
+// Thresholds returns a value copy of the tenant's active thresholds.
+func (s *CockpitStore) Thresholds(_ context.Context, scope appstorekit.TenantScope) (CockpitThresholds, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return CockpitThresholds{}, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if td, ok := s.tenants[tenantSettingsID(norm)]; ok {
+		return td.thresholds, nil
+	}
+	return s.defaults, nil
+}
+
+// UpdateThresholds applies a partial patch atomically for the given tenant after strict validation.
+func (s *CockpitStore) UpdateThresholds(_ context.Context, scope appstorekit.TenantScope, patch ThresholdPatch) (CockpitThresholds, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return CockpitThresholds{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	next, err := applyThresholdPatch(s.thresholds, patch)
+	td := s.getOrCreateTenantLocked(norm)
+	next, err := applyThresholdPatch(td.thresholds, patch)
 	if err != nil {
 		return CockpitThresholds{}, err
 	}
-	s.thresholds = next
-	if len(s.history) > next.MaxHistoryRecords {
-		s.history = append([]AnalysisRecord(nil), s.history[len(s.history)-next.MaxHistoryRecords:]...)
+	td.thresholds = next
+	if len(td.history) > next.MaxHistoryRecords {
+		td.history = append([]AnalysisRecord(nil), td.history[len(td.history)-next.MaxHistoryRecords:]...)
 	}
-	return s.thresholds, nil
+	return td.thresholds, nil
 }
 
-// RecordAnalysis appends an immutable record to the bounded history buffer.
-func (s *CockpitStore) RecordAnalysis(toolName, asOfDate, healthSignal, summary string) AnalysisRecord {
+// RecordAnalysis appends an immutable record to the tenant's bounded history buffer.
+func (s *CockpitStore) RecordAnalysis(_ context.Context, scope appstorekit.TenantScope, toolName, asOfDate, healthSignal, summary string) (AnalysisRecord, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return AnalysisRecord{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	td := s.getOrCreateTenantLocked(norm)
 	s.seq++
 	rec := AnalysisRecord{
 		ID:           fmt.Sprintf("run-%06d", s.seq),
+		OrgID:        norm.OrgID,
+		SpaceID:      norm.SpaceID,
 		ToolName:     toolName,
 		AsOfDate:     asOfDate,
 		HealthSignal: normalizeHealthSignal(healthSignal),
 		Summary:      summary,
 		CreatedAt:    s.now().UTC(),
 	}
-	s.history = append(s.history, rec)
-	if maxN := s.thresholds.MaxHistoryRecords; maxN > 0 && len(s.history) > maxN {
-		s.history = append([]AnalysisRecord(nil), s.history[len(s.history)-maxN:]...)
+	td.history = append(td.history, rec)
+	if maxN := td.thresholds.MaxHistoryRecords; maxN > 0 && len(td.history) > maxN {
+		td.history = append([]AnalysisRecord(nil), td.history[len(td.history)-maxN:]...)
 	}
-	return rec
+	return rec, nil
 }
 
-// SaveLatestBrief stores the most recent generated morning brief and appends to brief history.
-func (s *CockpitStore) SaveLatestBrief(brief *MorningBriefResult) {
+// SaveLatestBrief stores the most recent generated morning brief and appends to the tenant's brief history.
+func (s *CockpitStore) SaveLatestBrief(_ context.Context, scope appstorekit.TenantScope, brief *MorningBriefResult) error {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return err
+	}
 	if brief == nil {
-		return
+		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	td := s.getOrCreateTenantLocked(norm)
 	cp := *brief
-	s.latestBrief = &cp
+	td.latestBrief = &cp
 
 	s.briefSeq++
 	id := fmt.Sprintf("brf-%06d", s.briefSeq)
 	entry := briefEntry{
 		summary: BriefSummary{
 			ID:           id,
+			OrgID:        norm.OrgID,
+			SpaceID:      norm.SpaceID,
 			AsOfDate:     cp.AsOfDate,
 			CompanyName:  cp.CompanyName,
 			Currency:     cp.Currency,
@@ -114,81 +162,113 @@ func (s *CockpitStore) SaveLatestBrief(brief *MorningBriefResult) {
 		},
 		brief: cp,
 	}
-	s.briefs = append(s.briefs, entry)
-	maxN := s.thresholds.MaxHistoryRecords
+	td.briefs = append(td.briefs, entry)
+	maxN := td.thresholds.MaxHistoryRecords
 	if maxN <= 0 {
 		maxN = defaultMaxHistoryRecords
 	}
-	if len(s.briefs) > maxN {
-		s.briefs = append([]briefEntry(nil), s.briefs[len(s.briefs)-maxN:]...)
+	if len(td.briefs) > maxN {
+		td.briefs = append([]briefEntry(nil), td.briefs[len(td.briefs)-maxN:]...)
 	}
+	return nil
 }
 
-// LatestBrief returns a copy of the latest morning brief, if one has been generated.
-func (s *CockpitStore) LatestBrief() (*MorningBriefResult, bool) {
+// LatestBrief returns a copy of the tenant's latest morning brief, if one has been generated.
+func (s *CockpitStore) LatestBrief(_ context.Context, scope appstorekit.TenantScope) (*MorningBriefResult, bool, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return nil, false, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.latestBrief == nil {
-		return nil, false
+	td, ok := s.tenants[tenantSettingsID(norm)]
+	if !ok || td.latestBrief == nil {
+		return nil, false, nil
 	}
-	cp := *s.latestBrief
-	return &cp, true
+	cp := *td.latestBrief
+	return &cp, true, nil
 }
 
-// GetBrief retrieves a specific persisted brief snapshot by ID.
-func (s *CockpitStore) GetBrief(id string) (*MorningBriefResult, bool) {
+// GetBrief retrieves a specific persisted brief snapshot by ID strictly within the tenant boundary.
+func (s *CockpitStore) GetBrief(_ context.Context, scope appstorekit.TenantScope, id string) (*MorningBriefResult, bool, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return nil, false, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for i := len(s.briefs) - 1; i >= 0; i-- {
-		if s.briefs[i].summary.ID == id {
-			cp := s.briefs[i].brief
-			return &cp, true
+	td, ok := s.tenants[tenantSettingsID(norm)]
+	if !ok {
+		return nil, false, nil
+	}
+	for i := len(td.briefs) - 1; i >= 0; i-- {
+		if td.briefs[i].summary.ID == id {
+			cp := td.briefs[i].brief
+			return &cp, true, nil
 		}
 	}
-	return nil, false
+	return nil, false, nil
 }
 
-// ListBriefs returns recent brief summaries (newest first), capped by limit if > 0.
-func (s *CockpitStore) ListBriefs(limit int) []BriefSummary {
+// ListBriefs returns the tenant's recent brief summaries (newest first), capped by limit if > 0.
+func (s *CockpitStore) ListBriefs(_ context.Context, scope appstorekit.TenantScope, limit int) ([]BriefSummary, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	n := len(s.briefs)
-	if n == 0 {
-		return []BriefSummary{}
+	td, ok := s.tenants[tenantSettingsID(norm)]
+	if !ok || len(td.briefs) == 0 {
+		return []BriefSummary{}, nil
 	}
+	n := len(td.briefs)
 	if limit <= 0 || limit > n {
 		limit = n
 	}
 	out := make([]BriefSummary, 0, limit)
 	for i := n - 1; i >= n-limit; i-- {
-		out = append(out, s.briefs[i].summary)
+		out = append(out, td.briefs[i].summary)
 	}
-	return out
+	return out, nil
 }
 
-// History returns recent analysis records (newest first), capped by limit if > 0.
-func (s *CockpitStore) History(limit int) []AnalysisRecord {
+// History returns the tenant's recent analysis records (newest first), capped by limit if > 0.
+func (s *CockpitStore) History(_ context.Context, scope appstorekit.TenantScope, limit int) ([]AnalysisRecord, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	n := len(s.history)
-	if n == 0 {
-		return []AnalysisRecord{}
+	td, ok := s.tenants[tenantSettingsID(norm)]
+	if !ok || len(td.history) == 0 {
+		return []AnalysisRecord{}, nil
 	}
+	n := len(td.history)
 	if limit <= 0 || limit > n {
 		limit = n
 	}
 	out := make([]AnalysisRecord, 0, limit)
 	for i := n - 1; i >= n-limit; i-- {
-		out = append(out, s.history[i])
+		out = append(out, td.history[i])
 	}
-	return out
+	return out, nil
 }
 
-// Stats returns the current history length and whether a morning brief is cached.
-func (s *CockpitStore) Stats() (int, bool) {
+// Stats returns the tenant's history length and whether a morning brief is cached.
+func (s *CockpitStore) Stats(_ context.Context, scope appstorekit.TenantScope) (int, bool, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return 0, false, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return len(s.history), s.latestBrief != nil
+	td, ok := s.tenants[tenantSettingsID(norm)]
+	if !ok {
+		return 0, false, nil
+	}
+	return len(td.history), td.latestBrief != nil, nil
 }

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fdbase/plugins/internal/appstorekit"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -19,38 +20,19 @@ const (
 
 // PGStore persists handover plans, live assets, immutable pre-execution snapshots,
 // tamper-evident hash-chained audit logs, and compiled playbooks inside isolated
-// PostgreSQL 17 schema `app_atomic_handover`.
+// PostgreSQL 17 schema `app_atomic_handover` with FORCE RLS tenant isolation.
 type PGStore struct {
 	pool *pgxpool.Pool
 }
 
 var _ HandoverStorage = (*PGStore)(nil)
 
-// NewPGStore connects using FDBASE_PLUGIN_DATABASE_URL / FDBASE_APP_DSN, pins
-// `search_path=app_atomic_handover`, and applies idempotent embedded SQL migrations.
+// NewPGStore connects via appstorekit.OpenPool (bounded pool, pinned search_path=app_atomic_handover)
+// and applies idempotent embedded SQL migrations.
 func NewPGStore(ctx context.Context, databaseURL string) (*PGStore, error) {
-	dsn := strings.TrimSpace(databaseURL)
-	if dsn == "" {
-		return nil, errors.New("ext-atomic-handover: database URL is empty")
-	}
-	poolCfg, err := pgxpool.ParseConfig(dsn)
+	pool, err := appstorekit.OpenPool(ctx, databaseURL, AppHandoverSchemaName)
 	if err != nil {
-		return nil, fmt.Errorf("ext-atomic-handover: parse database url: %w", err)
-	}
-	if poolCfg.ConnConfig.RuntimeParams == nil {
-		poolCfg.ConnConfig.RuntimeParams = make(map[string]string)
-	}
-	poolCfg.ConnConfig.RuntimeParams["search_path"] = AppHandoverSchemaName
-	poolCfg.MaxConns = 16
-	poolCfg.MinConns = 1
-
-	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
-	if err != nil {
-		return nil, fmt.Errorf("ext-atomic-handover: open pgxpool: %w", err)
-	}
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("ext-atomic-handover: ping pg17 %s: %w", AppHandoverSchemaName, err)
+		return nil, fmt.Errorf("ext-atomic-handover: %w", err)
 	}
 	if err := RunPGMigrations(ctx, pool); err != nil {
 		pool.Close()
@@ -65,6 +47,13 @@ func (s *PGStore) Close() {
 	if s != nil && s.pool != nil {
 		s.pool.Close()
 	}
+}
+
+func withPGTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(ctx, pgOpTimeout)
 }
 
 func marshalJSONOrDefault(v any, fallback string) []byte {
@@ -166,12 +155,12 @@ type pgQuerier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-func loadAuditTrail(ctx context.Context, q pgQuerier, planID string) ([]AuditEvent, error) {
+func loadAuditTrail(ctx context.Context, q pgQuerier, scope appstorekit.TenantScope, planID string) ([]AuditEvent, error) {
 	rows, err := q.Query(ctx, `
 		SELECT seq, event_id, event_type, actor, event_ts, event_ts_rfc3339, summary, details_json, prev_hash, event_hash
 		FROM handover_audit_logs
-		WHERE plan_id = $1
-		ORDER BY seq ASC`, planID)
+		WHERE org_id = $1 AND space_id = $2 AND plan_id = $3
+		ORDER BY seq ASC`, scope.OrgID, scope.SpaceID, planID)
 	if err != nil {
 		return nil, err
 	}
@@ -205,9 +194,12 @@ func loadAuditTrail(ctx context.Context, q pgQuerier, planID string) ([]AuditEve
 	return out, rows.Err()
 }
 
-func loadPlaybook(ctx context.Context, q pgQuerier, planID string) (*PlaybookResult, error) {
+func loadPlaybook(ctx context.Context, q pgQuerier, scope appstorekit.TenantScope, planID string) (*PlaybookResult, error) {
 	var pbRaw []byte
-	err := q.QueryRow(ctx, `SELECT playbook_json FROM handover_playbooks WHERE plan_id = $1`, planID).Scan(&pbRaw)
+	err := q.QueryRow(ctx, `
+		SELECT playbook_json
+		FROM handover_playbooks
+		WHERE org_id = $1 AND space_id = $2 AND plan_id = $3`, scope.OrgID, scope.SpaceID, planID).Scan(&pbRaw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -250,199 +242,268 @@ func scanLiveAssetRow(row pgx.Row) (*LiveAssetState, error) {
 	return &a, nil
 }
 
-// GetPlan retrieves a complete plan aggregate (including hash-chained audit logs and playbook).
-func (s *PGStore) GetPlan(planID string) (*HandoverPlan, bool) {
+// GetPlan retrieves a complete tenant-scoped plan aggregate (including hash-chained audit logs and playbook).
+func (s *PGStore) GetPlan(ctx context.Context, scope appstorekit.TenantScope, planID string) (*HandoverPlan, bool) {
+	norm := scope.Normalized()
 	id := strings.TrimSpace(planID)
-	if id == "" {
+	if err := norm.Validate(); err != nil || id == "" {
 		return nil, false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+	opCtx, cancel := withPGTimeout(ctx)
 	defer cancel()
 
-	p, err := scanPlanRow(s.pool.QueryRow(ctx, "SELECT "+planSelectCols+" FROM handover_plans WHERE plan_id = $1", id))
-	if err != nil || p == nil {
+	var result *HandoverPlan
+	err := appstorekit.WithTenantTx(opCtx, s.pool, norm, func(txCtx context.Context, tx pgx.Tx) error {
+		p, err := scanPlanRow(tx.QueryRow(txCtx,
+			"SELECT "+planSelectCols+" FROM handover_plans WHERE org_id = $1 AND space_id = $2 AND plan_id = $3",
+			norm.OrgID, norm.SpaceID, id))
+		if err != nil || p == nil {
+			return err
+		}
+		if trail, tErr := loadAuditTrail(txCtx, tx, norm, id); tErr == nil {
+			p.AuditTrail = trail
+		}
+		if pb, pbErr := loadPlaybook(txCtx, tx, norm, id); pbErr == nil && pb != nil {
+			p.Playbook = pb
+		}
+		result = p
+		return nil
+	})
+	if err != nil || result == nil {
 		return nil, false
 	}
-	if trail, tErr := loadAuditTrail(ctx, s.pool, id); tErr == nil {
-		p.AuditTrail = trail
-	}
-	if pb, pbErr := loadPlaybook(ctx, s.pool, id); pbErr == nil && pb != nil {
-		p.Playbook = pb
-	}
-	return deepClonePlan(p), true
+	return deepClonePlan(result), true
 }
 
-// GetAsset retrieves the current live ownership state of a tracked asset.
-func (s *PGStore) GetAsset(assetID string) (*LiveAssetState, bool) {
+// GetAsset retrieves the tenant-scoped current live ownership state of a tracked asset.
+func (s *PGStore) GetAsset(ctx context.Context, scope appstorekit.TenantScope, assetID string) (*LiveAssetState, bool) {
+	norm := scope.Normalized()
 	id := strings.TrimSpace(assetID)
-	if id == "" {
+	if err := norm.Validate(); err != nil || id == "" {
 		return nil, false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+	opCtx, cancel := withPGTimeout(ctx)
 	defer cancel()
 
-	a, err := scanLiveAssetRow(s.pool.QueryRow(ctx, `
-		SELECT asset_id, asset_type, title, current_owner_id, status,
-		       customer_id, customer_name, amount_cents, currency,
-		       last_plan_id, metadata_json, updated_at
-		FROM handover_live_assets
-		WHERE asset_id = $1`, id))
-	if err != nil || a == nil {
+	var result *LiveAssetState
+	err := appstorekit.WithTenantTx(opCtx, s.pool, norm, func(txCtx context.Context, tx pgx.Tx) error {
+		a, err := scanLiveAssetRow(tx.QueryRow(txCtx, `
+			SELECT asset_id, asset_type, title, current_owner_id, status,
+			       customer_id, customer_name, amount_cents, currency,
+			       last_plan_id, metadata_json, updated_at
+			FROM handover_live_assets
+			WHERE org_id = $1 AND space_id = $2 AND asset_id = $3`, norm.OrgID, norm.SpaceID, id))
+		if err != nil || a == nil {
+			return err
+		}
+		result = a
+		return nil
+	})
+	if err != nil || result == nil {
 		return nil, false
 	}
-	return deepCloneLiveAsset(a), true
+	return deepCloneLiveAsset(result), true
 }
 
-// ListPlans returns summaries of all stored plans sorted by CreatedAt desc, PlanID asc.
-func (s *PGStore) ListPlans() []PlanListItem {
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
-	defer cancel()
-
-	rows, err := s.pool.Query(ctx, `
-		SELECT plan_id, handover_type, status, from_employee_json, to_employee_json,
-		       total_assets, blocker_count, warning_count, created_at, updated_at
-		FROM handover_plans
-		ORDER BY created_at DESC, plan_id ASC`)
-	if err != nil {
+// ListPlans returns summaries of all stored plans within the tenant sorted by CreatedAt desc, PlanID asc.
+func (s *PGStore) ListPlans(ctx context.Context, scope appstorekit.TenantScope) []PlanListItem {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
 		return []PlanListItem{}
 	}
-	defer rows.Close()
+	opCtx, cancel := withPGTimeout(ctx)
+	defer cancel()
 
 	out := make([]PlanListItem, 0)
-	for rows.Next() {
-		var item PlanListItem
-		var htype, status string
-		var fromRaw, toRaw []byte
-		if err := rows.Scan(
-			&item.PlanID, &htype, &status, &fromRaw, &toRaw,
-			&item.TotalAssets, &item.BlockerCount, &item.WarningCount,
-			&item.CreatedAt, &item.UpdatedAt,
-		); err != nil {
-			continue
+	_ = appstorekit.WithTenantTx(opCtx, s.pool, norm, func(txCtx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(txCtx, `
+			SELECT plan_id, handover_type, status, from_employee_json, to_employee_json,
+			       total_assets, blocker_count, warning_count, created_at, updated_at
+			FROM handover_plans
+			WHERE org_id = $1 AND space_id = $2
+			ORDER BY created_at DESC, plan_id ASC`, norm.OrgID, norm.SpaceID)
+		if err != nil {
+			return err
 		}
-		item.HandoverType = HandoverType(htype)
-		item.Status = PlanStatus(status)
-		item.CreatedAt = item.CreatedAt.UTC()
-		item.UpdatedAt = item.UpdatedAt.UTC()
-		_ = json.Unmarshal(fromRaw, &item.FromEmployee)
-		_ = json.Unmarshal(toRaw, &item.ToEmployee)
-		out = append(out, item)
-	}
+		defer rows.Close()
+
+		for rows.Next() {
+			var item PlanListItem
+			var htype, status string
+			var fromRaw, toRaw []byte
+			if err := rows.Scan(
+				&item.PlanID, &htype, &status, &fromRaw, &toRaw,
+				&item.TotalAssets, &item.BlockerCount, &item.WarningCount,
+				&item.CreatedAt, &item.UpdatedAt,
+			); err != nil {
+				continue
+			}
+			item.HandoverType = HandoverType(htype)
+			item.Status = PlanStatus(status)
+			item.CreatedAt = item.CreatedAt.UTC()
+			item.UpdatedAt = item.UpdatedAt.UTC()
+			_ = json.Unmarshal(fromRaw, &item.FromEmployee)
+			_ = json.Unmarshal(toRaw, &item.ToEmployee)
+			out = append(out, item)
+		}
+		return rows.Err()
+	})
 	return out
 }
 
-// Stats returns aggregate plan and live-asset counts for health endpoints.
-func (s *PGStore) Stats() StoreStats {
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+// ListAssets returns all tracked live assets within the tenant sorted by AssetID asc.
+func (s *PGStore) ListAssets(ctx context.Context, scope appstorekit.TenantScope) []LiveAssetState {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return []LiveAssetState{}
+	}
+	opCtx, cancel := withPGTimeout(ctx)
+	defer cancel()
+
+	out := make([]LiveAssetState, 0)
+	_ = appstorekit.WithTenantTx(opCtx, s.pool, norm, func(txCtx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(txCtx, `
+			SELECT asset_id, asset_type, title, current_owner_id, status,
+			       customer_id, customer_name, amount_cents, currency,
+			       last_plan_id, metadata_json, updated_at
+			FROM handover_live_assets
+			WHERE org_id = $1 AND space_id = $2
+			ORDER BY asset_id ASC`, norm.OrgID, norm.SpaceID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			a, err := scanLiveAssetRow(rows)
+			if err != nil || a == nil {
+				continue
+			}
+			out = append(out, *a)
+		}
+		return rows.Err()
+	})
+	return out
+}
+
+// Stats returns tenant-scoped aggregate plan and live-asset counts for health and mobile endpoints.
+func (s *PGStore) Stats(ctx context.Context, scope appstorekit.TenantScope) StoreStats {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return StoreStats{}
+	}
+	opCtx, cancel := withPGTimeout(ctx)
 	defer cancel()
 
 	var st StoreStats
-	rows, err := s.pool.Query(ctx, `SELECT status, COUNT(*) FROM handover_plans GROUP BY status`)
-	if err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var status string
-			var cnt int
-			if sErr := rows.Scan(&status, &cnt); sErr != nil {
-				continue
-			}
-			st.TotalPlans += cnt
-			switch PlanStatus(status) {
-			case PlanStatusDraft:
-				st.DraftPlans = cnt
-			case PlanStatusBlocked:
-				st.BlockedPlans = cnt
-			case PlanStatusExecuted:
-				st.ExecutedPlans = cnt
-			case PlanStatusRolledBack:
-				st.RolledBackPlans = cnt
+	_ = appstorekit.WithTenantTx(opCtx, s.pool, norm, func(txCtx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(txCtx, `
+			SELECT status, COUNT(*)
+			FROM handover_plans
+			WHERE org_id = $1 AND space_id = $2
+			GROUP BY status`, norm.OrgID, norm.SpaceID)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var status string
+				var cnt int
+				if sErr := rows.Scan(&status, &cnt); sErr != nil {
+					continue
+				}
+				st.TotalPlans += cnt
+				switch PlanStatus(status) {
+				case PlanStatusDraft:
+					st.DraftPlans = cnt
+				case PlanStatusBlocked:
+					st.BlockedPlans = cnt
+				case PlanStatusExecuted:
+					st.ExecutedPlans = cnt
+				case PlanStatusRolledBack:
+					st.RolledBackPlans = cnt
+				}
 			}
 		}
-	}
-	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM handover_live_assets`).Scan(&st.TrackedAssets)
+		_ = tx.QueryRow(txCtx, `SELECT COUNT(*) FROM handover_live_assets WHERE org_id = $1 AND space_id = $2`, norm.OrgID, norm.SpaceID).Scan(&st.TrackedAssets)
+		return nil
+	})
 	return st
 }
 
-// Mutate runs fn atomically inside a PostgreSQL transaction protected by a
+// Mutate runs fn atomically inside a tenant-scoped PostgreSQL RLS transaction protected by a
 // transaction-scoped advisory lock, persisting modified plans, live assets,
 // pre-execution snapshots, tamper-evident audit logs, and playbooks together.
-func (s *PGStore) Mutate(fn func(plans map[string]*HandoverPlan, assets map[string]*LiveAssetState) error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+func (s *PGStore) Mutate(ctx context.Context, scope appstorekit.TenantScope, fn func(plans map[string]*HandoverPlan, assets map[string]*LiveAssetState) error) error {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return err
+	}
+	opCtx, cancel := withPGTimeout(ctx)
 	defer cancel()
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return fmt.Errorf("begin handover pg tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", pgHandoverAdvisoryLock); err != nil {
-		return fmt.Errorf("acquire handover advisory lock: %w", err)
-	}
-
-	plans, planFingerprints, err := loadAllPlansTx(ctx, tx)
-	if err != nil {
-		return err
-	}
-	assets, assetFingerprints, err := loadAllAssetsTx(ctx, tx)
-	if err != nil {
-		return err
-	}
-
-	if err := fn(plans, assets); err != nil {
-		return err
-	}
-
-	// Upsert added or modified plans + their child snapshots, audit logs, and playbooks.
-	for id, p := range plans {
-		if p == nil {
-			continue
+	return appstorekit.WithTenantTx(opCtx, s.pool, norm, func(txCtx context.Context, tx pgx.Tx) error {
+		if _, err := tx.Exec(txCtx, "SELECT pg_advisory_xact_lock($1)", pgHandoverAdvisoryLock); err != nil {
+			return fmt.Errorf("acquire handover advisory lock: %w", err)
 		}
-		fp := canonicalSHA256(p)
-		if prev, exists := planFingerprints[id]; exists && prev == fp {
-			continue
-		}
-		if err := upsertPlanAggregateTx(ctx, tx, p); err != nil {
+
+		plans, planFingerprints, err := loadAllPlansTx(txCtx, tx, norm)
+		if err != nil {
 			return err
 		}
-	}
-	for id := range planFingerprints {
-		if _, stillPresent := plans[id]; !stillPresent {
-			if _, err := tx.Exec(ctx, `DELETE FROM handover_plans WHERE plan_id = $1`, id); err != nil {
-				return fmt.Errorf("delete plan %s: %w", id, err)
-			}
-		}
-	}
-
-	// Upsert added or modified live asset states.
-	for id, a := range assets {
-		if a == nil {
-			continue
-		}
-		fp := canonicalSHA256(a)
-		if prev, exists := assetFingerprints[id]; exists && prev == fp {
-			continue
-		}
-		if err := upsertLiveAssetTx(ctx, tx, a); err != nil {
+		assets, assetFingerprints, err := loadAllAssetsTx(txCtx, tx, norm)
+		if err != nil {
 			return err
 		}
-	}
-	for id := range assetFingerprints {
-		if _, stillPresent := assets[id]; !stillPresent {
-			if _, err := tx.Exec(ctx, `DELETE FROM handover_live_assets WHERE asset_id = $1`, id); err != nil {
-				return fmt.Errorf("delete live asset %s: %w", id, err)
+
+		if err := fn(plans, assets); err != nil {
+			return err
+		}
+
+		// Upsert added or modified plans + their child snapshots, audit logs, and playbooks.
+		for id, p := range plans {
+			if p == nil {
+				continue
+			}
+			fp := canonicalSHA256(p)
+			if prev, exists := planFingerprints[id]; exists && prev == fp {
+				continue
+			}
+			if err := upsertPlanAggregateTx(txCtx, tx, norm, p); err != nil {
+				return err
 			}
 		}
-	}
+		for id := range planFingerprints {
+			if _, stillPresent := plans[id]; !stillPresent {
+				if _, err := tx.Exec(txCtx, `DELETE FROM handover_plans WHERE org_id = $1 AND space_id = $2 AND plan_id = $3`, norm.OrgID, norm.SpaceID, id); err != nil {
+					return fmt.Errorf("delete plan %s: %w", id, err)
+				}
+			}
+		}
 
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit handover pg tx: %w", err)
-	}
-	return nil
+		// Upsert added or modified live asset states.
+		for id, a := range assets {
+			if a == nil {
+				continue
+			}
+			fp := canonicalSHA256(a)
+			if prev, exists := assetFingerprints[id]; exists && prev == fp {
+				continue
+			}
+			if err := upsertLiveAssetTx(txCtx, tx, norm, a); err != nil {
+				return err
+			}
+		}
+		for id := range assetFingerprints {
+			if _, stillPresent := assets[id]; !stillPresent {
+				if _, err := tx.Exec(txCtx, `DELETE FROM handover_live_assets WHERE org_id = $1 AND space_id = $2 AND asset_id = $3`, norm.OrgID, norm.SpaceID, id); err != nil {
+					return fmt.Errorf("delete live asset %s: %w", id, err)
+				}
+			}
+		}
+		return nil
+	})
 }
 
-func loadAllPlansTx(ctx context.Context, tx pgx.Tx) (map[string]*HandoverPlan, map[string]string, error) {
-	rows, err := tx.Query(ctx, "SELECT "+planSelectCols+" FROM handover_plans")
+func loadAllPlansTx(ctx context.Context, tx pgx.Tx, scope appstorekit.TenantScope) (map[string]*HandoverPlan, map[string]string, error) {
+	rows, err := tx.Query(ctx, "SELECT "+planSelectCols+" FROM handover_plans WHERE org_id = $1 AND space_id = $2", scope.OrgID, scope.SpaceID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load handover_plans: %w", err)
 	}
@@ -466,13 +527,13 @@ func loadAllPlansTx(ctx context.Context, tx pgx.Tx) (map[string]*HandoverPlan, m
 	rows.Close()
 
 	for _, pid := range planIDs {
-		trail, err := loadAuditTrail(ctx, tx, pid)
+		trail, err := loadAuditTrail(ctx, tx, scope, pid)
 		if err != nil {
 			return nil, nil, fmt.Errorf("load audit logs for %s: %w", pid, err)
 		}
 		plans[pid].AuditTrail = trail
 
-		pb, err := loadPlaybook(ctx, tx, pid)
+		pb, err := loadPlaybook(ctx, tx, scope, pid)
 		if err != nil {
 			return nil, nil, fmt.Errorf("load playbook for %s: %w", pid, err)
 		}
@@ -486,12 +547,13 @@ func loadAllPlansTx(ctx context.Context, tx pgx.Tx) (map[string]*HandoverPlan, m
 	return plans, fingerprints, nil
 }
 
-func loadAllAssetsTx(ctx context.Context, tx pgx.Tx) (map[string]*LiveAssetState, map[string]string, error) {
+func loadAllAssetsTx(ctx context.Context, tx pgx.Tx, scope appstorekit.TenantScope) (map[string]*LiveAssetState, map[string]string, error) {
 	rows, err := tx.Query(ctx, `
 		SELECT asset_id, asset_type, title, current_owner_id, status,
 		       customer_id, customer_name, amount_cents, currency,
 		       last_plan_id, metadata_json, updated_at
-		FROM handover_live_assets`)
+		FROM handover_live_assets
+		WHERE org_id = $1 AND space_id = $2`, scope.OrgID, scope.SpaceID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load handover_live_assets: %w", err)
 	}
@@ -512,22 +574,22 @@ func loadAllAssetsTx(ctx context.Context, tx pgx.Tx) (map[string]*LiveAssetState
 	return assets, fingerprints, rows.Err()
 }
 
-func upsertPlanAggregateTx(ctx context.Context, tx pgx.Tx, p *HandoverPlan) error {
+func upsertPlanAggregateTx(ctx context.Context, tx pgx.Tx, scope appstorekit.TenantScope, p *HandoverPlan) error {
 	_, err := tx.Exec(ctx, `
 		INSERT INTO handover_plans (
-			plan_id, handover_type, status, reason, effective_date,
+			plan_id, org_id, space_id, handover_type, status, reason, effective_date,
 			from_employee_id, from_employee_json, to_employee_id, to_employee_json,
 			created_by, plan_hash, total_assets, total_amount_cents,
 			blocker_count, warning_count, summary_json, assets_json,
 			actions_json, risks_json, execution_json, rollback_json,
 			created_at, updated_at
 		) VALUES (
-			$1,$2,$3,$4,$5,
-			$6,$7,$8,$9,
-			$10,$11,$12,$13,
-			$14,$15,$16,$17,
-			$18,$19,$20,$21,
-			$22,$23
+			$1,$2,$3,$4,$5,$6,$7,
+			$8,$9,$10,$11,
+			$12,$13,$14,$15,
+			$16,$17,$18,$19,
+			$20,$21,$22,$23,
+			$24,$25
 		)
 		ON CONFLICT (plan_id) DO UPDATE SET
 			handover_type      = EXCLUDED.handover_type,
@@ -550,8 +612,9 @@ func upsertPlanAggregateTx(ctx context.Context, tx pgx.Tx, p *HandoverPlan) erro
 			risks_json         = EXCLUDED.risks_json,
 			execution_json     = EXCLUDED.execution_json,
 			rollback_json      = EXCLUDED.rollback_json,
-			updated_at         = EXCLUDED.updated_at`,
-		p.PlanID, string(p.HandoverType), string(p.Status), p.Reason, p.EffectiveDate,
+			updated_at         = EXCLUDED.updated_at
+		WHERE handover_plans.org_id = EXCLUDED.org_id AND handover_plans.space_id = EXCLUDED.space_id`,
+		p.PlanID, scope.OrgID, scope.SpaceID, string(p.HandoverType), string(p.Status), p.Reason, p.EffectiveDate,
 		p.FromEmployee.ID, marshalJSONOrDefault(p.FromEmployee, "{}"),
 		p.ToEmployee.ID, marshalJSONOrDefault(p.ToEmployee, "{}"),
 		p.CreatedBy, p.PlanHash, p.Summary.TotalAssets, sumPlanAmountCents(p),
@@ -573,10 +636,11 @@ func upsertPlanAggregateTx(ctx context.Context, tx pgx.Tx, p *HandoverPlan) erro
 		for _, snap := range p.Execution.BeforeSnapshots {
 			_, err := tx.Exec(ctx, `
 				INSERT INTO handover_snapshots (
-					plan_id, execution_id, asset_id, asset_type, title, owner_id, status,
+					org_id, space_id, plan_id, execution_id, asset_id, asset_type, title, owner_id, status,
 					customer_id, customer_name, amount_cents, currency, metadata_json, captured_at
-				) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+				) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 				ON CONFLICT (plan_id, execution_id, asset_id) DO NOTHING`,
+				scope.OrgID, scope.SpaceID,
 				p.PlanID, p.Execution.ExecutionID, snap.AssetID, string(snap.AssetType), snap.Title,
 				snap.OwnerID, snap.Status, snap.CustomerID, snap.CustomerName,
 				snap.AmountCents, normalizeCurrency(snap.Currency),
@@ -592,10 +656,11 @@ func upsertPlanAggregateTx(ctx context.Context, tx pgx.Tx, p *HandoverPlan) erro
 	for _, evt := range p.AuditTrail {
 		_, err := tx.Exec(ctx, `
 			INSERT INTO handover_audit_logs (
-				plan_id, seq, event_id, event_type, actor, event_ts, event_ts_rfc3339,
+				org_id, space_id, plan_id, seq, event_id, event_type, actor, event_ts, event_ts_rfc3339,
 				summary, details_json, prev_hash, event_hash
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
 			ON CONFLICT (plan_id, seq) DO NOTHING`,
+			scope.OrgID, scope.SpaceID,
 			p.PlanID, evt.Seq, evt.EventID, evt.EventType, evt.Actor,
 			evt.Timestamp.UTC(), evt.Timestamp.UTC().Format(time.RFC3339Nano),
 			evt.Summary, marshalJSONOrDefault(evt.Details, "{}"),
@@ -611,9 +676,9 @@ func upsertPlanAggregateTx(ctx context.Context, tx pgx.Tx, p *HandoverPlan) erro
 		pb := p.Playbook
 		_, err := tx.Exec(ctx, `
 			INSERT INTO handover_playbooks (
-				playbook_id, plan_id, reference_date, customer_count, total_sources_cited,
+				playbook_id, org_id, space_id, plan_id, reference_date, customer_count, total_sources_cited,
 				content_sha256, markdown, playbook_json, generated_at
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
 			ON CONFLICT (plan_id) DO UPDATE SET
 				playbook_id         = EXCLUDED.playbook_id,
 				reference_date      = EXCLUDED.reference_date,
@@ -622,8 +687,9 @@ func upsertPlanAggregateTx(ctx context.Context, tx pgx.Tx, p *HandoverPlan) erro
 				content_sha256      = EXCLUDED.content_sha256,
 				markdown            = EXCLUDED.markdown,
 				playbook_json       = EXCLUDED.playbook_json,
-				generated_at        = EXCLUDED.generated_at`,
-			pb.PlaybookID, p.PlanID, pb.ReferenceDate, pb.CustomerCount, pb.TotalSourcesCited,
+				generated_at        = EXCLUDED.generated_at
+			WHERE handover_playbooks.org_id = EXCLUDED.org_id AND handover_playbooks.space_id = EXCLUDED.space_id`,
+			pb.PlaybookID, scope.OrgID, scope.SpaceID, p.PlanID, pb.ReferenceDate, pb.CustomerCount, pb.TotalSourcesCited,
 			pb.ContentSHA256, pb.Markdown, marshalJSONOrDefault(pb, "{}"), pb.GeneratedAt.UTC(),
 		)
 		if err != nil {
@@ -633,13 +699,13 @@ func upsertPlanAggregateTx(ctx context.Context, tx pgx.Tx, p *HandoverPlan) erro
 	return nil
 }
 
-func upsertLiveAssetTx(ctx context.Context, tx pgx.Tx, a *LiveAssetState) error {
+func upsertLiveAssetTx(ctx context.Context, tx pgx.Tx, scope appstorekit.TenantScope, a *LiveAssetState) error {
 	_, err := tx.Exec(ctx, `
 		INSERT INTO handover_live_assets (
-			asset_id, asset_type, title, current_owner_id, status,
+			asset_id, org_id, space_id, asset_type, title, current_owner_id, status,
 			customer_id, customer_name, amount_cents, currency,
 			last_plan_id, metadata_json, updated_at
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 		ON CONFLICT (asset_id) DO UPDATE SET
 			asset_type       = EXCLUDED.asset_type,
 			title            = EXCLUDED.title,
@@ -651,8 +717,9 @@ func upsertLiveAssetTx(ctx context.Context, tx pgx.Tx, a *LiveAssetState) error 
 			currency         = EXCLUDED.currency,
 			last_plan_id     = EXCLUDED.last_plan_id,
 			metadata_json    = EXCLUDED.metadata_json,
-			updated_at       = EXCLUDED.updated_at`,
-		a.AssetID, string(a.AssetType), a.Title, a.CurrentOwnerID, a.Status,
+			updated_at       = EXCLUDED.updated_at
+		WHERE handover_live_assets.org_id = EXCLUDED.org_id AND handover_live_assets.space_id = EXCLUDED.space_id`,
+		a.AssetID, scope.OrgID, scope.SpaceID, string(a.AssetType), a.Title, a.CurrentOwnerID, a.Status,
 		a.CustomerID, a.CustomerName, a.AmountCents, normalizeCurrency(a.Currency),
 		a.LastPlanID, marshalJSONOrDefault(a.Metadata, "{}"), a.UpdatedAt.UTC(),
 	)

@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 // PortalStoreConfig configures either the in-memory/file PortalStore or the PG17 PGStore.
@@ -20,28 +23,33 @@ type PortalStoreConfig struct {
 // PortalStorage is the dual-mode persistence contract shared by PortalStore (memory/file)
 // and PGStore (isolated PostgreSQL 17 `app_external_portal` schema).
 type PortalStorage interface {
-	CreatePortal(in CreatePortalParams) (*PortalRecord, string, error)
-	RevokePortal(portalID, revokedBy, reason string) (*PortalRecord, error)
-	GetInternalStatus(portalID string) (*PortalRecord, error)
-	ListPortals(statusFilter, roleFilter, query string) ([]PortalRecord, error)
-	AddInternalWhisper(portalID, author, message string) (*InternalWhisper, error)
-	ListDisputes(portalID, statusFilter string) ([]DisputeListItem, error)
-	ResolveDispute(portalID, disputeID, resolvedBy, note string) (*LineDispute, error)
-	ExportProof(portalID string, allowUnsigned bool) (*SignoffProofBundle, error)
+	CreatePortal(ctx context.Context, scope appstorekit.TenantScope, in CreatePortalParams) (*PortalRecord, string, error)
+	RevokePortal(ctx context.Context, scope appstorekit.TenantScope, portalID, revokedBy, reason string) (*PortalRecord, error)
+	GetInternalStatus(ctx context.Context, scope appstorekit.TenantScope, portalID string) (*PortalRecord, error)
+	ListPortals(ctx context.Context, scope appstorekit.TenantScope, statusFilter, roleFilter, query string) ([]PortalRecord, error)
+	AddInternalWhisper(ctx context.Context, scope appstorekit.TenantScope, portalID, author, message string) (*InternalWhisper, error)
+	ListDisputes(ctx context.Context, scope appstorekit.TenantScope, portalID, statusFilter string) ([]DisputeListItem, error)
+	ResolveDispute(ctx context.Context, scope appstorekit.TenantScope, portalID, disputeID, resolvedBy, note string) (*LineDispute, error)
+	ExportProof(ctx context.Context, scope appstorekit.TenantScope, portalID string, allowUnsigned bool) (*SignoffProofBundle, error)
 	VerifyProofBundle(bundle *SignoffProofBundle) (bool, string)
-	GetExternalView(tokenStr, sourceIP string) (*ExternalPortalView, error)
-	SubmitDispute(tokenStr string, in ExternalDisputeInput, sourceIP string) (*LineDispute, string, error)
-	AddExternalComment(tokenStr string, in ExternalCommentInput, sourceIP string) (*ExternalComment, error)
-	SignoffPortal(tokenStr string, in ExternalSignoffInput, sourceIP, userAgent string) (*SignoffRecord, error)
+	GetExternalView(ctx context.Context, tokenStr, sourceIP string) (*ExternalPortalView, error)
+	SubmitDispute(ctx context.Context, tokenStr string, in ExternalDisputeInput, sourceIP string) (*LineDispute, string, error)
+	AddExternalComment(ctx context.Context, tokenStr string, in ExternalCommentInput, sourceIP string) (*ExternalComment, error)
+	SignoffPortal(ctx context.Context, tokenStr string, in ExternalSignoffInput, sourceIP, userAgent string) (*SignoffRecord, error)
 	ActiveCount() int
 	StorageMode() string
 	Close()
 }
 
-// preparePortalCreate validates input, physically strips confidential fields,
-// assigns stable line_ids, computes the canonical SHA-256 hash, and mints an expiring HMAC token.
+// preparePortalCreate validates input and tenant scope, physically strips confidential fields,
+// assigns stable line_ids, computes the canonical SHA-256 hash, and mints an expiring HMAC token
+// cryptographically bound to (org_id, space_id).
 // Sanitization ALWAYS completes before any persistence layer (PG17 or memory/file) is touched.
-func preparePortalCreate(signer *PortalTokenSigner, defaultExtraStrip []string, defaultTTL int, now time.Time, in CreatePortalParams) (*PortalRecord, string, error) {
+func preparePortalCreate(signer *PortalTokenSigner, defaultExtraStrip []string, defaultTTL int, now time.Time, scope appstorekit.TenantScope, in CreatePortalParams) (*PortalRecord, string, error) {
+	scope = scope.Normalized()
+	if err := scope.Validate(); err != nil {
+		return nil, "", err
+	}
 	docNo := strings.TrimSpace(in.DocNo)
 	title := strings.TrimSpace(in.Title)
 	partnerName := strings.TrimSpace(in.PartnerName)
@@ -131,6 +139,8 @@ func preparePortalCreate(signer *PortalTokenSigner, defaultExtraStrip []string, 
 	tokenStr, claims, err := signer.Sign(PortalTokenClaims{
 		PortalID:    portalID,
 		TokenID:     tokenID,
+		OrgID:       scope.OrgID,
+		SpaceID:     scope.SpaceID,
 		DocNo:       docNo,
 		PartnerRole: partnerRole,
 	}, ttl)
@@ -140,6 +150,8 @@ func preparePortalCreate(signer *PortalTokenSigner, defaultExtraStrip []string, 
 
 	rec := &PortalRecord{
 		PortalID:          portalID,
+		OrgID:             scope.OrgID,
+		SpaceID:           scope.SpaceID,
 		TokenID:           tokenID,
 		DocID:             canonical.DocID,
 		DocNo:             canonical.DocNo,
