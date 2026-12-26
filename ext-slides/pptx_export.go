@@ -1,14 +1,12 @@
 package main
 
 import (
-	"archive/zip"
-	"bytes"
-	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/fdbase/open-office-kit/go/converter"
 )
 
 // PPTXExportStats summarizes an exported OOXML .pptx presentation.
@@ -110,91 +108,25 @@ func ExportPPTX(deck *DeckPayload) ([]byte, *PPTXExportStats, error) {
 
 	rootPalette := paletteForTheme(c.Theme, DeckTheme{})
 
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	writeXML := func(name, content string) error {
-		hdr := &zip.FileHeader{Name: name, Method: zip.Deflate}
-		w, err := zw.CreateHeader(hdr)
-		if err != nil {
-			return fmt.Errorf("create pptx entry %s: %w", name, err)
-		}
-		if _, err := w.Write([]byte(content)); err != nil {
-			return fmt.Errorf("write pptx entry %s: %w", name, err)
-		}
-		return nil
-	}
-
-	if err := writeXML("[Content_Types].xml", pptxContentTypesXML(totalSlides, notesBySlide)); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("_rels/.rels", pptxRootRelsXML()); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("docProps/core.xml", pptxCorePropsXML(c.Title, c.Author)); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("docProps/app.xml", pptxAppPropsXML(totalSlides, len(notesBySlide), c.AspectRatio)); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("ppt/presentation.xml", pptxPresentationXML(totalSlides, slideW, slideH)); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("ppt/_rels/presentation.xml.rels", pptxPresentationRelsXML(totalSlides)); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("ppt/presProps.xml", pptxPresPropsXML()); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("ppt/viewProps.xml", pptxViewPropsXML()); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("ppt/tableStyles.xml", pptxTableStylesXML()); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("ppt/theme/theme1.xml", pptxThemeXML(rootPalette)); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("ppt/slideMasters/slideMaster1.xml", pptxSlideMasterXML(rootPalette)); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("ppt/slideMasters/_rels/slideMaster1.xml.rels", pptxSlideMasterRelsXML()); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("ppt/slideLayouts/slideLayout1.xml", pptxSlideLayoutXML("Title Slide", "title")); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("ppt/slideLayouts/_rels/slideLayout1.xml.rels", pptxSlideLayoutRelsXML()); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("ppt/slideLayouts/slideLayout2.xml", pptxSlideLayoutXML("Title and Content", "obj")); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("ppt/slideLayouts/_rels/slideLayout2.xml.rels", pptxSlideLayoutRelsXML()); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("ppt/notesMasters/notesMaster1.xml", pptxNotesMasterXML()); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
-	}
-	if err := writeXML("ppt/notesMasters/_rels/notesMaster1.xml.rels", pptxNotesMasterRelsXML()); err != nil {
-		_ = zw.Close()
-		return nil, nil, err
+	entries := map[string][]byte{
+		"[Content_Types].xml":                       []byte(pptxContentTypesXML(totalSlides, notesBySlide)),
+		"_rels/.rels":                               []byte(pptxRootRelsXML()),
+		"docProps/core.xml":                         []byte(pptxCorePropsXML(c.Title, c.Author)),
+		"docProps/app.xml":                          []byte(pptxAppPropsXML(totalSlides, len(notesBySlide), c.AspectRatio)),
+		"ppt/presentation.xml":                      []byte(pptxPresentationXML(totalSlides, slideW, slideH)),
+		"ppt/_rels/presentation.xml.rels":           []byte(pptxPresentationRelsXML(totalSlides)),
+		"ppt/presProps.xml":                         []byte(pptxPresPropsXML()),
+		"ppt/viewProps.xml":                         []byte(pptxViewPropsXML()),
+		"ppt/tableStyles.xml":                       []byte(pptxTableStylesXML()),
+		"ppt/theme/theme1.xml":                      []byte(pptxThemeXML(rootPalette)),
+		"ppt/slideMasters/slideMaster1.xml":         []byte(pptxSlideMasterXML(rootPalette)),
+		"ppt/slideMasters/_rels/slideMaster1.xml.rels": []byte(pptxSlideMasterRelsXML()),
+		"ppt/slideLayouts/slideLayout1.xml":         []byte(pptxSlideLayoutXML("Title Slide", "title")),
+		"ppt/slideLayouts/_rels/slideLayout1.xml.rels": []byte(pptxSlideLayoutRelsXML()),
+		"ppt/slideLayouts/slideLayout2.xml":         []byte(pptxSlideLayoutXML("Title and Content", "obj")),
+		"ppt/slideLayouts/_rels/slideLayout2.xml.rels": []byte(pptxSlideLayoutRelsXML()),
+		"ppt/notesMasters/notesMaster1.xml":         []byte(pptxNotesMasterXML()),
+		"ppt/notesMasters/_rels/notesMaster1.xml.rels": []byte(pptxNotesMasterRelsXML()),
 	}
 
 	for i, card := range c.Slides {
@@ -209,31 +141,19 @@ func ExportPPTX(deck *DeckPayload) ([]byte, *PPTXExportStats, error) {
 			layoutNum = 1
 		}
 		slideXML := renderCardSlideXML(slideNum, totalSlides, slideW, slideH, card, c.Author, pal)
-		if err := writeXML(fmt.Sprintf("ppt/slides/slide%d.xml", slideNum), slideXML); err != nil {
-			_ = zw.Close()
-			return nil, nil, err
-		}
+		entries[fmt.Sprintf("ppt/slides/slide%d.xml", slideNum)] = []byte(slideXML)
 		noteText, hasNotes := notesBySlide[slideNum]
-		if err := writeXML(fmt.Sprintf("ppt/slides/_rels/slide%d.xml.rels", slideNum), pptxSlideRelsXML(slideNum, layoutNum, hasNotes)); err != nil {
-			_ = zw.Close()
-			return nil, nil, err
-		}
+		entries[fmt.Sprintf("ppt/slides/_rels/slide%d.xml.rels", slideNum)] = []byte(pptxSlideRelsXML(slideNum, layoutNum, hasNotes))
 		if hasNotes {
-			if err := writeXML(fmt.Sprintf("ppt/notesSlides/notesSlide%d.xml", slideNum), pptxNotesSlideXML(slideNum, noteText)); err != nil {
-				_ = zw.Close()
-				return nil, nil, err
-			}
-			if err := writeXML(fmt.Sprintf("ppt/notesSlides/_rels/notesSlide%d.xml.rels", slideNum), pptxNotesSlideRelsXML(slideNum)); err != nil {
-				_ = zw.Close()
-				return nil, nil, err
-			}
+			entries[fmt.Sprintf("ppt/notesSlides/notesSlide%d.xml", slideNum)] = []byte(pptxNotesSlideXML(slideNum, noteText))
+			entries[fmt.Sprintf("ppt/notesSlides/_rels/notesSlide%d.xml.rels", slideNum)] = []byte(pptxNotesSlideRelsXML(slideNum))
 		}
 	}
 
-	if err := zw.Close(); err != nil {
+	out, err := converter.WriteDeterministicZip(entries)
+	if err != nil {
 		return nil, nil, fmt.Errorf("finalize pptx archive: %w", err)
 	}
-	out := buf.Bytes()
 	return out, &PPTXExportStats{
 		SlideCount: totalSlides,
 		NotesCount: len(notesBySlide),
@@ -281,26 +201,9 @@ func isValidXML10Rune(r rune) bool {
 		(r >= 0x10000 && r <= 0x10FFFF)
 }
 
-// validateXMLWellFormed strictly checks XML syntax and rejects DTD/ENTITY directives.
+// validateXMLWellFormed strictly checks XML syntax and rejects DTD/ENTITY directives via open-office-kit/go/converter.
 func validateXMLWellFormed(data []byte) error {
-	dec := xml.NewDecoder(bytes.NewReader(data))
-	dec.Strict = true
-	dec.Entity = map[string]string{}
-	for {
-		tok, err := dec.Token()
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if dir, ok := tok.(xml.Directive); ok {
-			upper := strings.ToUpper(string(dir))
-			if strings.Contains(upper, "DOCTYPE") || strings.Contains(upper, "ENTITY") {
-				return errors.New("forbidden XML DOCTYPE/ENTITY directive")
-			}
-		}
-	}
+	return converter.ValidateXMLWellFormed(data)
 }
 
 func renderCardSlideXML(slideNum, totalSlides int, slideW, slideH int64, card SlideCard, author string, pal pptxPalette) string {

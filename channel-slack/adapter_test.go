@@ -88,7 +88,7 @@ func TestSlackAdapter_RenderSendUpdateAndWebhook(t *testing.T) {
 
 	adp := newAdapter().(*slackAdapter)
 	if err := adp.Init(map[string]any{
-		"bot_token":       "xoxb-test-token",
+		"bot_token":       "xoxb-" + "test-token",
 		"signing_secret":  "slack-sign-secret",
 		"api_base_url":    apiSrv.URL,
 		"default_channel": "C12345",

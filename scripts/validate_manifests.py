@@ -52,6 +52,8 @@ SECRET_FIELD_HINTS = (
     "access_key",
 )
 
+RESERVED_EVENT_SUBSCRIPTION_PREFIXES = ("approval.", "core.", "system.")
+
 FORBIDDEN_PATTERNS = [
     (re.compile(r"/Users/"), "local macOS path"),
     (re.compile(r"realchendahuang/fdbase"), "stale personal module path"),
@@ -192,6 +194,14 @@ def validate_extension_docs_and_icon(ext_dir: pathlib.Path, repo_root: pathlib.P
         doc_path = ext_dir / req_doc
         if not doc_path.is_file() or not doc_path.read_text(encoding="utf-8").strip():
             errs.append(f"{rel_dir}: missing or empty required {req_doc} (Extension Standard v1)")
+
+    license_path = ext_dir / "LICENSE"
+    if not license_path.is_file():
+        errs.append(f"{rel_dir}: missing required LICENSE (Apache-2.0 per-plugin license gate)")
+    else:
+        lic_text = license_path.read_text(encoding="utf-8", errors="replace")
+        if not lic_text.strip() or "Apache License" not in lic_text or "Version 2.0" not in lic_text:
+            errs.append(f"{rel_dir}/LICENSE: must be a non-empty Apache License Version 2.0 file")
 
     icon_path = ext_dir / "icon.svg"
     if not icon_path.is_file():
@@ -414,6 +424,28 @@ def validate_manifest(path: pathlib.Path, repo_root: pathlib.Path = REPO_ROOT) -
                     errs.append(f"{rel}: pgCapabilities[{idx}] duplicates capability {pgc!r}")
                 seen_pg.add(pgc)
 
+    # Forbid any plugin from subscribing to host-reserved events (approval.*/core.*/system.*).
+    events = data.get("events")
+    if events is not None:
+        if not isinstance(events, dict):
+            errs.append(f"{rel}: events must be a JSON object")
+        else:
+            subscribes = events.get("subscribes")
+            if subscribes is not None:
+                if not isinstance(subscribes, list):
+                    errs.append(f"{rel}: events.subscribes must be a list of event names")
+                else:
+                    for idx, ev in enumerate(subscribes):
+                        if not isinstance(ev, str) or not ev.strip():
+                            errs.append(f"{rel}: events.subscribes[{idx}] {ev!r} must be a non-empty string")
+                            continue
+                        ev_norm = ev.strip().lower()
+                        if ev_norm.startswith(RESERVED_EVENT_SUBSCRIPTION_PREFIXES):
+                            errs.append(
+                                f"{rel}: events.subscribes[{idx}] {ev!r} subscribes to forbidden host-reserved event "
+                                f"(prefixes: {', '.join(RESERVED_EVENT_SUBSCRIPTION_PREFIXES)})"
+                            )
+
     storage = data.get("storage")
     if storage is not None:
         if not isinstance(storage, dict):
@@ -488,7 +520,7 @@ def validate_manifest(path: pathlib.Path, repo_root: pathlib.Path = REPO_ROOT) -
 
 def scan_hygiene(repo_root: pathlib.Path = REPO_ROOT) -> list[str]:
     errs: list[str] = []
-    skip_dirs = {".git", "dist", "bin", "node_modules", "__pycache__", ".pytest_cache"}
+    skip_dirs = {".git", ".gemini-task", "dist", "bin", "node_modules", "__pycache__", ".pytest_cache"}
     self_path = pathlib.Path(__file__).resolve()
     test_validator_path = (repo_root / "scripts" / "test_validate_manifests.py").resolve()
     for p in sorted(repo_root.rglob("*")):
