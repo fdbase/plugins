@@ -22,11 +22,64 @@ import (
 var embeddedManifest []byte
 
 const (
-	defaultJiraSlug     = "ext-conn-jira"
-	capDataConnectorV1  = "cap.data.connector/v1"
-	defaultJiraPageSize = 50
-	maxJiraPageSize     = 100
+	defaultJiraSlug       = "ext-conn-jira"
+	capDataConnectorV1    = "cap.data.connector/v1"
+	defaultJiraPageSize   = 50
+	maxJiraPageSize       = 100
+	defaultCursorLookback = 5 * time.Second
 )
+
+type jiraOpaqueCursor struct {
+	NextPageToken string `json:"next_page_token,omitempty"`
+	StartAt       int    `json:"start_at,omitempty"`
+	UseStartAt    bool   `json:"use_start_at,omitempty"`
+	Since         string `json:"since,omitempty"`
+	Max           string `json:"max,omitempty"`
+}
+
+func encodeJiraOpaqueCursor(c jiraOpaqueCursor) string {
+	raw, err := json.Marshal(c)
+	if err != nil {
+		if c.NextPageToken != "" {
+			return c.NextPageToken
+		}
+		return "startAt:" + strconv.Itoa(c.StartAt)
+	}
+	return string(raw)
+}
+
+func decodeJiraOpaqueCursor(raw string) (jiraOpaqueCursor, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return jiraOpaqueCursor{}, false
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var parsed jiraOpaqueCursor
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil && (strings.TrimSpace(parsed.NextPageToken) != "" || parsed.UseStartAt) {
+			parsed.NextPageToken = strings.TrimSpace(parsed.NextPageToken)
+			parsed.Since = strings.TrimSpace(parsed.Since)
+			parsed.Max = strings.TrimSpace(parsed.Max)
+			return parsed, true
+		}
+	}
+	if strings.HasPrefix(trimmed, "startAt:") {
+		if n, err := strconv.Atoi(strings.TrimPrefix(trimmed, "startAt:")); err == nil && n >= 0 {
+			return jiraOpaqueCursor{StartAt: n, UseStartAt: true}, false
+		}
+	}
+	return jiraOpaqueCursor{NextPageToken: trimmed}, false
+}
+
+func applyJiraLookback(raw string, lookback time.Duration) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || lookback <= 0 {
+		return s
+	}
+	if parsed, ok := parseJiraTimestamp(s); ok {
+		return parsed.UTC().Add(-lookback).Format(time.RFC3339)
+	}
+	return s
+}
 
 // Config configures the Jira Cloud & Data Center / JSM Tier C sidecar connector.
 type Config struct {
@@ -43,6 +96,8 @@ type Config struct {
 	HTTPClient        *http.Client
 	AllowCustomBase   bool     // unit-test seam for httptest loopback servers only
 	PrivateHosts      []string // optional override for FDBASE_NETSEC_ALLOW_PRIVATE_HOSTS
+	Now               func() time.Time
+	AntiLoopTTL       time.Duration
 }
 
 // Connector implements cap.data.connector/v1 for Jira Cloud, Data Center, and JSM over ext/wire v2.
@@ -52,6 +107,9 @@ type Connector struct {
 	client           *wireclient.Client
 	httpClient       *http.Client
 	privateAllowlist map[string]struct{}
+	nowFn            func() time.Time
+	loopGuard        *antiLoopGuard
+	idemCache        *writebackIdemCache
 }
 
 // NewConnector builds a configured Jira bidirectional data connector sidecar.
@@ -98,11 +156,19 @@ func NewConnector(cfg Config) (*Connector, error) {
 		mCopy.Runtime.Transport = extsdk.TransportReverseWS
 	}
 
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+
 	c := &Connector{
 		cfg:              cfg,
 		manifest:         &mCopy,
 		httpClient:       hc,
 		privateAllowlist: privateAllowlist,
+		nowFn:            nowFn,
+		loopGuard:        newAntiLoopGuard(cfg.AntiLoopTTL, nowFn),
+		idemCache:        newWritebackIdemCache(defaultWritebackIdemTTL, nowFn),
 	}
 
 	c.client = wireclient.New(wireclient.Config{
@@ -113,6 +179,7 @@ func NewConnector(cfg Config) (*Connector, error) {
 		SocketPath:        cfg.SocketPath,
 		Token:             cfg.Token,
 		HeartbeatInterval: cfg.HeartbeatInterval,
+		Reconnect:         true,
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			capDataConnectorV1,
@@ -129,13 +196,20 @@ func NewConnector(cfg Config) (*Connector, error) {
 			Healthy:   true,
 			State:     "ready",
 			Message:   "jira connector ready",
-			CheckedAt: time.Now().UTC(),
+			CheckedAt: c.now(),
 		}
 	}).HandleConnectorSyncBatch(c.handleSyncBatch).
 		HandleConnectorWriteback(c.handleWriteback).
 		HandleConnectorIngestWebhook(c.handleIngestWebhook)
 
 	return c, nil
+}
+
+func (c *Connector) now() time.Time {
+	if c.nowFn != nil {
+		return c.nowFn().UTC()
+	}
+	return time.Now().UTC()
 }
 
 // Run starts the ext/wire v2 sidecar session and releases idle HTTP connections on exit.
@@ -276,25 +350,63 @@ func (c *Connector) handleSyncBatch(
 		limit = maxJiraPageSize
 	}
 
-	jql := buildJiraJQL(req.Config, req.Cursor)
+	var (
+		baseWatermark  string
+		pinnedSince    string
+		maxUpdated     string
+		maxUpdatedTime time.Time
+		startAt        int
+	)
 	params := url.Values{}
-	params.Set("jql", jql)
 	params.Set("maxResults", strconv.Itoa(limit))
 
-	startAt := 0
-	if req.Cursor != nil && strings.TrimSpace(req.Cursor.OpaqueToken) != "" {
-		tok := strings.TrimSpace(req.Cursor.OpaqueToken)
-		if strings.HasPrefix(tok, "startAt:") {
-			if n, convErr := strconv.Atoi(strings.TrimPrefix(tok, "startAt:")); convErr == nil && n >= 0 {
-				startAt = n
+	if req.Cursor != nil {
+		if req.SyncMode != extsdk.SyncModeFullRefresh {
+			baseWatermark = strings.TrimSpace(req.Cursor.Value)
+		}
+		pageCursor, structured := decodeJiraOpaqueCursor(req.Cursor.OpaqueToken)
+		if pageCursor.NextPageToken != "" || pageCursor.UseStartAt {
+			if structured {
+				pinnedSince = pageCursor.Since
+			} else {
+				pinnedSince = baseWatermark
+			}
+			maxUpdated = baseWatermark
+			if t, ok := parseJiraTimestamp(maxUpdated); ok {
+				maxUpdatedTime = t
+			}
+			if pageCursor.Max != "" {
+				if t, ok := parseJiraTimestamp(pageCursor.Max); ok && (maxUpdatedTime.IsZero() || t.After(maxUpdatedTime)) {
+					maxUpdatedTime = t
+					maxUpdated = t.UTC().Format(time.RFC3339)
+				}
+			}
+			if pageCursor.NextPageToken != "" {
+				params.Set("nextPageToken", pageCursor.NextPageToken)
+			} else {
+				startAt = pageCursor.StartAt
 				params.Set("startAt", strconv.Itoa(startAt))
 			}
 		} else {
-			params.Set("nextPageToken", tok)
+			maxUpdated = baseWatermark
+			if t, ok := parseJiraTimestamp(maxUpdated); ok {
+				maxUpdatedTime = t
+			}
+			if baseWatermark != "" {
+				pinnedSince = applyJiraLookback(baseWatermark, defaultCursorLookback)
+			}
+			params.Set("startAt", "0")
 		}
 	} else {
 		params.Set("startAt", "0")
 	}
+
+	var jqlCursor *extsdk.SyncCursor
+	if pinnedSince != "" {
+		jqlCursor = &extsdk.SyncCursor{Value: pinnedSince}
+	}
+	jql := buildJiraJQL(req.Config, jqlCursor)
+	params.Set("jql", jql)
 
 	endpoint := baseURL + c.apiPrefix(req.Config) + "/search?" + params.Encode()
 	resp, err := doWithRateLimitRetry(ctx, c.httpClient, func() (*http.Request, error) {
@@ -324,17 +436,9 @@ func (c *Connector) handleSyncBatch(
 		return nil, fmt.Errorf("decode jira search response: %s", scrubSecrets(err.Error(), secrets, authHdr))
 	}
 
-	now := time.Now().UTC()
+	now := c.now()
 	sourceTable := firstNonEmpty(req.SourceTable, defaultJiraSourceTable)
 	records := make([]extsdk.ProjectedRecord, 0, len(searchResp.Issues))
-	maxUpdated := ""
-	var maxUpdatedTime time.Time
-	if req.Cursor != nil && strings.TrimSpace(req.Cursor.Value) != "" {
-		maxUpdated = strings.TrimSpace(req.Cursor.Value)
-		if t, ok := parseJiraTimestamp(maxUpdated); ok {
-			maxUpdatedTime = t
-		}
-	}
 
 	for _, issue := range searchResp.Issues {
 		rec := mapJiraIssueToProjectedRecord(issue, baseURL, sourceTable, now, req.Config, false)
@@ -351,21 +455,35 @@ func (c *Connector) handleSyncBatch(
 	nextOpaque := ""
 	if strings.TrimSpace(searchResp.NextPageToken) != "" {
 		hasMore = true
-		nextOpaque = strings.TrimSpace(searchResp.NextPageToken)
+		nextOpaque = encodeJiraOpaqueCursor(jiraOpaqueCursor{
+			NextPageToken: strings.TrimSpace(searchResp.NextPageToken),
+			Since:         pinnedSince,
+			Max:           maxUpdated,
+		})
 	} else if searchResp.IsLast != nil {
 		hasMore = !*searchResp.IsLast
 		if hasMore {
-			nextOpaque = "startAt:" + strconv.Itoa(startAt+len(searchResp.Issues))
+			nextOpaque = encodeJiraOpaqueCursor(jiraOpaqueCursor{
+				StartAt:    startAt + len(searchResp.Issues),
+				UseStartAt: true,
+				Since:      pinnedSince,
+				Max:        maxUpdated,
+			})
 		}
 	} else if searchResp.Total > 0 && startAt+len(searchResp.Issues) < searchResp.Total {
 		hasMore = true
-		nextOpaque = "startAt:" + strconv.Itoa(startAt+len(searchResp.Issues))
+		nextOpaque = encodeJiraOpaqueCursor(jiraOpaqueCursor{
+			StartAt:    startAt + len(searchResp.Issues),
+			UseStartAt: true,
+			Since:      pinnedSince,
+			Max:        maxUpdated,
+		})
 	}
 
 	cursorValue := maxUpdated
-	if hasMore && req.Cursor != nil && strings.TrimSpace(req.Cursor.Value) != "" {
+	if hasMore {
 		// Preserve watermark across pages of the same sync batch so pagination stays consistent.
-		cursorValue = strings.TrimSpace(req.Cursor.Value)
+		cursorValue = baseWatermark
 	}
 
 	return &extsdk.SyncBatchResponse{
@@ -431,19 +549,6 @@ func (c *Connector) handleIngestWebhook(
 		headerValueCI(req.Headers, "X-Request-Id"),
 	)
 
-	// Origin Tag echo suppression (loop prevention).
-	originTag := extractOriginTagFromJiraWebhook(req.Headers, &payload)
-	if originTag != "" {
-		return &extsdk.IngestWebhookResponse{
-			Verified:   true,
-			DeliveryID: deliveryID,
-			EventType:  eventType,
-			OriginTag:  originTag,
-			Ignored:    true,
-			Reason:     "suppressed echo from FDBase writeback origin_tag",
-		}, nil
-	}
-
 	switch eventType {
 	case "jira:issue_created", "jira:issue_updated", "jira:issue_deleted", "comment_created", "comment_updated":
 	default:
@@ -466,8 +571,31 @@ func (c *Connector) handleIngestWebhook(
 		}, nil
 	}
 
+	// TTL + writable-field SHA-256 anti-loop echo suppression (replaces permanent origin tag blackhole).
+	if (eventType == "comment_created" || eventType == "comment_updated") && payload.Comment != nil {
+		if c.isJiraCommentEcho(payload.Comment, payload.Issue) {
+			return &extsdk.IngestWebhookResponse{
+				Verified:   true,
+				DeliveryID: deliveryID,
+				EventType:  eventType,
+				Ignored:    true,
+				Reason:     "suppressed echo matching recent FDBase writeback (TTL)",
+			}, nil
+		}
+	} else if eventType == "jira:issue_created" || eventType == "jira:issue_updated" {
+		if c.isJiraIssueEcho(*payload.Issue) {
+			return &extsdk.IngestWebhookResponse{
+				Verified:   true,
+				DeliveryID: deliveryID,
+				EventType:  eventType,
+				Ignored:    true,
+				Reason:     "suppressed echo matching recent FDBase writeback (TTL)",
+			}, nil
+		}
+	}
+
 	baseURL, _ := c.resolveBaseURL(req.Config)
-	now := time.Now().UTC()
+	now := c.now()
 	sourceTable := firstNonEmpty(req.SourceTable, defaultJiraSourceTable)
 	deleted := eventType == "jira:issue_deleted"
 	rec := mapJiraIssueToProjectedRecord(*payload.Issue, baseURL, sourceTable, now, req.Config, deleted)
@@ -492,6 +620,74 @@ func (c *Connector) handleIngestWebhook(
 	}, nil
 }
 
+func (c *Connector) recordJiraIssueWriteback(issue jiraIssue) {
+	if c.loopGuard == nil {
+		return
+	}
+	h := computeJiraIssueLoopHash(issue)
+	if id := strings.TrimSpace(issue.ID); id != "" {
+		c.loopGuard.Record("issue:"+id, h)
+	}
+	if key := strings.TrimSpace(issue.Key); key != "" {
+		c.loopGuard.Record("issue_key:"+strings.ToUpper(key), h)
+	}
+}
+
+func (c *Connector) isJiraIssueEcho(issue jiraIssue) bool {
+	if c.loopGuard == nil {
+		return false
+	}
+	h := computeJiraIssueLoopHash(issue)
+	if id := strings.TrimSpace(issue.ID); id != "" && c.loopGuard.IsSuppressed("issue:"+id, h) {
+		return true
+	}
+	if key := strings.TrimSpace(issue.Key); key != "" && c.loopGuard.IsSuppressed("issue_key:"+strings.ToUpper(key), h) {
+		return true
+	}
+	return false
+}
+
+func (c *Connector) recordJiraCommentWriteback(commentID, issueRef, body string) {
+	if c.loopGuard == nil {
+		return
+	}
+	h := computeJiraCommentLoopHash(body)
+	if cid := strings.TrimSpace(commentID); cid != "" {
+		c.loopGuard.Record("comment:"+cid, h)
+	}
+	if ref := strings.TrimSpace(issueRef); ref != "" {
+		c.loopGuard.Record("comment_issue:"+strings.ToUpper(ref), h)
+	}
+}
+
+func (c *Connector) isJiraCommentEcho(comment *jiraComment, issue *jiraIssue) bool {
+	if c.loopGuard == nil || comment == nil {
+		return false
+	}
+	h := computeJiraCommentLoopHash(extractJiraText(comment.Body))
+	if cid := strings.TrimSpace(comment.ID); cid != "" && c.loopGuard.IsSuppressed("comment:"+cid, h) {
+		return true
+	}
+	if issue != nil {
+		if id := strings.TrimSpace(issue.ID); id != "" && c.loopGuard.IsSuppressed("comment_issue:"+strings.ToUpper(id), h) {
+			return true
+		}
+		if key := strings.TrimSpace(issue.Key); key != "" && c.loopGuard.IsSuppressed("comment_issue:"+strings.ToUpper(key), h) {
+			return true
+		}
+	}
+	return false
+}
+
+func writebackIdempotencyKey(req extsdk.WritebackRequest) string {
+	if req.Payload != nil {
+		if k, ok := req.Payload["idempotency_key"].(string); ok && strings.TrimSpace(k) != "" {
+			return strings.TrimSpace(k)
+		}
+	}
+	return strings.TrimSpace(req.RequestID)
+}
+
 func (c *Connector) handleWriteback(
 	ctx context.Context,
 	_ extsdk.Principal,
@@ -503,6 +699,27 @@ func (c *Connector) handleWriteback(
 		extsdk.ClearSecrets(secrets)
 	}()
 
+	reqID := strings.TrimSpace(req.RequestID)
+	approvalID := strings.TrimSpace(req.ApprovalID)
+	if reqID == "" || approvalID == "" {
+		return &extsdk.WritebackResponse{
+			RequestID:   reqID,
+			Status:      extsdk.WritebackStatusFailed,
+			OriginTag:   req.OriginTag,
+			ErrorCode:   "APPROVAL_REQUIRED",
+			Message:     "writeback rejected: non-empty approval_id and request_id are mandatory (HITL approval required)",
+			Retryable:   false,
+			CompletedAt: c.now(),
+		}, nil
+	}
+
+	idemKey := writebackIdempotencyKey(req)
+	if prev, ok := c.idemCache.Get(idemKey); ok {
+		cp := prev
+		cp.RequestID = reqID
+		return &cp, nil
+	}
+
 	cfg := extractWritebackConfig(req.Payload)
 	baseURL, err := c.resolveBaseURL(cfg)
 	if err != nil {
@@ -513,20 +730,25 @@ func (c *Connector) handleWriteback(
 		return failedWriteback(req, "UNAUTHORIZED", scrubSecrets(err.Error(), secrets), false), nil
 	}
 
+	var resp *extsdk.WritebackResponse
 	switch strings.TrimSpace(req.Operation) {
 	case "create_issue":
-		return c.wbCreateIssue(ctx, baseURL, authHdr, cfg, req, secrets), nil
+		resp = c.wbCreateIssue(ctx, baseURL, authHdr, cfg, req, secrets)
 	case "update_issue":
-		return c.wbUpdateIssue(ctx, baseURL, authHdr, cfg, req, secrets), nil
+		resp = c.wbUpdateIssue(ctx, baseURL, authHdr, cfg, req, secrets)
 	case "transition_issue":
-		return c.wbTransitionIssue(ctx, baseURL, authHdr, cfg, req, secrets), nil
+		resp = c.wbTransitionIssue(ctx, baseURL, authHdr, cfg, req, secrets)
 	case "link_issue":
-		return c.wbLinkIssue(ctx, baseURL, authHdr, cfg, req, secrets), nil
+		resp = c.wbLinkIssue(ctx, baseURL, authHdr, cfg, req, secrets)
 	case "add_comment":
-		return c.wbAddComment(ctx, baseURL, authHdr, cfg, req, secrets), nil
+		resp = c.wbAddComment(ctx, baseURL, authHdr, cfg, req, secrets)
 	default:
 		return failedWriteback(req, "UNSUPPORTED_OPERATION", fmt.Sprintf("unsupported jira writeback operation %q", req.Operation), false), nil
 	}
+	if resp != nil && resp.Status == extsdk.WritebackStatusSucceeded {
+		c.idemCache.Put(idemKey, *resp)
+	}
+	return resp, nil
 }
 
 func extractWritebackConfig(payload map[string]any) map[string]any {
@@ -637,8 +859,8 @@ func (c *Connector) wbCreateIssue(
 		"summary":   summary,
 	}
 	desc := firstNonEmpty(payloadString(req.Payload, "description"), payloadString(req.Payload, "description_md"))
-	if desc != "" || strings.TrimSpace(req.OriginTag) != "" {
-		fields["description"] = buildJiraDocBody(appendOriginTag(desc, req.OriginTag), cloud)
+	if desc != "" {
+		fields["description"] = buildJiraDocBody(desc, cloud)
 	}
 	if prio := payloadString(req.Payload, "priority"); prio != "" {
 		fields["priority"] = map[string]any{"name": mapCanonicalPriorityToJira(prio)}
@@ -702,11 +924,12 @@ func (c *Connector) wbCreateIssue(
 		return failedWriteback(req, "DECODE_ERROR", scrubSecrets(err.Error(), secrets, authHdr), false)
 	}
 
-	now := time.Now().UTC()
+	now := c.now()
 	ref := firstNonEmpty(created.ID, created.Key)
 	newETag := ""
 	var updatedData map[string]any
 	if fresh, _, fErr := c.fetchJiraIssue(ctx, baseURL, authHdr, cfg, ref, secrets); fErr == nil && fresh != nil {
+		c.recordJiraIssueWriteback(*fresh)
 		rec := mapJiraIssueToProjectedRecord(*fresh, baseURL, defaultJiraSourceTable, now, cfg, false)
 		newETag = rec.Lineage.SourceETag
 		updatedData = rec.Data
@@ -750,7 +973,7 @@ func (c *Connector) wbUpdateIssue(
 		fields["summary"] = summary
 	}
 	if desc := firstNonEmpty(payloadString(req.Payload, "description"), payloadString(req.Payload, "description_md")); desc != "" {
-		fields["description"] = buildJiraDocBody(appendOriginTag(desc, req.OriginTag), cloud)
+		fields["description"] = buildJiraDocBody(desc, cloud)
 	}
 	if prio := firstNonEmpty(payloadString(req.Payload, "priority"), payloadString(req.Payload, "target_priority")); prio != "" {
 		fields["priority"] = map[string]any{"name": mapCanonicalPriorityToJira(prio)}
@@ -827,11 +1050,12 @@ func (c *Connector) wbUpdateIssue(
 		}
 	}
 
-	now := time.Now().UTC()
+	now := c.now()
 	fresh, statusCode, err := c.fetchJiraIssue(ctx, baseURL, authHdr, cfg, issueRef, secrets)
 	if err != nil {
 		return failedWriteback(req, "FETCH_AFTER_WRITE_FAILED", scrubSecrets(err.Error(), secrets, authHdr), statusCode >= 500)
 	}
+	c.recordJiraIssueWriteback(*fresh)
 	rec := mapJiraIssueToProjectedRecord(*fresh, baseURL, defaultJiraSourceTable, now, cfg, false)
 	return &extsdk.WritebackResponse{
 		RequestID:   req.RequestID,
@@ -951,11 +1175,10 @@ func (c *Connector) wbTransitionIssue(
 		execBody["fields"] = providedFields
 	}
 	comment := payloadString(req.Payload, "comment")
-	if comment != "" || strings.TrimSpace(req.OriginTag) != "" {
-		commentText := appendOriginTag(firstNonEmpty(comment, "Workflow transition via FDBase"), req.OriginTag)
+	if comment != "" {
 		execBody["update"] = map[string]any{
 			"comment": []map[string]any{
-				{"add": map[string]any{"body": buildJiraDocBody(commentText, c.isCloudMode(cfg))}},
+				{"add": map[string]any{"body": buildJiraDocBody(comment, c.isCloudMode(cfg))}},
 			},
 		}
 	}
@@ -987,10 +1210,14 @@ func (c *Connector) wbTransitionIssue(
 		return failedWriteback(req, "UPSTREAM_REJECTED", fmt.Sprintf("jira transition_issue failed (%d): %s", execResp.StatusCode, scrubSecrets(string(body), secrets, authHdr)), execResp.StatusCode >= 500 || execResp.StatusCode == http.StatusTooManyRequests)
 	}
 
-	now := time.Now().UTC()
+	now := c.now()
 	fresh, statusCode, err := c.fetchJiraIssue(ctx, baseURL, authHdr, cfg, issueRef, secrets)
 	if err != nil {
 		return failedWriteback(req, "FETCH_AFTER_WRITE_FAILED", scrubSecrets(err.Error(), secrets, authHdr), statusCode >= 500)
+	}
+	c.recordJiraIssueWriteback(*fresh)
+	if comment != "" {
+		c.recordJiraCommentWriteback("", issueRef, comment)
 	}
 	rec := mapJiraIssueToProjectedRecord(*fresh, baseURL, defaultJiraSourceTable, now, cfg, false)
 	return &extsdk.WritebackResponse{
@@ -1030,9 +1257,9 @@ func (c *Connector) wbLinkIssue(
 		"inwardIssue":  map[string]any{"key": inwardKey},
 		"outwardIssue": map[string]any{"key": outwardKey},
 	}
-	if comment := payloadString(req.Payload, "comment"); comment != "" || strings.TrimSpace(req.OriginTag) != "" {
+	if comment := payloadString(req.Payload, "comment"); comment != "" {
 		bodyObj["comment"] = map[string]any{
-			"body": buildJiraDocBody(appendOriginTag(firstNonEmpty(comment, "Linked via FDBase"), req.OriginTag), c.isCloudMode(cfg)),
+			"body": buildJiraDocBody(comment, c.isCloudMode(cfg)),
 		}
 	}
 
@@ -1092,7 +1319,7 @@ func (c *Connector) wbAddComment(
 	}
 
 	bodyObj := map[string]any{
-		"body": buildJiraDocBody(appendOriginTag(text, req.OriginTag), c.isCloudMode(cfg)),
+		"body": buildJiraDocBody(text, c.isCloudMode(cfg)),
 	}
 	rawBody, _ := json.Marshal(bodyObj)
 	endpoint := baseURL + c.apiPrefix(cfg) + "/issue/" + url.PathEscape(issueRef) + "/comment"
@@ -1123,10 +1350,14 @@ func (c *Connector) wbAddComment(
 
 	var created jiraComment
 	_ = json.Unmarshal(body, &created)
-	now := time.Now().UTC()
+	now := c.now()
+	c.recordJiraCommentWriteback(created.ID, issueRef, text)
 	newETag := ""
 	if fresh, _, fErr := c.fetchJiraIssue(ctx, baseURL, authHdr, cfg, issueRef, secrets); fErr == nil && fresh != nil {
 		newETag = computeJiraETag(*fresh)
+		if fresh.Key != "" {
+			c.recordJiraCommentWriteback(created.ID, fresh.Key, text)
+		}
 	}
 
 	return &extsdk.WritebackResponse{

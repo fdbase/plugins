@@ -169,8 +169,8 @@ func TestNotionConnector_FullBlockTreeDirectivesAndTables(t *testing.T) {
 	if strings.Contains(md, "javascript:") || strings.Contains(md, "169.254.169.254") || strings.Contains(md, "sig999") || strings.Contains(md, "leak") {
 		t.Fatalf("notion markdown leaked unsafe URL or secret: %q", md)
 	}
-	if len(out.Items[0].Attachments) != 1 || strings.Contains(out.Items[0].Attachments[0].StreamURL, "sig999") {
-		t.Fatalf("expected 1 sanitized image attachment, got %+v", out.Items[0].Attachments)
+	if len(out.Items[0].Attachments) != 1 || !strings.Contains(out.Items[0].Attachments[0].StreamURL, "X-Amz-Signature=sig999") {
+		t.Fatalf("expected 1 image attachment preserving S3 presigned signature, got %+v", out.Items[0].Attachments)
 	}
 }
 

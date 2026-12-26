@@ -7,6 +7,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -193,8 +195,12 @@ func TestLinearConnector_SyncBatch_GraphQL_Cursor_And_Lineage(t *testing.T) {
 	}
 	var resp1 extsdk.SyncBatchResponse
 	_ = json.Unmarshal(raw1, &resp1)
-	if len(resp1.Records) != 1 || !resp1.HasMore || resp1.NextCursor == nil || resp1.NextCursor.OpaqueToken != "cur_lin_2" {
+	decodedCur, isStructured := decodeLinearOpaqueCursor(resp1.NextCursor.OpaqueToken)
+	if len(resp1.Records) != 1 || !resp1.HasMore || resp1.NextCursor == nil || !isStructured || decodedCur.After != "cur_lin_2" {
 		t.Fatalf("unexpected page 1 response: %+v", resp1)
+	}
+	if resp1.NextCursor.Value != "2026-12-24T00:00:00Z" {
+		t.Fatalf("expected NextCursor.Value to stay pinned while HasMore=true, got %q", resp1.NextCursor.Value)
 	}
 	rec := resp1.Records[0]
 	if err := rec.Validate(); err != nil {
@@ -229,6 +235,9 @@ func TestLinearConnector_SyncBatch_GraphQL_Cursor_And_Lineage(t *testing.T) {
 	}
 	if resp2.Records[0].Data["assignee_id"] != "ext:linear:usr-2" {
 		t.Fatalf("expected ext:linear:usr-2 fallback identity, got %v", resp2.Records[0].Data["assignee_id"])
+	}
+	if resp2.NextCursor == nil || resp2.NextCursor.Value != "2026-12-25T05:30:00Z" || resp2.NextCursor.OpaqueToken != "" {
+		t.Fatalf("expected final cursor committed to max updatedAt with empty OpaqueToken, got %+v", resp2.NextCursor)
 	}
 }
 
@@ -328,7 +337,8 @@ func TestLinearConnector_IngestWebhook_Signature_ReplayWindow_And_OriginTag(t *t
 		t.Fatalf("expected stale timestamp rejection, got %+v", staleResp)
 	}
 
-	// 4. Origin tag in Comment webhook prevents sync loop.
+	// 4. Anti-loop guard suppresses recent writeback comment echo within TTL (no permanent origin tag needed).
+	conn.recordLinearCommentWriteback("comm-lin-1", "lin-uuid-77", "Synced reply")
 	echoComment, _ := json.Marshal(map[string]any{
 		"action":           "create",
 		"type":             "Comment",
@@ -336,7 +346,7 @@ func TestLinearConnector_IngestWebhook_Signature_ReplayWindow_And_OriginTag(t *t
 		"data": map[string]any{
 			"id":        "comm-lin-1",
 			"issueId":   "lin-uuid-77",
-			"body":      "Synced reply\n\n<!-- fdbase-origin:fdb:lin-wb-9 -->",
+			"body":      "Synced reply",
 			"updatedAt": "2026-12-25T09:59:45Z",
 		},
 	})
@@ -353,8 +363,8 @@ func TestLinearConnector_IngestWebhook_Signature_ReplayWindow_And_OriginTag(t *t
 	rawEcho, _ := conn.Dispatch(context.Background(), wireclient.MethodConnectorIngestWebhook, echoParams)
 	var echoResp extsdk.IngestWebhookResponse
 	_ = json.Unmarshal(rawEcho, &echoResp)
-	if !echoResp.Verified || !echoResp.Ignored || echoResp.OriginTag != "fdb:lin-wb-9" || len(echoResp.Records) != 0 {
-		t.Fatalf("expected origin-tagged comment to be ignored, got %+v", echoResp)
+	if !echoResp.Verified || !echoResp.Ignored || len(echoResp.Records) != 0 {
+		t.Fatalf("expected recent writeback comment echo to be ignored, got %+v", echoResp)
 	}
 
 	// 5. Human Comment webhook produces valid projected record.
@@ -513,6 +523,7 @@ func TestLinearConnector_Writeback_AllOperations_And_OptimisticLock(t *testing.T
 	// 1. create_issue
 	resCreate := dispatchWB(extsdk.WritebackRequest{
 		RequestID:   "req-lin-1",
+		ApprovalID:  "appr-lin-1",
 		ConnectorID: "conn_lin_1",
 		SpaceSlug:   "eng",
 		Operation:   "create_issue",
@@ -529,13 +540,14 @@ func TestLinearConnector_Writeback_AllOperations_And_OptimisticLock(t *testing.T
 	if resCreate.Status != extsdk.WritebackStatusSucceeded || resCreate.ExternalRef != "ENG-101" || resCreate.NewETag == "" {
 		t.Fatalf("create_issue failed: %+v", resCreate)
 	}
-	if !strings.Contains(capturedInputs["create_issue"]["description"].(string), "<!-- fdbase-origin:fdb:req-lin-1 -->") {
-		t.Fatalf("create_issue missing origin tag: %v", capturedInputs["create_issue"]["description"])
+	if strings.Contains(capturedInputs["create_issue"]["description"].(string), "fdbase-origin") {
+		t.Fatalf("create_issue must not inject permanent origin tag into body: %v", capturedInputs["create_issue"]["description"])
 	}
 
 	// 2. update_issue with stale ETag rejected.
 	resStale := dispatchWB(extsdk.WritebackRequest{
 		RequestID:   "req-lin-stale",
+		ApprovalID:  "appr-lin-stale",
 		ConnectorID: "conn_lin_1",
 		SpaceSlug:   "eng",
 		Operation:   "update_issue",
@@ -553,6 +565,7 @@ func TestLinearConnector_Writeback_AllOperations_And_OptimisticLock(t *testing.T
 	// 3. update_issue with matching ETag succeeds.
 	resUpdate := dispatchWB(extsdk.WritebackRequest{
 		RequestID:   "req-lin-2",
+		ApprovalID:  "appr-lin-2",
 		ConnectorID: "conn_lin_1",
 		SpaceSlug:   "eng",
 		Operation:   "update_issue",
@@ -578,6 +591,7 @@ func TestLinearConnector_Writeback_AllOperations_And_OptimisticLock(t *testing.T
 	// 4. update_cycle with latest ETag succeeds.
 	resCycle := dispatchWB(extsdk.WritebackRequest{
 		RequestID:   "req-lin-3",
+		ApprovalID:  "appr-lin-3",
 		ConnectorID: "conn_lin_1",
 		SpaceSlug:   "eng",
 		Operation:   "update_cycle",
@@ -594,9 +608,10 @@ func TestLinearConnector_Writeback_AllOperations_And_OptimisticLock(t *testing.T
 		t.Fatalf("update_cycle failed: %+v, captured=%+v", resCycle, capturedInputs["update_cycle"])
 	}
 
-	// 5. add_comment appends origin tag.
+	// 5. add_comment succeeds cleanly without injecting permanent origin tag.
 	resComm := dispatchWB(extsdk.WritebackRequest{
 		RequestID:   "req-lin-4",
+		ApprovalID:  "appr-lin-4",
 		ConnectorID: "conn_lin_1",
 		SpaceSlug:   "eng",
 		Operation:   "add_comment",
@@ -607,8 +622,8 @@ func TestLinearConnector_Writeback_AllOperations_And_OptimisticLock(t *testing.T
 		},
 		Secrets: extsdk.CloneSecrets(secrets),
 	})
-	if resComm.Status != extsdk.WritebackStatusSucceeded || !strings.Contains(capturedInputs["add_comment"]["body"].(string), "<!-- fdbase-origin:fdb:req-lin-4 -->") {
-		t.Fatalf("add_comment failed: %+v", resComm)
+	if resComm.Status != extsdk.WritebackStatusSucceeded || capturedInputs["add_comment"]["body"].(string) != "Approved cycle move" {
+		t.Fatalf("add_comment failed or body mutated: %+v body=%v", resComm, capturedInputs["add_comment"]["body"])
 	}
 }
 
@@ -703,5 +718,455 @@ func TestLinearConnector_SSRF_Redirect_And_ZeroSecretLeak(t *testing.T) {
 	}
 	if _, err := readBoundedBody(bytes.NewReader(make([]byte, 129)), 128); err == nil {
 		t.Fatalf("expected readBoundedBody to reject oversized response")
+	}
+}
+
+func TestLinearConnector_ProxyAwareNoDeadlock(t *testing.T) {
+	var proxied atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer proxySrv.Close()
+
+	t.Setenv("HTTP_PROXY", proxySrv.URL)
+	t.Setenv("HTTPS_PROXY", proxySrv.URL)
+	t.Setenv("NO_PROXY", "")
+
+	hc := newHardenedHTTPClient(false, []string{"api.linear.app"}, nil)
+	req, _ := http.NewRequest(http.MethodGet, "http://api.linear.app/graphql", nil)
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatalf("expected outbound request via loopback proxy to succeed without deadlock, got: %v", err)
+	}
+	_ = resp.Body.Close()
+	if proxied.Load() != 1 {
+		t.Fatalf("expected 1 proxied request, got %d", proxied.Load())
+	}
+
+	// Direct SSRF target must still be blocked even when proxy is configured.
+	badReq, _ := http.NewRequest(http.MethodGet, "http://169.254.169.254/latest/meta-data/", nil)
+	if badResp, err := hc.Do(badReq); err == nil {
+		_ = badResp.Body.Close()
+		t.Fatalf("expected cloud metadata SSRF target to be blocked")
+	}
+	if proxied.Load() != 1 {
+		t.Fatalf("forbidden SSRF target must never hit proxy")
+	}
+}
+
+func TestLinearConnector_SyncBatch_MultiPage_120Issues_ZeroDataLoss(t *testing.T) {
+	const totalIssues = 120
+	baseTime := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
+
+	// Build 120 issues sorted newest-first (DESC) matching real Linear orderBy: updatedAt behavior.
+	type mockIssue struct {
+		ID        string
+		UpdatedAt time.Time
+	}
+	all := make([]mockIssue, totalIssues)
+	for i := 0; i < totalIssues; i++ {
+		// Index 0 is newest (+120m), index 119 is oldest (+1m).
+		all[i] = mockIssue{
+			ID:        fmt.Sprintf("lin-issue-%03d", i+1),
+			UpdatedAt: baseTime.Add(time.Duration(totalIssues-i) * time.Minute),
+		}
+	}
+	expectedNewest := all[0].UpdatedAt.Format(time.RFC3339)
+
+	var seenGTE []string
+	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var reqBody struct {
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&reqBody)
+
+		first := 50
+		if f, ok := reqBody.Variables["first"].(float64); ok && int(f) > 0 {
+			first = int(f)
+		}
+		after, _ := reqBody.Variables["after"].(string)
+
+		// Enforce Linear's updatedAt.gte filter strictly so advancing cursor on Page 1 would drop Page 2+!
+		var gteTime time.Time
+		if filter, ok := reqBody.Variables["filter"].(map[string]any); ok {
+			if ua, ok := filter["updatedAt"].(map[string]any); ok {
+				if gteStr, ok := ua["gte"].(string); ok && gteStr != "" {
+					seenGTE = append(seenGTE, gteStr)
+					gteTime, _ = time.Parse(time.RFC3339Nano, gteStr)
+				}
+			}
+		}
+
+		filtered := make([]mockIssue, 0, len(all))
+		for _, item := range all {
+			if !gteTime.IsZero() && item.UpdatedAt.Before(gteTime) {
+				continue
+			}
+			filtered = append(filtered, item)
+		}
+
+		offset := 0
+		if after != "" {
+			_, _ = fmt.Sscanf(after, "offset:%d", &offset)
+		}
+		if offset > len(filtered) {
+			offset = len(filtered)
+		}
+		end := offset + first
+		hasNext := true
+		if end >= len(filtered) {
+			end = len(filtered)
+			hasNext = false
+		}
+		pageSlice := filtered[offset:end]
+		nodes := make([]map[string]any, 0, len(pageSlice))
+		for _, item := range pageSlice {
+			nodes = append(nodes, map[string]any{
+				"id":         item.ID,
+				"identifier": "ENG-" + item.ID,
+				"title":      "Task " + item.ID,
+				"priority":   2,
+				"updatedAt":  item.UpdatedAt.Format(time.RFC3339),
+				"state":      map[string]any{"id": "st-1", "name": "Todo", "type": "unstarted"},
+			})
+		}
+		endCursor := ""
+		if hasNext {
+			endCursor = fmt.Sprintf("offset:%d", end)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"issues": map[string]any{
+					"nodes":    nodes,
+					"pageInfo": map[string]any{"hasNextPage": hasNext, "endCursor": endCursor},
+				},
+			},
+		})
+	}))
+	defer mockAPI.Close()
+
+	conn, err := NewConnector(Config{
+		BaseURL:         mockAPI.URL,
+		AllowCustomBase: true,
+		Now:             func() time.Time { return time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	inputWatermark := "2026-12-24T01:00:00Z"
+	expectedLookback := "2026-12-24T00:59:55Z"
+
+	cursor := &extsdk.SyncCursor{Column: "updatedAt", Value: inputWatermark}
+	seenIDs := make(map[string]struct{})
+	pages := 0
+	for {
+		pages++
+		params, _ := json.Marshal(wireclient.ConnectorSyncBatchParams{
+			Request: extsdk.SyncBatchRequest{
+				ConnectorID: "conn_lin_120",
+				SpaceSlug:   "eng",
+				SourceTable: "linear.issues",
+				SyncMode:    extsdk.SyncModeIncrementalCursor,
+				BatchSize:   50,
+				Cursor:      cursor,
+				Secrets:     map[string]string{"linear_api_key": "lin_test_120"},
+			},
+		})
+		raw, rpcErr := conn.Dispatch(context.Background(), wireclient.MethodConnectorSyncBatch, params)
+		if rpcErr != nil {
+			t.Fatalf("page %d rpcErr: %v", pages, rpcErr)
+		}
+		var resp extsdk.SyncBatchResponse
+		_ = json.Unmarshal(raw, &resp)
+		for _, r := range resp.Records {
+			seenIDs[r.SourcePK] = struct{}{}
+		}
+		if resp.HasMore {
+			if resp.NextCursor.Value != inputWatermark {
+				t.Fatalf("page %d advanced NextCursor.Value prematurely: got %q want %q", pages, resp.NextCursor.Value, inputWatermark)
+			}
+			cursor = resp.NextCursor
+			continue
+		}
+		// Final page must commit global maxUpdated and clear OpaqueToken.
+		if resp.NextCursor.Value != expectedNewest {
+			t.Fatalf("final page NextCursor.Value = %q, want %q", resp.NextCursor.Value, expectedNewest)
+		}
+		if resp.NextCursor.OpaqueToken != "" {
+			t.Fatalf("final page OpaqueToken should be empty, got %q", resp.NextCursor.OpaqueToken)
+		}
+		break
+	}
+
+	if pages != 3 {
+		t.Fatalf("expected 3 pages (50+50+20), got %d", pages)
+	}
+	if len(seenIDs) != totalIssues {
+		t.Fatalf("expected all %d issues without data loss, got %d", totalIssues, len(seenIDs))
+	}
+	if len(seenGTE) != 3 {
+		t.Fatalf("expected 3 GraphQL queries with updatedAt.gte, got %v", seenGTE)
+	}
+	for i, gte := range seenGTE {
+		if gte != expectedLookback {
+			t.Fatalf("page %d updatedAt.gte = %q, want pinned lookback %q", i+1, gte, expectedLookback)
+		}
+	}
+}
+
+func TestLinearConnector_AntiLoopGuard_BodyFieldOnlyHumanEditAndTTL(t *testing.T) {
+	var clockMu sync.Mutex
+	curNow := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+
+	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var reqBody struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&reqBody)
+		in, _ := reqBody.Variables["input"].(map[string]any)
+		switch {
+		case strings.Contains(reqBody.Query, "issueCreate"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"issueCreate": map[string]any{
+						"success": true,
+						"issue": map[string]any{
+							"id":          "lin-echo-1",
+							"identifier":  "ENG-200",
+							"title":       in["title"],
+							"description": in["description"],
+							"priority":    2,
+							"updatedAt":   "2026-12-25T10:00:00Z",
+							"state":       map[string]any{"id": "st-todo", "name": "Todo", "type": "unstarted"},
+						},
+					},
+				},
+			})
+		case strings.Contains(reqBody.Query, "issueUpdate"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"issueUpdate": map[string]any{
+						"success": true,
+						"issue": map[string]any{
+							"id":          "lin-echo-1",
+							"identifier":  "ENG-200",
+							"title":       "Echo Test",
+							"description": "Clean body",
+							"priority":    2,
+							"cycle":       map[string]any{"id": "cyc-99", "number": 99},
+							"updatedAt":   "2026-12-25T10:00:05Z",
+							"state":       map[string]any{"id": "st-done", "name": "Done", "type": "completed"},
+						},
+					},
+				},
+			})
+		}
+	}))
+	defer mockAPI.Close()
+
+	conn, err := NewConnector(Config{
+		BaseURL:         mockAPI.URL,
+		AllowCustomBase: true,
+		Now:             getNow,
+		AntiLoopTTL:     30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	secret := "whsec_lin_loop"
+	sendIssueWebhook := func(issueData map[string]any) extsdk.IngestWebhookResponse {
+		t.Helper()
+		rawBody, _ := json.Marshal(map[string]any{
+			"action":           "update",
+			"type":             "Issue",
+			"webhookTimestamp": getNow().UnixMilli(),
+			"data":             issueData,
+		})
+		params, _ := json.Marshal(wireclient.ConnectorIngestWebhookParams{
+			Request: extsdk.IngestWebhookRequest{
+				ConnectorID: "conn_lin_1",
+				SpaceSlug:   "eng",
+				SourceTable: "linear.issues",
+				Headers:     map[string]string{"Linear-Signature": signLinearPayload(secret, rawBody)},
+				RawBody:     rawBody,
+				Secrets:     map[string]string{"webhook_secret": secret},
+			},
+		})
+		out, rpcErr := conn.Dispatch(context.Background(), wireclient.MethodConnectorIngestWebhook, params)
+		if rpcErr != nil {
+			t.Fatalf("webhook rpcErr: %v", rpcErr)
+		}
+		var resp extsdk.IngestWebhookResponse
+		_ = json.Unmarshal(out, &resp)
+		return resp
+	}
+
+	// 1. Writeback create_issue with body -> matching webhook echo MUST be suppressed within TTL.
+	wbCreate, _ := json.Marshal(wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "wb-echo-1",
+			ApprovalID:  "appr-echo-1",
+			ConnectorID: "conn_lin_1",
+			SpaceSlug:   "eng",
+			Operation:   "create_issue",
+			Payload:     map[string]any{"team_id": "tm-1", "title": "Echo Test", "description": "Clean body"},
+			Secrets:     map[string]string{"linear_api_key": "lin_key"},
+		},
+	})
+	if _, rpcErr := conn.Dispatch(context.Background(), wireclient.MethodConnectorWriteback, wbCreate); rpcErr != nil {
+		t.Fatalf("create_issue rpcErr: %v", rpcErr)
+	}
+
+	echo1 := sendIssueWebhook(map[string]any{
+		"id": "lin-echo-1", "identifier": "ENG-200", "title": "Echo Test", "description": "Clean body",
+		"priority": 2, "updatedAt": "2026-12-25T10:00:01Z",
+		"state": map[string]any{"id": "st-todo", "name": "Todo", "type": "unstarted"},
+	})
+	if !echo1.Verified || !echo1.Ignored || len(echo1.Records) != 0 {
+		t.Fatalf("expected create_issue echo to be suppressed, got %+v", echo1)
+	}
+
+	// 2. Subsequent human edit on the SAME issue (e.g. changing status or title) MUST NOT be blackholed!
+	humanEdit := sendIssueWebhook(map[string]any{
+		"id": "lin-echo-1", "identifier": "ENG-200", "title": "Echo Test", "description": "Clean body",
+		"priority": 1, "updatedAt": "2026-12-25T10:00:02Z",
+		"state": map[string]any{"id": "st-prog", "name": "In Progress", "type": "started"},
+	})
+	if !humanEdit.Verified || humanEdit.Ignored || len(humanEdit.Records) != 1 {
+		t.Fatalf("human edit on FDBase-created issue must NOT be blackholed, got %+v", humanEdit)
+	}
+
+	// 3. Field-only writeback (update_cycle, no body change) -> field-only echo MUST be suppressed!
+	wbFieldOnly, _ := json.Marshal(wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "wb-echo-2",
+			ApprovalID:  "appr-echo-2",
+			ConnectorID: "conn_lin_1",
+			SpaceSlug:   "eng",
+			Operation:   "update_cycle",
+			Payload:     map[string]any{"source_pk": "lin-echo-1", "cycle_id": "cyc-99"},
+			Secrets:     map[string]string{"linear_api_key": "lin_key"},
+		},
+	})
+	if _, rpcErr := conn.Dispatch(context.Background(), wireclient.MethodConnectorWriteback, wbFieldOnly); rpcErr != nil {
+		t.Fatalf("update_cycle rpcErr: %v", rpcErr)
+	}
+
+	fieldEcho := sendIssueWebhook(map[string]any{
+		"id": "lin-echo-1", "identifier": "ENG-200", "title": "Echo Test", "description": "Clean body",
+		"priority": 2, "cycleId": "cyc-99", "stateId": "st-done", "updatedAt": "2026-12-25T10:00:06Z",
+	})
+	if !fieldEcho.Verified || !fieldEcho.Ignored || len(fieldEcho.Records) != 0 {
+		t.Fatalf("expected field-only writeback echo to be suppressed, got %+v", fieldEcho)
+	}
+
+	// 4. Advance clock past 30s TTL -> same payload is no longer suppressed!
+	clockMu.Lock()
+	curNow = curNow.Add(35 * time.Second)
+	clockMu.Unlock()
+
+	afterTTL := sendIssueWebhook(map[string]any{
+		"id": "lin-echo-1", "identifier": "ENG-200", "title": "Echo Test", "description": "Clean body",
+		"priority": 2, "cycleId": "cyc-99", "stateId": "st-done", "updatedAt": "2026-12-25T10:00:36Z",
+	})
+	if !afterTTL.Verified || afterTTL.Ignored || len(afterTTL.Records) != 1 {
+		t.Fatalf("expected webhook after TTL expiry to be ingested, got %+v", afterTTL)
+	}
+}
+
+func TestLinearConnector_Writeback_ApprovalIDAndIdempotency(t *testing.T) {
+	var apiCalls atomic.Int32
+	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": map[string]any{
+				"issueCreate": map[string]any{
+					"success": true,
+					"issue": map[string]any{
+						"id":         "lin-idem-1",
+						"identifier": "ENG-300",
+						"title":      "Idempotent task",
+						"updatedAt":  "2026-12-25T10:00:00Z",
+					},
+				},
+			},
+		})
+	}))
+	defer mockAPI.Close()
+
+	conn, err := NewConnector(Config{BaseURL: mockAPI.URL, AllowCustomBase: true})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	// 1. Missing ApprovalID must be rejected with 0 upstream calls.
+	noApprParams, _ := json.Marshal(wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "req-no-appr",
+			ConnectorID: "conn_lin_1",
+			SpaceSlug:   "eng",
+			Operation:   "create_issue",
+			Payload:     map[string]any{"team_id": "tm-1", "title": "Blocked"},
+			Secrets:     map[string]string{"linear_api_key": "lin_key"},
+		},
+	})
+	rawNoAppr, rpcErr := conn.Dispatch(context.Background(), wireclient.MethodConnectorWriteback, noApprParams)
+	if rpcErr != nil {
+		t.Fatalf("unexpected rpcErr: %v", rpcErr)
+	}
+	var noApprResp extsdk.WritebackResponse
+	_ = json.Unmarshal(rawNoAppr, &noApprResp)
+	if noApprResp.Status != extsdk.WritebackStatusFailed || noApprResp.ErrorCode != "APPROVAL_REQUIRED" || apiCalls.Load() != 0 {
+		t.Fatalf("expected APPROVAL_REQUIRED with 0 API calls, got resp=%+v calls=%d", noApprResp, apiCalls.Load())
+	}
+
+	// 2. Duplicate idempotency_key returns cached result without calling upstream twice.
+	firstParams, _ := json.Marshal(wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "req-idem-1",
+			ApprovalID:  "appr-idem-1",
+			ConnectorID: "conn_lin_1",
+			SpaceSlug:   "eng",
+			Operation:   "create_issue",
+			Payload:     map[string]any{"team_id": "tm-1", "title": "Idempotent task", "idempotency_key": "idem-lin-key-1"},
+			Secrets:     map[string]string{"linear_api_key": "lin_key"},
+		},
+	})
+	rawFirst, _ := conn.Dispatch(context.Background(), wireclient.MethodConnectorWriteback, firstParams)
+	var respFirst extsdk.WritebackResponse
+	_ = json.Unmarshal(rawFirst, &respFirst)
+	if respFirst.Status != extsdk.WritebackStatusSucceeded || apiCalls.Load() != 1 {
+		t.Fatalf("expected first call to succeed with 1 API call, got %+v calls=%d", respFirst, apiCalls.Load())
+	}
+
+	retryParams, _ := json.Marshal(wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "req-idem-1-retry",
+			ApprovalID:  "appr-idem-1",
+			ConnectorID: "conn_lin_1",
+			SpaceSlug:   "eng",
+			Operation:   "create_issue",
+			Payload:     map[string]any{"team_id": "tm-1", "title": "Idempotent task", "idempotency_key": "idem-lin-key-1"},
+			Secrets:     map[string]string{"linear_api_key": "lin_key"},
+		},
+	})
+	rawRetry, _ := conn.Dispatch(context.Background(), wireclient.MethodConnectorWriteback, retryParams)
+	var respRetry extsdk.WritebackResponse
+	_ = json.Unmarshal(rawRetry, &respRetry)
+	if respRetry.Status != extsdk.WritebackStatusSucceeded || respRetry.ExternalRef != respFirst.ExternalRef || apiCalls.Load() != 1 {
+		t.Fatalf("expected idempotent retry to return cached response with 1 total API call, got %+v calls=%d", respRetry, apiCalls.Load())
 	}
 }

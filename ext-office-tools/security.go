@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/fdbase/plugins/internal/netsecutil"
 )
 
 const (
@@ -320,7 +322,7 @@ func newVFSHTTPClient() *http.Client {
 	return &http.Client{
 		Timeout: defaultVFSHTTPTimeout,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return errors.New("redirects are forbidden for vfs stream requests")
+			return netsecutil.ErrVFSRedirectBlocked
 		},
 	}
 }
@@ -339,91 +341,40 @@ func validateVFSStreamURL(rawURL string) (*url.URL, error) {
 		return nil, errors.New("vfs_stream_url must not contain embedded credentials")
 	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if host == "" || host == "metadata.google.internal" || host == "metadata.goog" || host == "instance-data" {
+	if netsecutil.IsMetadataHost(host) {
 		return nil, fmt.Errorf("vfs_stream_url targets forbidden metadata host %q", host)
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		ip = ip.Unmap()
-		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || ip == awsMetaV6 {
+		if netsecutil.IsMetadataIP(ip) {
 			return nil, fmt.Errorf("vfs_stream_url targets forbidden IP %s", ip.String())
 		}
 	}
 	return u, nil
 }
 
-func fetchVFSStream(ctx context.Context, client *http.Client, rawURL, pluginToken string, maxBytes int64) ([]byte, error) {
-	u, err := validateVFSStreamURL(rawURL)
-	if err != nil {
-		return nil, err
-	}
-	if client == nil {
-		client = newVFSHTTPClient()
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, fmt.Errorf("build vfs stream GET request: %w", err)
-	}
-	if tok := strings.TrimSpace(pluginToken); tok != "" {
-		req.Header.Set("X-FDBase-Plugin-Token", tok)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, errors.New(scrubSecrets(err.Error(), pluginToken))
-	}
-	defer resp.Body.Close()
+func validatePinnedVFSStreamURL(rawURL, fdbaseInternalURL string) (*url.URL, error) {
+	return netsecutil.ValidateVFSStreamURL(rawURL, fdbaseInternalURL)
+}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("vfs stream GET failed with HTTP %d", resp.StatusCode)
-	}
-	if maxBytes <= 0 {
-		maxBytes = defaultMaxArchiveBytes
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+func fetchVFSStream(ctx context.Context, client *http.Client, fdbaseInternalURL, rawURL, pluginToken string, maxBytes int64) ([]byte, error) {
+	vfs := netsecutil.NewVFSStreamClient(fdbaseInternalURL, pluginToken, defaultVFSHTTPTimeout, client)
+	data, err := vfs.GetBytes(ctx, rawURL, pluginToken, maxBytes)
 	if err != nil {
-		return nil, fmt.Errorf("read vfs stream body: %s", scrubSecrets(err.Error(), pluginToken))
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("%w: vfs stream payload exceeds max %d bytes", ErrZipBomb, maxBytes)
+		if strings.Contains(err.Error(), "exceeds max") {
+			return nil, fmt.Errorf("%w: %v", ErrZipBomb, err)
+		}
+		return nil, err
 	}
 	return data, nil
 }
 
-func putVFSStream(ctx context.Context, client *http.Client, rawURL, pluginToken, contentType, expectedSHA256 string, payload []byte) error {
-	u, err := validateVFSStreamURL(rawURL)
-	if err != nil {
-		return err
-	}
-	if client == nil {
-		client = newVFSHTTPClient()
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u.String(), bytes.NewReader(payload))
-	if err != nil {
-		return fmt.Errorf("build vfs stream PUT request: %w", err)
-	}
-	req.ContentLength = int64(len(payload))
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	if tok := strings.TrimSpace(pluginToken); tok != "" {
-		req.Header.Set("X-FDBase-Plugin-Token", tok)
-	}
+func putVFSStream(ctx context.Context, client *http.Client, fdbaseInternalURL, rawURL, pluginToken, contentType, expectedSHA256 string, payload []byte) error {
+	vfs := netsecutil.NewVFSStreamClient(fdbaseInternalURL, pluginToken, defaultVFSHTTPTimeout, client)
+	extra := map[string]string{}
 	if exp := strings.TrimSpace(expectedSHA256); exp != "" {
-		req.Header.Set("X-Expected-SHA256", exp)
+		extra["X-Expected-SHA256"] = exp
 	}
-	req.Header.Set("X-Content-SHA256", sha256Hex(payload))
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return errors.New(scrubSecrets(err.Error(), pluginToken))
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("vfs stream PUT failed with HTTP %d", resp.StatusCode)
-	}
-	return nil
+	return vfs.PutBytes(ctx, rawURL, pluginToken, contentType, payload, extra)
 }
 
 func scrubSecrets(msg string, secrets ...string) string {

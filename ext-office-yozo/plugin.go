@@ -213,6 +213,7 @@ func NewAdapter(cfg Config) (*Adapter, error) {
 		SocketPath:        cfg.SocketPath,
 		Token:             cfg.Token,
 		HeartbeatInterval: cfg.HeartbeatInterval,
+		Reconnect:         true,
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			"cap.office.preview/v1",

@@ -491,7 +491,15 @@ func TestSecurityHelpers_And_CLI(t *testing.T) {
 		http.Redirect(w, r, "http://127.0.0.1:1/", http.StatusFound)
 	}))
 	defer redirectSrv.Close()
-	_, _, err := PostJSON(context.Background(), nil, redirectSrv.URL, "tok-secret-1234", []byte(`{}`))
+	// Default client blocks loopback/private/IMDS SSRF before dialing.
+	if _, _, ssrfErr := PostJSON(context.Background(), nil, redirectSrv.URL, "tok-secret-1234", []byte(`{}`)); ssrfErr == nil {
+		t.Fatalf("expected default HTTP client to block loopback SSRF")
+	}
+	if _, _, imdsErr := PostJSON(context.Background(), nil, "http://169.254.169.254/latest/meta-data/", "tok-secret-1234", []byte(`{}`)); imdsErr == nil {
+		t.Fatalf("expected default HTTP client to block cloud metadata SSRF")
+	}
+	// Provided loopback test client wrapped by EnsureSafeHTTPClient blocks redirects.
+	_, _, err := PostJSON(context.Background(), redirectSrv.Client(), redirectSrv.URL, "tok-secret-1234", []byte(`{}`))
 	if !errors.Is(err, ErrOutboundRedirectBlocked) {
 		t.Fatalf("expected ErrOutboundRedirectBlocked, got %v", err)
 	}

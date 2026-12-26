@@ -1,6 +1,7 @@
 package main
 
 import (
+	"container/list"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -72,6 +73,8 @@ type Config struct {
 	HTTPClient          *http.Client
 	AllowCustomBase     bool // test / enterprise LAN seam for private endpoints
 	AllowPrivateVFS     bool // test / local FDBase sidecar VFS stream seam
+	MaxCachedFiles      int  // bounded LRU capacity for tracked files (default 4096)
+	MaxCachedUsers      int  // bounded LRU capacity for tracked users (default 4096)
 	Now                 func() time.Time
 }
 
@@ -172,6 +175,21 @@ type resolvedWPSRuntimeConfig struct {
 	WatermarkEnabled bool
 }
 
+const (
+	defaultMaxWPSFiles = 4096
+	defaultMaxWPSUsers = 4096
+)
+
+type wpsFileLRUEntry struct {
+	key string
+	rec *wpsFileRecord
+}
+
+type wpsUserLRUEntry struct {
+	key string
+	rec wpsUserRecord
+}
+
 // Adapter implements the WPS WebOffice thin callback sidecar over ext/wire v2 + HTTP v3 callbacks.
 type Adapter struct {
 	cfg        Config
@@ -180,10 +198,14 @@ type Adapter struct {
 	httpClient *http.Client
 	vfsClient  *http.Client
 
-	mu      sync.RWMutex
-	runtime resolvedWPSRuntimeConfig
-	files   map[string]*wpsFileRecord
-	users   map[string]wpsUserRecord
+	mu        sync.RWMutex
+	runtime   resolvedWPSRuntimeConfig
+	maxFiles  int
+	maxUsers  int
+	files     map[string]*list.Element // value: *wpsFileLRUEntry
+	filesLRU  *list.List
+	users     map[string]*list.Element // value: *wpsUserLRUEntry
+	usersLRU  *list.List
 }
 
 // NewAdapter builds a configured WPS WebOffice thin callback adapter.
@@ -229,6 +251,15 @@ func NewAdapter(cfg Config) (*Adapter, error) {
 		mCopy.Runtime.Transport = extsdk.TransportReverseWS
 	}
 
+	maxFiles := cfg.MaxCachedFiles
+	if maxFiles <= 0 {
+		maxFiles = defaultMaxWPSFiles
+	}
+	maxUsers := cfg.MaxCachedUsers
+	if maxUsers <= 0 {
+		maxUsers = defaultMaxWPSUsers
+	}
+
 	a := &Adapter{
 		cfg:        cfg,
 		manifest:   &mCopy,
@@ -242,8 +273,12 @@ func NewAdapter(cfg Config) (*Adapter, error) {
 			AllowEdit:        cfg.AllowEdit,
 			WatermarkEnabled: cfg.WatermarkEnabled,
 		},
-		files: make(map[string]*wpsFileRecord),
-		users: make(map[string]wpsUserRecord),
+		maxFiles: maxFiles,
+		maxUsers: maxUsers,
+		files:    make(map[string]*list.Element),
+		filesLRU: list.New(),
+		users:    make(map[string]*list.Element),
+		usersLRU: list.New(),
 	}
 
 	a.client = wireclient.New(wireclient.Config{
@@ -254,6 +289,7 @@ func NewAdapter(cfg Config) (*Adapter, error) {
 		SocketPath:        cfg.SocketPath,
 		Token:             cfg.Token,
 		HeartbeatInterval: cfg.HeartbeatInterval,
+		Reconnect:         true,
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			"cap.office.preview/v1",
@@ -501,8 +537,9 @@ func (a *Adapter) createSession(in WPSSessionInput) (*WPSSessionOutput, error) {
 	}
 
 	a.mu.Lock()
-	existing, exists := a.files[fileID]
-	if exists {
+	if elem, exists := a.files[fileID]; exists {
+		a.filesLRU.MoveToFront(elem)
+		existing := elem.Value.(*wpsFileLRUEntry).rec
 		existing.Name = filename
 		if in.Size > 0 {
 			existing.Size = size
@@ -518,7 +555,7 @@ func (a *Adapter) createSession(in WPSSessionInput) (*WPSSessionOutput, error) {
 			existing.PluginToken = strings.TrimSpace(in.PluginToken)
 		}
 	} else {
-		a.files[fileID] = &wpsFileRecord{
+		rec := &wpsFileRecord{
 			ID:           fileID,
 			Name:         filename,
 			Version:      version,
@@ -531,11 +568,36 @@ func (a *Adapter) createSession(in WPSSessionInput) (*WPSSessionOutput, error) {
 			VFSStreamURL: vfsURL,
 			PluginToken:  strings.TrimSpace(in.PluginToken),
 		}
+		elem := a.filesLRU.PushFront(&wpsFileLRUEntry{key: fileID, rec: rec})
+		a.files[fileID] = elem
+		for a.filesLRU.Len() > a.maxFiles {
+			oldest := a.filesLRU.Back()
+			if oldest == nil {
+				break
+			}
+			a.filesLRU.Remove(oldest)
+			delete(a.files, oldest.Value.(*wpsFileLRUEntry).key)
+		}
 	}
-	a.users[userID] = wpsUserRecord{
+	uRec := wpsUserRecord{
 		ID:        userID,
 		Name:      userName,
 		AvatarURL: strings.TrimSpace(in.AvatarURL),
+	}
+	if elem, exists := a.users[userID]; exists {
+		a.usersLRU.MoveToFront(elem)
+		elem.Value.(*wpsUserLRUEntry).rec = uRec
+	} else {
+		elem := a.usersLRU.PushFront(&wpsUserLRUEntry{key: userID, rec: uRec})
+		a.users[userID] = elem
+		for a.usersLRU.Len() > a.maxUsers {
+			oldest := a.usersLRU.Back()
+			if oldest == nil {
+				break
+			}
+			a.usersLRU.Remove(oldest)
+			delete(a.users, oldest.Value.(*wpsUserLRUEntry).key)
+		}
 	}
 	a.mu.Unlock()
 

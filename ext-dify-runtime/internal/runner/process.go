@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,10 +25,101 @@ import (
 const (
 	defaultStartupTimeout = 30 * time.Second
 	defaultShutdownGrace  = 3 * time.Second
+	defaultCancelGrace    = 150 * time.Millisecond
 	maxNDJSONLineBytes    = 16 << 20 // 16 MiB matching ext/wire v2 frame limit
 	maxSessionChunksBytes = 16 << 20 // 16 MiB cumulative chunk cap per session
 	maxStderrCaptureBytes = 8 << 10
+	maxScrubbedLogBytes   = 2048
 )
+
+var (
+	reAuthHeaderSecret = regexp.MustCompile(`(?i)\b(authorization\s*[:=]\s*)?(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}`)
+	reKVSecret         = regexp.MustCompile(`(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|secret|token|x-fdbase-plugin-token|cookie|private[_-]?key)\b(\s*[:=]\s*["']?)([^\s"',;}\]]+)`)
+	reKnownPrefixKey   = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b`)
+	reQuerySecret      = regexp.MustCompile(`(?i)([?&](?:token|access_token|api_key|secret|key|sig|signature|ticket|password)=)[^&\s"'<>]+`)
+	reURLUserinfo      = regexp.MustCompile(`(?i)(https?://|socks5h?://)([^/\s@]+)@`)
+)
+
+// ScrubSecrets redacts bearer tokens, API keys, passwords, URL userinfo, query secrets,
+// and any explicit secret values from plugin log messages before emission (capped to 2 KiB).
+func ScrubSecrets(msg string, extraSecrets ...string) string {
+	out := scrubSecretsUnbounded(msg, extraSecrets...)
+	if len(out) > maxScrubbedLogBytes {
+		out = out[:maxScrubbedLogBytes] + "..."
+	}
+	return out
+}
+
+func scrubSecretsUnbounded(msg string, extraSecrets ...string) string {
+	out := strings.TrimSpace(msg)
+	for _, sec := range extraSecrets {
+		s := strings.TrimSpace(sec)
+		if len(s) >= 4 {
+			out = strings.ReplaceAll(out, s, "[REDACTED]")
+		}
+	}
+	out = reAuthHeaderSecret.ReplaceAllString(out, "[REDACTED]")
+	out = reKVSecret.ReplaceAllString(out, "${1}${2}[REDACTED]")
+	out = reKnownPrefixKey.ReplaceAllString(out, "[REDACTED]")
+	out = reQuerySecret.ReplaceAllString(out, "${1}[REDACTED]")
+	out = reURLUserinfo.ReplaceAllString(out, "${1}[REDACTED]@")
+	return out
+}
+
+// stderrRingBuffer retains the most recent cap bytes written to Python stderr.
+type stderrRingBuffer struct {
+	buf  []byte
+	cap  int
+	pos  int
+	full bool
+}
+
+func newStderrRingBuffer(capacity int) *stderrRingBuffer {
+	if capacity <= 0 {
+		capacity = maxStderrCaptureBytes
+	}
+	return &stderrRingBuffer{
+		buf: make([]byte, capacity),
+		cap: capacity,
+	}
+}
+
+func (r *stderrRingBuffer) Write(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	if len(p) >= r.cap {
+		copy(r.buf, p[len(p)-r.cap:])
+		r.pos = 0
+		r.full = true
+		return
+	}
+	first := r.cap - r.pos
+	if len(p) <= first {
+		copy(r.buf[r.pos:], p)
+		r.pos += len(p)
+		if r.pos == r.cap {
+			r.pos = 0
+			r.full = true
+		}
+		return
+	}
+	copy(r.buf[r.pos:], p[:first])
+	rem := len(p) - first
+	copy(r.buf[:rem], p[first:])
+	r.pos = rem
+	r.full = true
+}
+
+func (r *stderrRingBuffer) String() string {
+	if !r.full {
+		return string(r.buf[:r.pos])
+	}
+	out := make([]byte, r.cap)
+	n := copy(out, r.buf[r.pos:])
+	copy(out[n:], r.buf[:r.pos])
+	return string(out)
+}
 
 var (
 	ErrProcessClosed  = errors.New("runner: plugin process closed")
@@ -43,6 +136,7 @@ type PluginRuntimeSpec struct {
 	ExtraEnv       map[string]string
 	Proxy          ProxyConfig
 	StartupTimeout time.Duration
+	CancelGrace    time.Duration
 	Backcall       BackcallHandler
 	Logger         *slog.Logger
 }
@@ -112,14 +206,18 @@ type Process struct {
 	inFlight      atomic.Int32
 	lastUsedNanos atomic.Int64
 	lastHeartbeat atomic.Int64
-	stderrBuf     bytes.Buffer
+	stderrRing    *stderrRingBuffer
 	stderrMu      sync.Mutex
+	proxySecrets  []string
 	logger        *slog.Logger
 }
 
 // StartProcess launches the Python plugin subprocess and blocks until it emits its first heartbeat.
 func StartProcess(ctx context.Context, spec PluginRuntimeSpec) (*Process, error) {
 	if err := ValidateSafeWorkingDir(spec.WorkDir); err != nil {
+		return nil, err
+	}
+	if err := ValidateProxyConfig(spec.Proxy); err != nil {
 		return nil, err
 	}
 	pyBin := strings.TrimSpace(spec.PythonBinary)
@@ -141,6 +239,9 @@ func StartProcess(ctx context.Context, spec PluginRuntimeSpec) (*Process, error)
 	}
 	if spec.StartupTimeout <= 0 {
 		spec.StartupTimeout = defaultStartupTimeout
+	}
+	if spec.CancelGrace <= 0 {
+		spec.CancelGrace = defaultCancelGrace
 	}
 	logger := spec.Logger
 	if logger == nil {
@@ -177,13 +278,15 @@ func StartProcess(ctx context.Context, spec PluginRuntimeSpec) (*Process, error)
 
 	now := time.Now().UnixNano()
 	p := &Process{
-		spec:     spec,
-		cmd:      cmd,
-		stdin:    stdin,
-		sessions: make(map[string]*activeSession),
-		readyCh:  make(chan struct{}),
-		exitedCh: make(chan struct{}),
-		logger:   logger,
+		spec:         spec,
+		cmd:          cmd,
+		stdin:        stdin,
+		sessions:     make(map[string]*activeSession),
+		readyCh:      make(chan struct{}),
+		exitedCh:     make(chan struct{}),
+		stderrRing:   newStderrRingBuffer(maxStderrCaptureBytes),
+		proxySecrets: extractProxySecrets(spec.Proxy),
+		logger:       logger,
 	}
 	p.lastUsedNanos.Store(now)
 	p.lastHeartbeat.Store(now)
@@ -222,6 +325,24 @@ func (p *Process) Alive() bool {
 // InFlight returns the number of active concurrent sessions on this subprocess.
 func (p *Process) InFlight() int32 {
 	return p.inFlight.Load()
+}
+
+func (p *Process) reserve() bool {
+	if !p.Alive() {
+		return false
+	}
+	p.inFlight.Add(1)
+	if !p.Alive() {
+		p.inFlight.Add(-1)
+		return false
+	}
+	p.lastUsedNanos.Store(time.Now().UnixNano())
+	return true
+}
+
+func (p *Process) release() {
+	p.lastUsedNanos.Store(time.Now().UnixNano())
+	p.inFlight.Add(-1)
 }
 
 // LastUsed returns the timestamp of the most recent invocation activity.
@@ -303,6 +424,24 @@ func (p *Process) Invoke(ctx context.Context, req InvocationRequest) (*Invocatio
 	case <-p.exitedCh:
 		return nil, fmt.Errorf("%w: plugin %q terminated during session %s", ErrProcessClosed, p.spec.PluginID, req.SessionID)
 	case <-ctx.Done():
+		// Best-effort cooperative cancel frame to Python subprocess, followed by
+		// hard process-group termination if the Python thread does not stop promptly,
+		// preventing orphaned Python threads on timeout or rpc.cancel.
+		_ = p.writeJSONLine(InStreamMessage{
+			SessionID: req.SessionID,
+			Context:   map[string]any{},
+			Event:     InEventCancel,
+			Data:      map[string]any{"reason": ctx.Err().Error()},
+		})
+		grace := time.NewTimer(p.spec.CancelGrace)
+		select {
+		case <-sess.done:
+			grace.Stop()
+		case <-p.exitedCh:
+			grace.Stop()
+		case <-grace.C:
+			_ = p.Close()
+		}
 		return nil, ctx.Err()
 	}
 }
@@ -397,7 +536,11 @@ func (p *Process) handleStdoutLine(line []byte) {
 	case OutEventLog:
 		var lp LogPayload
 		if json.Unmarshal(ev.Data, &lp) == nil {
-			p.logger.Info("dify plugin log", "plugin_id", p.spec.PluginID, "level", lp.Level, "message", lp.Message)
+			p.logger.Info("dify plugin log",
+				"plugin_id", p.spec.PluginID,
+				"level", lp.Level,
+				"message", ScrubSecrets(lp.Message, p.proxySecrets...),
+			)
 		}
 	case OutEventError:
 		p.failSession(ev.SessionID, fmt.Errorf("plugin process error: %s", string(ev.Data)))
@@ -479,14 +622,7 @@ func (p *Process) readStderr(r io.Reader) {
 		n, err := r.Read(buf)
 		if n > 0 {
 			p.stderrMu.Lock()
-			if p.stderrBuf.Len() < maxStderrCaptureBytes {
-				remain := maxStderrCaptureBytes - p.stderrBuf.Len()
-				if n > remain {
-					p.stderrBuf.Write(buf[:remain])
-				} else {
-					p.stderrBuf.Write(buf[:n])
-				}
-			}
+			p.stderrRing.Write(buf[:n])
 			p.stderrMu.Unlock()
 		}
 		if err != nil {
@@ -495,10 +631,30 @@ func (p *Process) readStderr(r io.Reader) {
 	}
 }
 
+// StderrTail returns the most recent bounded tail of subprocess stderr with secrets scrubbed.
+func (p *Process) StderrTail() string {
+	return p.stderrSnippet()
+}
+
 func (p *Process) stderrSnippet() string {
 	p.stderrMu.Lock()
-	defer p.stderrMu.Unlock()
-	return strings.TrimSpace(p.stderrBuf.String())
+	raw := p.stderrRing.String()
+	p.stderrMu.Unlock()
+	return scrubSecretsUnbounded(raw, p.proxySecrets...)
+}
+
+func extractProxySecrets(cfg ProxyConfig) []string {
+	var out []string
+	for _, raw := range []string{cfg.HTTPProxy, cfg.HTTPSProxy} {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil || u.User == nil {
+			continue
+		}
+		if pw, ok := u.User.Password(); ok && len(pw) >= 4 {
+			out = append(out, pw)
+		}
+	}
+	return out
 }
 
 func (p *Process) waitExit() {

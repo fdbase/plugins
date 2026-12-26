@@ -167,8 +167,10 @@ func TestNotionConnector_RecursiveBlocks_Pagination_Tombstones_And_Health(t *tes
 	if strings.Contains(att.Filename, "..") || strings.Contains(att.Filename, "/") {
 		t.Fatalf("attachment filename traversal not sanitized: %q", att.Filename)
 	}
-	if strings.Contains(att.StreamURL, "sig123") || strings.Contains(att.StreamURL, "tok456") || !strings.Contains(att.StreamURL, "v=1") {
-		t.Fatalf("attachment S3 signature/token not scrubbed: %q", att.StreamURL)
+	// AWS S3 pre-signed auth parameters (X-Amz-Signature / X-Amz-Security-Token) MUST be preserved on StreamURL
+	// so S3 downloads do not 403 when no VFS sink is configured, while v=1 is retained.
+	if !strings.Contains(att.StreamURL, "X-Amz-Signature=sig123") || !strings.Contains(att.StreamURL, "v=1") {
+		t.Fatalf("expected AWS S3 pre-signed auth preserved on StreamURL, got: %q", att.StreamURL)
 	}
 
 	// 3. Resolve ACL maps email principals cleanly.

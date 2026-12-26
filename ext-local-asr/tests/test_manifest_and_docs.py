@@ -55,6 +55,8 @@ def test_docs_icon_and_container_hardening():
     dockerfile = (PLUGIN_DIR / "Dockerfile").read_text(encoding="utf-8")
     assert "USER 10002:10002" in dockerfile
     assert "chmod 0700 /tmp/fdbase-asr" in dockerfile
+    assert "--no-deps" not in dockerfile
+    assert ".[gpu]" in dockerfile
 
     compose = (PLUGIN_DIR / "compose.local-asr-gpu.yml").read_text(encoding="utf-8")
     assert 'user: "10002:10002"' in compose

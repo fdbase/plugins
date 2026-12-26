@@ -1,7 +1,8 @@
-"""Stdlib-only FDBase ext/wire v2 transports (Reverse WS + Streamable HTTP) & Client.
+"""Stdlib-only FDBase ext/wire v2 transports (Reverse WS + UDS + Streamable HTTP) & Client.
 
-Implements RFC 6455 client framing and SSE/POST/DELETE Streamable HTTP matching
-`server/internal/ext/wire/{ws,http_stream,hub}.go` with zero external runtime dependencies.
+Implements RFC 6455 client framing, 4-byte big-endian Unix Domain Socket framing,
+and SSE/POST/DELETE Streamable HTTP matching `server/internal/ext/wire/{ws,uds,http_stream,hub}.go`
+with zero external runtime dependencies.
 
 Apache-2.0 License.
 """
@@ -9,6 +10,7 @@ Apache-2.0 License.
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import contextlib
 import hashlib
 import http.client
@@ -32,6 +34,7 @@ from .wire_protocol import (
     JSONRPC_VERSION,
     METHOD_PLUGIN_HEALTH,
     METHOD_PLUGIN_REGISTER,
+    METHOD_RPC_CANCEL,
     ExtLocalASRDispatcher,
     build_register_params,
 )
@@ -39,6 +42,15 @@ from .wire_protocol import (
 logger = logging.getLogger("ext_local_asr.wire")
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def _xor_ws_mask(payload: bytes, mask: bytes) -> bytes:
+    """Fast stdlib XOR masking for RFC 6455 frames without per-byte Python loops."""
+    n = len(payload)
+    if n == 0:
+        return b""
+    repeated = (mask * ((n + 3) // 4))[:n]
+    return (int.from_bytes(payload, "big") ^ int.from_bytes(repeated, "big")).to_bytes(n, "big")
 
 
 class WireTransportError(RuntimeError):
@@ -181,7 +193,7 @@ class ReverseWSTransport:
             hdr.extend(struct.pack("!Q", n))
         hdr.extend(mask)
 
-        masked = bytes(payload[i] ^ mask[i & 3] for i in range(n))
+        masked = _xor_ws_mask(payload, mask)
         with self._write_lock:
             if self._sock is None:
                 raise WireTransportError("websocket transport is closed")
@@ -215,7 +227,7 @@ class ReverseWSTransport:
             mask = self._recv_exact(4) if masked else b""
             raw_payload = self._recv_exact(length) if length else b""
             if masked:
-                payload = bytes(raw_payload[i] ^ mask[i & 3] for i in range(length))
+                payload = _xor_ws_mask(raw_payload, mask)
             else:
                 payload = raw_payload
 
@@ -400,8 +412,102 @@ class StreamableHTTPTransport:
             self._sse_resp = None
 
 
+class UnixSocketTransport:
+    """Full-duplex FDBase ext/wire v2 Unix Domain Socket transport (4-byte big-endian framing)."""
+
+    def __init__(
+        self,
+        socket_path: str,
+        *,
+        max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
+        connect_timeout: float = 10.0,
+    ) -> None:
+        raw_path = (socket_path or "").strip()
+        if raw_path.lower().startswith("unix://"):
+            raw_path = raw_path[7:]
+        if not raw_path:
+            raise WireTransportError("unix_socket transport requires a non-empty socket path")
+        if not hasattr(socket, "AF_UNIX"):
+            raise WireTransportError("unix_socket transport is not supported on this platform")
+        self.socket_path = raw_path
+        self.max_frame_bytes = max_frame_bytes
+        self._sock: socket.socket | None = None
+        self._buf = bytearray()
+        self._write_lock = threading.Lock()
+        self._closed = threading.Event()
+        self._connect(connect_timeout)
+
+    def _connect(self, timeout: float) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(self.socket_path)
+        except OSError as exc:
+            sock.close()
+            raise WireTransportError(f"failed to connect unix_socket {self.socket_path!r}: {exc}") from exc
+        sock.settimeout(0.5)
+        self._sock = sock
+
+    def _recv_exact(self, n: int) -> bytes:
+        assert self._sock is not None
+        while len(self._buf) < n:
+            if self._closed.is_set():
+                raise EOFError("unix_socket transport closed")
+            try:
+                chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            except socket.timeout:
+                continue
+            if not chunk:
+                raise EOFError("unix_socket peer closed connection")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def read_frame(self) -> bytes | None:
+        if self._closed.is_set() or self._sock is None:
+            return None
+        try:
+            hdr = self._recv_exact(4)
+        except (EOFError, OSError):
+            return None
+        (length,) = struct.unpack("!I", hdr)
+        if length == 0 or length > self.max_frame_bytes:
+            self.close()
+            raise WireTransportError(f"invalid uds frame length {length} (max {self.max_frame_bytes})")
+        try:
+            return self._recv_exact(length)
+        except (EOFError, OSError):
+            return None
+
+    def write_frame(self, payload: bytes) -> None:
+        if self._closed.is_set() or self._sock is None:
+            raise WireTransportError("unix_socket transport is closed")
+        n = len(payload)
+        if n == 0 or n > self.max_frame_bytes:
+            raise WireTransportError(f"uds frame size {n} out of range (1..{self.max_frame_bytes})")
+        framed = struct.pack("!I", n) + payload
+        with self._write_lock:
+            if self._sock is None or self._closed.is_set():
+                raise WireTransportError("unix_socket transport is closed")
+            self._sock.sendall(framed)
+
+    def close(self) -> None:
+        if self._closed.is_set():
+            return
+        self._closed.set()
+        with self._write_lock:
+            sock = self._sock
+            self._sock = None
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
+
+
 class WireV2Client:
-    """Full-duplex ext/wire v2 plugin client with registration, heartbeat, and graceful shutdown."""
+    """Full-duplex ext/wire v2 plugin client with registration, heartbeat, bounded RPC workers, and rpc.cancel."""
 
     def __init__(self, cfg: PluginConfig, dispatcher: ExtLocalASRDispatcher) -> None:
         self.cfg = cfg
@@ -412,6 +518,13 @@ class WireV2Client:
         self._next_id = 0
         self._pending_lock = threading.Lock()
         self._pending: dict[int, queue.Queue[dict[str, Any]]] = {}
+        self._active_lock = threading.Lock()
+        self._active_events: dict[int, threading.Event] = {}
+        self._rpc_sem = threading.Semaphore(max(1, int(getattr(cfg, "max_concurrent_rpcs", 4))))
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(1, int(getattr(cfg, "max_concurrent_rpcs", 4))),
+            thread_name_prefix="ext-local-asr-rpc",
+        )
         self._transport: WireTransport | None = None
         self._transport_lock = threading.Lock()
 
@@ -422,6 +535,13 @@ class WireV2Client:
 
     def _dial(self) -> WireTransport:
         tr_kind = (self.cfg.transport or "reverse_ws").strip().lower()
+        if tr_kind in ("unix_socket", "uds"):
+            sock_path = (self.cfg.socket_path or self.cfg.endpoint or "").strip()
+            return UnixSocketTransport(
+                sock_path,
+                max_frame_bytes=self.cfg.max_frame_bytes,
+                connect_timeout=self.cfg.handshake_timeout_sec,
+            )
         if tr_kind == "streamable_http":
             return StreamableHTTPTransport(
                 self.cfg.endpoint,
@@ -569,14 +689,57 @@ class WireV2Client:
                 method = str(frame.get("method") or "")
                 req_id = frame.get("id")
                 params = frame.get("params")
-                worker = threading.Thread(
-                    target=self._handle_inbound,
-                    args=(tr, method, params, req_id),
-                    daemon=True,
-                )
-                worker.start()
+
+                # Handle rpc.cancel immediately on the reader thread so it is never
+                # queued behind busy RPC workers.
+                if method == METHOD_RPC_CANCEL:
+                    self._handle_cancel_frame(tr, params, req_id)
+                    continue
+
+                cancel_ev = threading.Event()
+                if req_id is not None:
+                    try:
+                        req_int = int(req_id)
+                    except (TypeError, ValueError):
+                        req_int = None
+                    if req_int is not None:
+                        with self._active_lock:
+                            self._active_events[req_int] = cancel_ev
+                        if self.dispatcher.is_canceled(req_int):
+                            cancel_ev.set()
+
+                self._executor.submit(self._handle_inbound, tr, method, params, req_id, cancel_ev)
         finally:
+            self._cancel_all_active()
             session_stop.set()
+
+    def _handle_cancel_frame(self, tr: WireTransport, params: Any, req_id: Any) -> None:
+        canceled = False
+        if isinstance(params, dict):
+            raw_target = params.get("id", params.get("request_id"))
+            if raw_target is not None:
+                try:
+                    target_id = int(raw_target)
+                except (TypeError, ValueError):
+                    target_id = None
+                if target_id is not None:
+                    self.dispatcher.mark_canceled(target_id)
+                    with self._active_lock:
+                        ev = self._active_events.get(target_id)
+                    if ev is not None:
+                        ev.set()
+                        canceled = True
+        if req_id is not None:
+            resp = {"jsonrpc": JSONRPC_VERSION, "id": req_id, "result": {"canceled": canceled}}
+            with contextlib.suppress(Exception):
+                tr.write_frame(json.dumps(resp, separators=(",", ":")).encode("utf-8"))
+
+    def _cancel_all_active(self) -> None:
+        with self._active_lock:
+            events = list(self._active_events.values())
+            self._active_events.clear()
+        for ev in events:
+            ev.set()
 
     def _handle_inbound(
         self,
@@ -584,17 +747,34 @@ class WireV2Client:
         method: str,
         params: Any,
         req_id: Any,
+        cancel_event: threading.Event,
     ) -> None:
-        result, rpc_err = self.dispatcher.dispatch(method, params, request_id=req_id)
-        if req_id is None:
-            return
-        resp: dict[str, Any] = {"jsonrpc": JSONRPC_VERSION, "id": req_id}
-        if rpc_err is not None:
-            resp["error"] = rpc_err
-        else:
-            resp["result"] = result
-        with contextlib.suppress(Exception):
-            tr.write_frame(json.dumps(resp, separators=(",", ":")).encode("utf-8"))
+        req_int: int | None = None
+        if req_id is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                req_int = int(req_id)
+        try:
+            with self._rpc_sem:
+                result, rpc_err = self.dispatcher.dispatch(
+                    method,
+                    params,
+                    request_id=req_int,
+                    cancel_event=cancel_event,
+                )
+            if req_id is None:
+                return
+            resp: dict[str, Any] = {"jsonrpc": JSONRPC_VERSION, "id": req_id}
+            if rpc_err is not None:
+                resp["error"] = rpc_err
+            else:
+                resp["result"] = result
+            with contextlib.suppress(Exception):
+                tr.write_frame(json.dumps(resp, separators=(",", ":")).encode("utf-8"))
+        finally:
+            if req_int is not None:
+                with self._active_lock:
+                    self._active_events.pop(req_int, None)
+                self.dispatcher.clear_canceled(req_int)
 
     def wait_ready(self, timeout: float = 5.0) -> bool:
         return self._ready_event.wait(timeout)
@@ -602,10 +782,13 @@ class WireV2Client:
     def stop(self) -> None:
         """Gracefully close active transport and stop reconnect/heartbeat loops."""
         self._stop_event.set()
+        self._cancel_all_active()
         with self._transport_lock:
             tr = self._transport
         if tr is not None:
             tr.close()
+        with contextlib.suppress(Exception):
+            self._executor.shutdown(wait=False, cancel_futures=True)
         if hasattr(self.dispatcher.service, "close"):
             with contextlib.suppress(Exception):
                 self.dispatcher.service.close()

@@ -523,6 +523,9 @@ class DualFormASRRuntime:
             self._diar_factory = _default_linux_diarizer_factory(cfg)
 
         self._lock = threading.RLock()
+        self._queue_lock = threading.Lock()
+        self._pending_jobs: int = 0
+        self._model_loaded: bool = False
         self._active_asr: Any = None
         self._active_diar: Any = None
         self._idle_timer: threading.Timer | None = None
@@ -530,8 +533,8 @@ class DualFormASRRuntime:
 
     @property
     def is_model_loaded(self) -> bool:
-        with self._lock:
-            return self._active_asr is not None or self._active_diar is not None
+        with self._queue_lock:
+            return self._model_loaded
 
     def _cancel_idle_timer_locked(self) -> None:
         if self._idle_timer is not None:
@@ -551,6 +554,9 @@ class DualFormASRRuntime:
     def _on_idle_timeout(self) -> None:
         with self._lock:
             self._idle_timer = None
+            with self._queue_lock:
+                if self._pending_jobs > 0 and not self._closed:
+                    return
             self._unload_locked()
 
     def _unload_locked(self) -> None:
@@ -558,6 +564,8 @@ class DualFormASRRuntime:
         diar = self._active_diar
         self._active_asr = None
         self._active_diar = None
+        with self._queue_lock:
+            self._model_loaded = False
         if asr is not None and hasattr(asr, "unload"):
             try:
                 asr.unload()
@@ -573,12 +581,16 @@ class DualFormASRRuntime:
         self._cancel_idle_timer_locked()
         if self._active_asr is None:
             self._active_asr = self._asr_factory()
+            with self._queue_lock:
+                self._model_loaded = True
         return self._active_asr
 
     def _acquire_diar_locked(self) -> Any:
         self._cancel_idle_timer_locked()
         if self._active_diar is None:
             self._active_diar = self._diar_factory()
+            with self._queue_lock:
+                self._model_loaded = True
         return self._active_diar
 
     def transcribe(
@@ -594,32 +606,47 @@ class DualFormASRRuntime:
         language: str | None = None,
         local_user_name: str | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
-            asr = self._acquire_asr_locked()
-            diar = self._acquire_diar_locked()
-            try:
-                kwargs: dict[str, Any] = {
-                    "hotwords": hotwords or [],
-                    "voiceprints": voiceprints or [],
-                    "corrections": corrections or [],
-                    "chinese_entities": chinese_entities or [],
-                    "speakers_hint": speakers_hint,
-                    "channel_layout": channel_layout or "mono",
-                    "asr_backend": asr,
-                    "diarizer_backend": diar,
-                    "batch_size": self.cfg.batch_size,
-                    "unload_after": False,
-                }
-                if language:
-                    kwargs["language"] = language
-                if local_user_name:
-                    kwargs["local_user_name"] = local_user_name
-                result = dict(self._core.transcribe_stateless(audio_path, **kwargs))
-                result.setdefault("embedding_model_id", getattr(diar, "embedding_model_id", EMBEDDING_MODEL_ID))
-                result["backend_mode"] = self.deployment_mode
-                return result
-            finally:
-                self._schedule_or_unload_locked()
+        with self._queue_lock:
+            self._pending_jobs += 1
+        decremented = False
+        try:
+            with self._lock:
+                asr = self._acquire_asr_locked()
+                diar = self._acquire_diar_locked()
+                try:
+                    kwargs: dict[str, Any] = {
+                        "hotwords": hotwords or [],
+                        "voiceprints": voiceprints or [],
+                        "corrections": corrections or [],
+                        "chinese_entities": chinese_entities or [],
+                        "speakers_hint": speakers_hint,
+                        "channel_layout": channel_layout or "mono",
+                        "asr_backend": asr,
+                        "diarizer_backend": diar,
+                        "batch_size": self.cfg.batch_size,
+                        "unload_after": False,
+                    }
+                    if language:
+                        kwargs["language"] = language
+                    if local_user_name:
+                        kwargs["local_user_name"] = local_user_name
+                    result = dict(self._core.transcribe_stateless(audio_path, **kwargs))
+                    result.setdefault("embedding_model_id", getattr(diar, "embedding_model_id", EMBEDDING_MODEL_ID))
+                    result["backend_mode"] = self.deployment_mode
+                    return result
+                finally:
+                    with self._queue_lock:
+                        self._pending_jobs -= 1
+                        remaining = self._pending_jobs
+                        decremented = True
+                    # Queue-depth hysteresis: keep weights warm while another job is
+                    # already waiting on self._lock; unload immediately once queue drains.
+                    if remaining == 0 or self._closed:
+                        self._schedule_or_unload_locked()
+        finally:
+            if not decremented:
+                with self._queue_lock:
+                    self._pending_jobs = max(0, self._pending_jobs - 1)
 
     def reprocess(
         self,
@@ -652,33 +679,49 @@ class DualFormASRRuntime:
         start_sec: float | None = None,
         end_sec: float | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
-            diar = self._acquire_diar_locked()
-            try:
-                result = dict(
-                    self._core.extract_voiceprint_stateless(
-                        audio_path,
-                        start_sec=start_sec,
-                        end_sec=end_sec,
-                        diarizer_backend=diar,
-                        unload_after=False,
+        with self._queue_lock:
+            self._pending_jobs += 1
+        decremented = False
+        try:
+            with self._lock:
+                diar = self._acquire_diar_locked()
+                try:
+                    result = dict(
+                        self._core.extract_voiceprint_stateless(
+                            audio_path,
+                            start_sec=start_sec,
+                            end_sec=end_sec,
+                            diarizer_backend=diar,
+                            unload_after=False,
+                        )
                     )
-                )
-                result.setdefault("embedding_model_id", getattr(diar, "embedding_model_id", EMBEDDING_MODEL_ID))
-                return result
-            finally:
-                self._schedule_or_unload_locked()
+                    result.setdefault("embedding_model_id", getattr(diar, "embedding_model_id", EMBEDDING_MODEL_ID))
+                    return result
+                finally:
+                    with self._queue_lock:
+                        self._pending_jobs -= 1
+                        remaining = self._pending_jobs
+                        decremented = True
+                    if remaining == 0 or self._closed:
+                        self._schedule_or_unload_locked()
+        finally:
+            if not decremented:
+                with self._queue_lock:
+                    self._pending_jobs = max(0, self._pending_jobs - 1)
 
     def evolve_diff(self, raw_text: str, edited_text: str) -> dict[str, Any]:
         # Strictly 0 GPU CPU diff.
         return dict(self._core.evolve_diff_stateless(raw_text, edited_text))
 
     def health_details(self) -> dict[str, str]:
+        with self._queue_lock:
+            pending = self._pending_jobs
         return {
             "deployment_mode": self.deployment_mode,
             "embedding_model_id": EMBEDDING_MODEL_ID,
             "model_loaded": "true" if self.is_model_loaded else "false",
             "idle_unload_sec": str(self.cfg.idle_unload_sec),
+            "queued_jobs": str(pending),
         }
 
     def close(self) -> None:

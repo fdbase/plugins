@@ -19,9 +19,11 @@ var Version = "0.9.0"
 func main() {
 	wireFlags := wireenv.RegisterFlags(flag.CommandLine, wireenv.TransportReverseWS)
 	var (
-		token     = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
-		baseURL   = flag.String("base-url", defaultFeishuBaseURL, "Feishu/Lark OpenAPI base URL")
-		heartbeat = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
+		token             = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
+		baseURL           = flag.String("base-url", defaultFeishuBaseURL, "Feishu/Lark OpenAPI base URL")
+		fdbaseInternalURL = flag.String("fdbase-internal-url", os.Getenv("FDBASE_INTERNAL_URL"), "Pinned FDBase internal origin for VFS/CAS uploads")
+		vfsUploadURL      = flag.String("vfs-upload-url", os.Getenv("FDBASE_VFS_UPLOAD_URL"), "Optional FDBase host VFS upload URL")
+		heartbeat         = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
 	)
 	flag.Parse()
 	wireCfg := wireFlags.Resolve()
@@ -34,6 +36,8 @@ func main() {
 		SocketPath:        wireCfg.SocketPath,
 		Token:             *token,
 		BaseURL:           *baseURL,
+		FDBaseInternalURL: *fdbaseInternalURL,
+		VFSUploadURL:      *vfsUploadURL,
 		HeartbeatInterval: *heartbeat,
 	})
 	if err != nil {

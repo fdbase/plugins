@@ -163,13 +163,14 @@ func (a *Adapter) handleFilesRouter(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Adapter) getFileRecord(fileID string) (*wpsFileRecord, bool) {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	rec, ok := a.files[fileID]
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	elem, ok := a.files[fileID]
 	if !ok {
 		return nil, false
 	}
-	cp := *rec
+	a.filesLRU.MoveToFront(elem)
+	cp := *elem.Value.(*wpsFileLRUEntry).rec
 	return &cp, true
 }
 
@@ -399,12 +400,14 @@ func (a *Adapter) handleFileUpload(w http.ResponseWriter, r *http.Request, fileI
 
 	now := a.cfg.Now().Unix()
 	a.mu.Lock()
-	stored, exists := a.files[fileID]
+	elem, exists := a.files[fileID]
 	if !exists {
 		a.mu.Unlock()
 		writeWPSError(w, http.StatusNotFound, 40004, "file not found")
 		return
 	}
+	a.filesLRU.MoveToFront(elem)
+	stored := elem.Value.(*wpsFileLRUEntry).rec
 	stored.Version++
 	stored.Size = int64(len(filePayload))
 	stored.SHA256 = newSHA256
@@ -475,14 +478,15 @@ func (a *Adapter) handleUsers(w http.ResponseWriter, r *http.Request) {
 		requestedIDs = []string{claims.UserID}
 	}
 
-	a.mu.RLock()
+	a.mu.Lock()
 	users := make([]wpsUserRecord, 0, len(requestedIDs))
 	for _, id := range requestedIDs {
-		if u, ok := a.users[id]; ok {
-			users = append(users, u)
+		if elem, ok := a.users[id]; ok {
+			a.usersLRU.MoveToFront(elem)
+			users = append(users, elem.Value.(*wpsUserLRUEntry).rec)
 		}
 	}
-	a.mu.RUnlock()
+	a.mu.Unlock()
 
 	writeWPSOK(w, users)
 }

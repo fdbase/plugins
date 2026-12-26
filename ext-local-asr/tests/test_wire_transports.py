@@ -5,13 +5,15 @@ import hashlib
 import http.server
 import json
 import queue
+import shutil
 import socket
 import struct
+import tempfile
 import threading
 import time
 
 from ext_local_asr.config import PluginConfig
-from ext_local_asr.wire_protocol import ExtLocalASRDispatcher
+from ext_local_asr.wire_protocol import CODE_CANCELED, ExtLocalASRDispatcher
 from ext_local_asr.wire_transport import WireV2Client
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -375,3 +377,177 @@ def test_streamable_http_sse_post_delete_roundtrip():
     assert state["registered"]["params"]["plugin_slug"] == "ext-local-asr"
     assert state["tool_result"]["data"]["embedding_model_id"] == "campp-192-v1"
     assert state["deleted"] is True
+
+
+def _uds_read_frame(conn: socket.socket) -> dict:
+    (length,) = struct.unpack("!I", _recv_exact(conn, 4))
+    return json.loads(_recv_exact(conn, length).decode("utf-8"))
+
+
+def _uds_write_frame(conn: socket.socket, obj: dict) -> None:
+    raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    conn.sendall(struct.pack("!I", len(raw)) + raw)
+
+
+def test_unix_socket_transport_rpc_cancel_and_bounded_workers():
+    import os
+
+    uds_dir = tempfile.mkdtemp(prefix="asr-uds-", dir="/tmp")
+    sock_path = os.path.join(uds_dir, "w.sock")
+
+    # Slow ticket server to exercise in-flight rpc.cancel during audio streaming.
+    class SlowAudioHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            for _ in range(100):
+                try:
+                    self.wfile.write(b"Z" * 65536)
+                    self.wfile.flush()
+                except OSError:
+                    break
+                time.sleep(0.02)
+
+        def log_message(self, *_args):
+            return
+
+    audio_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowAudioHandler)
+    audio_origin = f"http://127.0.0.1:{audio_srv.server_address[1]}"
+    t_audio = threading.Thread(target=audio_srv.serve_forever, daemon=True)
+    t_audio.start()
+
+    conc_lock = threading.Lock()
+    conc_state = {"active": 0, "peak": 0}
+
+    class _ConcurrentService(_TinyService):
+        def evolve_diff(self, raw_text, edited_text):
+            with conc_lock:
+                conc_state["active"] += 1
+                conc_state["peak"] = max(conc_state["peak"], conc_state["active"])
+            try:
+                time.sleep(0.06)
+                return super().evolve_diff(raw_text, edited_text)
+            finally:
+                with conc_lock:
+                    conc_state["active"] -= 1
+
+    uds_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    uds_srv.bind(sock_path)
+    uds_srv.listen(1)
+
+    state: dict = {"registered": None, "responses": {}, "error": None}
+
+    def run_uds_server():
+        try:
+            conn, _ = uds_srv.accept()
+            conn.settimeout(5.0)
+            with conn:
+                reg = _uds_read_frame(conn)
+                state["registered"] = reg
+                _uds_write_frame(
+                    conn,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": reg["id"],
+                        "result": {
+                            "accepted": True,
+                            "plugin_slug": "ext-local-asr",
+                            "protocol_version": "fdbase.wire/v2",
+                        },
+                    },
+                )
+
+                # 1. Fire 6 concurrent evolve_diff RPCs with max_concurrent_rpcs=2
+                for req_id in range(100, 106):
+                    _uds_write_frame(
+                        conn,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "method": "tool.invoke",
+                            "params": {
+                                "tool_name": "asr.evolve_diff",
+                                "arguments": {"raw_text": f"r{req_id}", "edited_text": f"e{req_id}"},
+                            },
+                        },
+                    )
+
+                # 2. Fire a slow streaming transcribe RPC (ID 555) and cancel it via rpc.cancel
+                _uds_write_frame(
+                    conn,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 555,
+                        "method": "tool.invoke",
+                        "params": {
+                            "tool_name": "asr.transcribe",
+                            "arguments": {"audio_ticket_url": f"{audio_origin}/api/v1/ext/vfs-stream/tkt_slow"},
+                        },
+                    },
+                )
+                time.sleep(0.05)
+                _uds_write_frame(
+                    conn,
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "rpc.cancel",
+                        "params": {"id": 555},
+                    },
+                )
+
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and len(state["responses"]) < 7:
+                    try:
+                        msg = _uds_read_frame(conn)
+                    except (EOFError, TimeoutError, OSError):
+                        break
+                    if msg.get("method") == "plugin.health":
+                        _uds_write_frame(conn, {"jsonrpc": "2.0", "id": msg["id"], "result": {"ok": True}})
+                        continue
+                    if "id" in msg and "method" not in msg:
+                        state["responses"][int(msg["id"])] = msg
+        except Exception as exc:
+            state["error"] = exc
+        finally:
+            uds_srv.close()
+
+    t_srv = threading.Thread(target=run_uds_server, daemon=True)
+    t_srv.start()
+
+    try:
+        cfg = PluginConfig(
+            transport="unix_socket",
+            socket_path=sock_path,
+            endpoint="",
+            allowed_host_origins=(audio_origin,),
+            heartbeat_interval_sec=5.0,
+            max_concurrent_rpcs=2,
+            max_concurrent_downloads=2,
+            reconnect=False,
+        )
+        client = WireV2Client(cfg, ExtLocalASRDispatcher(cfg, _ConcurrentService()))
+        t_cli = threading.Thread(target=client.run, daemon=True)
+        t_cli.start()
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and len(state["responses"]) < 7:
+            time.sleep(0.02)
+
+        client.stop()
+        t_cli.join(timeout=3.0)
+        t_srv.join(timeout=3.0)
+    finally:
+        audio_srv.shutdown()
+        audio_srv.server_close()
+        t_audio.join(timeout=2.0)
+        shutil.rmtree(uds_dir, ignore_errors=True)
+
+    assert state["error"] is None, f"uds server error: {state['error']}"
+    assert state["registered"]["method"] == "plugin.register"
+    assert state["registered"]["params"]["transport"] == "unix_socket"
+    for req_id in range(100, 106):
+        assert req_id in state["responses"]
+        assert state["responses"][req_id]["result"]["data"]["count"] == 1
+    assert conc_state["peak"] <= 2
+    assert 555 in state["responses"]
+    assert state["responses"][555]["error"]["code"] == CODE_CANCELED

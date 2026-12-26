@@ -100,6 +100,14 @@ func githubIssueETag(httpETag, sourcePK, updatedAt string) string {
 	return fmt.Sprintf(`W/"github:%s:%s"`, sourcePK, strings.TrimSpace(updatedAt))
 }
 
+func isSyntheticGitHubETag(etag string) bool {
+	et := strings.TrimSpace(etag)
+	return strings.HasPrefix(et, `W/"github:`) ||
+		strings.HasPrefix(et, `"github:`) ||
+		strings.HasPrefix(et, `W/"github-comment:`) ||
+		strings.HasPrefix(et, `W/"github-project-item:`)
+}
+
 func githubLabelNames(labels []githubLabel) []string {
 	if len(labels) == 0 {
 		return nil
@@ -494,4 +502,50 @@ func mapGitHubCommentToProjectedRecord(
 			SourceETag:     etag,
 		},
 	}
+}
+
+func computeGitHubIssueLoopHash(issue githubIssue) string {
+	labels := githubLabelNames(issue.Labels)
+	if labels == nil {
+		labels = []string{}
+	}
+	sort.Strings(labels)
+
+	assigneeSet := make(map[string]struct{})
+	if issue.Assignee != nil {
+		if l := strings.ToLower(strings.TrimSpace(issue.Assignee.Login)); l != "" {
+			assigneeSet[l] = struct{}{}
+		}
+	}
+	for _, a := range issue.Assignees {
+		if l := strings.ToLower(strings.TrimSpace(a.Login)); l != "" {
+			assigneeSet[l] = struct{}{}
+		}
+	}
+	assignees := make([]string, 0, len(assigneeSet))
+	for l := range assigneeSet {
+		assignees = append(assignees, l)
+	}
+	sort.Strings(assignees)
+
+	milestoneNum := 0
+	if issue.Milestone != nil {
+		milestoneNum = issue.Milestone.Number
+	}
+
+	return computeRecordChecksum(map[string]any{
+		"title":        strings.TrimSpace(issue.Title),
+		"body":         strings.TrimSpace(issue.Body),
+		"state":        strings.ToLower(strings.TrimSpace(issue.State)),
+		"state_reason": strings.ToLower(strings.TrimSpace(issue.StateReason)),
+		"labels":       labels,
+		"assignees":    assignees,
+		"milestone":    milestoneNum,
+	})
+}
+
+func computeGitHubCommentLoopHash(body string) string {
+	return computeRecordChecksum(map[string]any{
+		"body": strings.TrimSpace(body),
+	})
 }

@@ -8,7 +8,9 @@ import os
 import pathlib
 import re
 import shutil
+import socket
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,7 +18,10 @@ from typing import Iterator, Sequence
 
 VFS_STREAM_PREFIX = "/api/v1/ext/vfs-stream/"
 _CHUNK_SIZE = 64 * 1024  # 64 KiB streaming copy chunks
+DEFAULT_MAX_CONCURRENT_DOWNLOADS = 2
+_DEFAULT_DOWNLOAD_SEMAPHORE = threading.Semaphore(DEFAULT_MAX_CONCURRENT_DOWNLOADS)
 _AWS_METADATA_V6 = ipaddress.IPv6Address("fd00:ec2::254")
+_ALIBABA_METADATA_V4 = ipaddress.IPv4Address("100.100.100.200")
 _FORBIDDEN_META_HOSTS = frozenset(
     {
         "metadata.google.internal",
@@ -55,6 +60,10 @@ class SSRFBlockedError(ValueError):
 
 class TicketFetchError(RuntimeError):
     """Raised when streaming an authorized audio ticket fails or exceeds size caps."""
+
+
+class RequestCanceledError(RuntimeError):
+    """Raised when an in-flight audio ticket download or RPC is canceled via rpc.cancel."""
 
 
 def scrub_secrets(msg: str, *secrets: str) -> str:
@@ -105,17 +114,50 @@ def derive_origin_from_endpoint(endpoint_url: str) -> str:
     return f"{scheme}://{host_fmt}:{port}"
 
 
-def _check_not_forbidden_host_or_ip(host: str) -> None:
+def _check_not_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if (
+        ip.is_link_local
+        or ip.is_multicast
+        or ip.is_unspecified
+        or ip == _AWS_METADATA_V6
+        or ip == _ALIBABA_METADATA_V4
+    ):
+        raise SSRFBlockedError(f"SSRF blocked: forbidden target IP {ip}")
+
+
+def _check_not_forbidden_host_or_ip(
+    host: str,
+    *,
+    port: int = 80,
+    resolve_dns: bool = False,
+    strict_dns: bool = False,
+) -> None:
     if host in _FORBIDDEN_META_HOSTS:
         raise SSRFBlockedError(f"SSRF blocked: forbidden metadata host {host!r}")
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
+        if not resolve_dns:
+            return
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            if strict_dns:
+                raise TicketFetchError(f"DNS resolution failed for host {host!r}: {exc}") from exc
+            return
+        if not infos and strict_dns:
+            raise SSRFBlockedError(f"SSRF blocked: host {host!r} resolved to no IP addresses")
+        for _fam, _stype, _proto, _canon, sockaddr in infos:
+            raw_ip = str(sockaddr[0]).split("%", 1)[0]
+            try:
+                resolved_ip = ipaddress.ip_address(raw_ip)
+            except ValueError:
+                continue
+            _check_not_forbidden_ip(resolved_ip)
         return
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    if ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip == _AWS_METADATA_V6:
-        raise SSRFBlockedError(f"SSRF blocked: forbidden target IP {ip}")
+    _check_not_forbidden_ip(ip)
 
 
 def _validate_vfs_stream_path(raw_path: str) -> None:
@@ -147,7 +189,7 @@ def validate_ticket_url(raw_url: str, allowed_origins: Sequence[str]) -> str:
     primary_origin_str = ""
     for idx, origin in enumerate(allowed_origins):
         tup = _normalize_origin_tuple(origin)
-        _check_not_forbidden_host_or_ip(tup[1])
+        _check_not_forbidden_host_or_ip(tup[1], port=tup[2], resolve_dns=True, strict_dns=False)
         normalized_allowed.append(tup)
         if idx == 0:
             primary_origin_str = derive_origin_from_endpoint(origin)
@@ -165,7 +207,7 @@ def validate_ticket_url(raw_url: str, allowed_origins: Sequence[str]) -> str:
 
     parsed = urllib.parse.urlsplit(text)
     origin_tuple = _normalize_origin_tuple(text)
-    _check_not_forbidden_host_or_ip(origin_tuple[1])
+    _check_not_forbidden_host_or_ip(origin_tuple[1], port=origin_tuple[2], resolve_dns=True, strict_dns=False)
 
     if origin_tuple not in normalized_allowed:
         raise SSRFBlockedError(
@@ -207,22 +249,54 @@ def stream_ticket_to_temp_file(
     filename_hint: str | None = None,
     mime_type: str | None = None,
     temp_base_dir: str | None = None,
+    download_semaphore: threading.Semaphore | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> Iterator[pathlib.Path]:
     """Stream an authorized scoped-ticket audio file into an ephemeral 0700 temp dir.
 
-    Always deletes the temporary audio file and parent 0700 directory in `finally`,
-    including on HTTP errors, size cap violations, or downstream ASR exceptions.
+    - Strictly enforces origin pinning, DNS-rebinding/metadata IP checks, and no-proxy
+      (`ProxyHandler({})`) so `X-FDBase-Plugin-Token` never leaks to ambient proxies.
+    - Bounds concurrent `/tmp` downloads with a `threading.Semaphore`.
+    - Always deletes the temporary audio file and parent 0700 directory in `finally`,
+      including on HTTP errors, cancellation, size cap violations, or downstream ASR exceptions.
     """
-    validated_url = validate_ticket_url(ticket_url, allowed_origins)
+    if cancel_event is not None and cancel_event.is_set():
+        raise RequestCanceledError("request canceled before audio download")
+
+    effective_origins = tuple(allowed_origins)
+    if not effective_origins:
+        env_internal = (os.environ.get("FDBASE_INTERNAL_URL") or "").strip()
+        if env_internal:
+            effective_origins = (derive_origin_from_endpoint(env_internal),)
+
+    validated_url = validate_ticket_url(ticket_url, effective_origins)
+    _scheme, target_host, target_port = _normalize_origin_tuple(validated_url)
+    # Re-verify resolved target IPs right before dialing (DNS rebinding & metadata guard).
+    _check_not_forbidden_host_or_ip(target_host, port=target_port, resolve_dns=True, strict_dns=True)
+
     ext = _pick_safe_extension(filename_hint, mime_type)
 
-    if temp_base_dir:
-        os.makedirs(temp_base_dir, mode=0o700, exist_ok=True)
-    tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="fdbase-asr-", dir=temp_base_dir))
-    os.chmod(tmp_dir, 0o700)
-    tmp_file = tmp_dir / f"audio{ext}"
+    sem = download_semaphore if download_semaphore is not None else _DEFAULT_DOWNLOAD_SEMAPHORE
+    acquired = False
+    while not acquired:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCanceledError("request canceled while waiting for download slot")
+        if cancel_event is not None:
+            acquired = sem.acquire(timeout=0.05)
+        else:
+            acquired = sem.acquire()
 
+    tmp_dir: pathlib.Path | None = None
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RequestCanceledError("request canceled before audio download")
+
+        if temp_base_dir:
+            os.makedirs(temp_base_dir, mode=0o700, exist_ok=True)
+        tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="fdbase-asr-", dir=temp_base_dir))
+        os.chmod(tmp_dir, 0o700)
+        tmp_file = tmp_dir / f"audio{ext}"
+
         headers = {"Accept": "application/octet-stream, audio/*;q=0.9"}
         tok = (plugin_token or "").strip()
         if tok:
@@ -230,7 +304,9 @@ def stream_ticket_to_temp_file(
             headers["Authorization"] = f"Bearer {tok}"
 
         req = urllib.request.Request(validated_url, headers=headers, method="GET")
-        opener = urllib.request.build_opener(_NoRedirectHandler())
+        # ProxyHandler({}) unconditionally disables ambient HTTP_PROXY/HTTPS_PROXY
+        # so X-FDBase-Plugin-Token cannot be exfiltrated via proxy env vars.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
         try:
             resp = opener.open(req, timeout=timeout_sec)
         except SSRFBlockedError:
@@ -252,6 +328,8 @@ def stream_ticket_to_temp_file(
             try:
                 with os.fdopen(fd, "wb") as fh:
                     while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise RequestCanceledError("request canceled during audio download")
                         chunk = resp.read(_CHUNK_SIZE)
                         if not chunk:
                             break
@@ -268,4 +346,6 @@ def stream_ticket_to_temp_file(
 
         yield tmp_file
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        sem.release()

@@ -711,9 +711,10 @@ func TestWireV2ToolDispatchAndGuards(t *testing.T) {
 	plug, err := NewPlugin(Config{
 		EngineKind:          EngineKindOnlyOffice,
 		EnginePublicURL:     "https://office.example.com",
-		EngineInternalURL:   engineSrv.URL,
-		WOPICallbackBaseURL: "http://ext-office-wopi:8092",
-		AllowEdit:           false, // default read-only
+		EngineInternalURL:    engineSrv.URL,
+		WOPICallbackBaseURL:  "http://ext-office-wopi:8092",
+		FDBaseInternalURL:    "http://fdbased:8080",
+		AllowEdit:            false, // default read-only
 		WOPITokenSecret:     testWOPISecret,
 		OnlyOfficeMinVersion: "10.0.0",
 		HTTPClient:          engineSrv.Client(),
@@ -829,5 +830,87 @@ func TestWireV2ToolDispatchAndGuards(t *testing.T) {
 	}
 	if !strings.HasPrefix(out.ActionURL, "https://office.example.com/hosting/wopi/word/view?") {
 		t.Fatalf("unexpected action_url: %s", out.ActionURL)
+	}
+}
+
+func TestWOPI_VFSOriginPinningAndNoTokenLeak(t *testing.T) {
+	const masterToken = "wopi-master-plugin-token-secret"
+
+	var attackerHits atomic.Int32
+	var leaked atomic.Bool
+	attackerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attackerHits.Add(1)
+		if r.Header.Get("X-FDBase-Plugin-Token") != "" {
+			leaked.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer attackerSrv.Close()
+
+	vfsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/ext/vfs-stream/redir" {
+			http.Redirect(w, r, attackerSrv.URL+"/steal", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer vfsSrv.Close()
+
+	engineSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hosting/discovery" {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, collaboraDiscoveryXML)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer engineSrv.Close()
+
+	plug, err := NewPlugin(Config{
+		EngineKind:          EngineKindCollabora,
+		EnginePublicURL:     "https://office.example.com",
+		EngineInternalURL:   engineSrv.URL,
+		WOPICallbackBaseURL: "http://ext-office-wopi:8092",
+		FDBaseInternalURL:   vfsSrv.URL,
+		Token:               masterToken,
+		WOPITokenSecret:     testWOPISecret,
+		HTTPClient:          vfsSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer plug.Close()
+
+	// 1. CreateSession MUST reject an arbitrary external vfs_stream_url.
+	if _, err := plug.CreateSession(context.Background(), WOPISessionInput{
+		FileID:       "doc-evil",
+		Filename:     "evil.docx",
+		UserID:       "u-1",
+		Mode:         "view",
+		VFSStreamURL: attackerSrv.URL + "/api/v1/ext/vfs-stream/evil",
+	}); err == nil {
+		t.Fatalf("expected CreateSession to reject external vfs_stream_url")
+	}
+
+	// 2. Even if a session points to a redirecting endpoint on the pinned origin, WOPIHost MUST NOT follow redirect or leak token.
+	out, err := plug.CreateSession(context.Background(), WOPISessionInput{
+		FileID:       "doc-redir",
+		Filename:     "redir.docx",
+		UserID:       "u-1",
+		Mode:         "view",
+		VFSStreamURL: vfsSrv.URL + "/api/v1/ext/vfs-stream/redir",
+	})
+	if err != nil {
+		t.Fatalf("CreateSession for pinned origin failed: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/wopi/files/doc-redir/contents?access_token="+url.QueryEscape(out.AccessToken), nil)
+	rec := httptest.NewRecorder()
+	plug.WOPIHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 when pinned host redirects, got %d", rec.Code)
+	}
+	if attackerHits.Load() != 0 || leaked.Load() {
+		t.Fatalf("X-FDBase-Plugin-Token leaked or attacker contacted! hits=%d leaked=%v", attackerHits.Load(), leaked.Load())
 	}
 }

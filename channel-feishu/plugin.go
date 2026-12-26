@@ -202,6 +202,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		SocketPath:        cfg.SocketPath,
 		Token:             cfg.Token,
 		HeartbeatInterval: cfg.HeartbeatInterval,
+		Reconnect:         true,
 		Manifest:          &mv2,
 		Capabilities: []string{
 			MethodChannelOutbound,

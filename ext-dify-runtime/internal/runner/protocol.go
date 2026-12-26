@@ -14,6 +14,7 @@ type InStreamEvent string
 const (
 	InEventRequest           InStreamEvent = "request"
 	InEventBackwardsResponse InStreamEvent = "backwards_response"
+	InEventCancel            InStreamEvent = "cancel"
 )
 
 // OutEventType identifies plugin-to-host NDJSON frames read from subprocess stdout.

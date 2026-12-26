@@ -22,12 +22,78 @@ import (
 var embeddedManifest []byte
 
 const (
-	defaultGitHubSlug    = "ext-conn-github"
-	defaultGitHubBaseURL = "https://api.github.com"
-	capDataConnectorV1   = "cap.data.connector/v1"
-	githubAPIVersion     = "2022-11-28"
-	maxGitHubRespBytes   = 4 << 20
+	defaultGitHubSlug     = "ext-conn-github"
+	defaultGitHubBaseURL  = "https://api.github.com"
+	capDataConnectorV1    = "cap.data.connector/v1"
+	githubAPIVersion      = "2022-11-28"
+	maxGitHubRespBytes    = 4 << 20
+	defaultCursorLookback = 5 * time.Second
 )
+
+type githubOpaqueCursor struct {
+	NextURL string `json:"next_url"`
+	Since   string `json:"since,omitempty"`
+	Max     string `json:"max,omitempty"`
+}
+
+func encodeGitHubOpaqueCursor(c githubOpaqueCursor) string {
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return c.NextURL
+	}
+	return string(raw)
+}
+
+func decodeGitHubOpaqueCursor(raw string) (githubOpaqueCursor, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return githubOpaqueCursor{}, false
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var parsed githubOpaqueCursor
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil && strings.TrimSpace(parsed.NextURL) != "" {
+			parsed.NextURL = strings.TrimSpace(parsed.NextURL)
+			parsed.Since = strings.TrimSpace(parsed.Since)
+			parsed.Max = strings.TrimSpace(parsed.Max)
+			return parsed, true
+		}
+	}
+	return githubOpaqueCursor{NextURL: trimmed}, false
+}
+
+func applyLookbackRFC3339(raw string, lookback time.Duration) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || lookback <= 0 {
+		return s
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			rewound := t.UTC().Add(-lookback)
+			if rewound.Nanosecond() == 0 {
+				return rewound.Format(time.RFC3339)
+			}
+			return rewound.Format(time.RFC3339Nano)
+		}
+	}
+	return s
+}
+
+func isNewerTimestamp(candidate, current string) bool {
+	c := strings.TrimSpace(candidate)
+	cur := strings.TrimSpace(current)
+	if c == "" {
+		return false
+	}
+	if cur == "" {
+		return true
+	}
+	tc, errC := time.Parse(time.RFC3339Nano, c)
+	tCur, errCur := time.Parse(time.RFC3339Nano, cur)
+	if errC == nil && errCur == nil {
+		return tc.After(tCur)
+	}
+	return c > cur
+}
 
 // Config configures the GitHub Issues & Projects v2 Tier C bidirectional connector.
 type Config struct {
@@ -43,6 +109,7 @@ type Config struct {
 	AllowCustomBase   bool
 	AllowedGHEHosts   []string
 	Now               func() time.Time
+	AntiLoopTTL       time.Duration
 }
 
 // Connector implements cap.data.connector/v1 for GitHub Issues & Projects v2 over ext/wire v2.
@@ -52,6 +119,8 @@ type Connector struct {
 	client     *wireclient.Client
 	httpClient *http.Client
 	nowFn      func() time.Time
+	loopGuard  *antiLoopGuard
+	idemCache  *writebackIdemCache
 }
 
 // NewConnector builds a configured GitHub bidirectional connector sidecar.
@@ -108,6 +177,8 @@ func NewConnector(cfg Config) (*Connector, error) {
 		manifest:   &mCopy,
 		httpClient: hc,
 		nowFn:      nowFn,
+		loopGuard:  newAntiLoopGuard(cfg.AntiLoopTTL, nowFn),
+		idemCache:  newWritebackIdemCache(defaultWritebackIdemTTL, nowFn),
 	}
 
 	c.client = wireclient.New(wireclient.Config{
@@ -118,6 +189,7 @@ func NewConnector(cfg Config) (*Connector, error) {
 		SocketPath:        cfg.SocketPath,
 		Token:             cfg.Token,
 		HeartbeatInterval: cfg.HeartbeatInterval,
+		Reconnect:         true,
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			capDataConnectorV1,
@@ -241,16 +313,37 @@ func (c *Connector) handleSyncBatch(
 	}
 
 	var (
-		targetURL   string
-		prevOpaque  string
-		sinceCursor string
+		targetURL     string
+		prevNextURL   string
+		baseWatermark string
+		pinnedSince   string
+		maxUpdated    string
 	)
 	if req.Cursor != nil {
-		prevOpaque = strings.TrimSpace(req.Cursor.OpaqueToken)
-		sinceCursor = strings.TrimSpace(req.Cursor.Value)
+		if req.SyncMode != extsdk.SyncModeFullRefresh {
+			baseWatermark = strings.TrimSpace(req.Cursor.Value)
+		}
+		pageCursor, structured := decodeGitHubOpaqueCursor(req.Cursor.OpaqueToken)
+		prevNextURL = pageCursor.NextURL
+		if prevNextURL != "" {
+			if structured {
+				pinnedSince = pageCursor.Since
+			} else {
+				pinnedSince = baseWatermark
+			}
+			maxUpdated = baseWatermark
+			if isNewerTimestamp(pageCursor.Max, maxUpdated) {
+				maxUpdated = pageCursor.Max
+			}
+		} else {
+			maxUpdated = baseWatermark
+			if baseWatermark != "" {
+				pinnedSince = applyLookbackRFC3339(baseWatermark, defaultCursorLookback)
+			}
+		}
 	}
-	if prevOpaque != "" {
-		validated, vErr := validateSameOriginNextURL(prevOpaque, baseURL)
+	if prevNextURL != "" {
+		validated, vErr := validateSameOriginNextURL(prevNextURL, baseURL)
 		if vErr != nil {
 			return nil, errors.New(scrubSecrets(vErr.Error(), secrets))
 		}
@@ -261,8 +354,8 @@ func (c *Connector) handleSyncBatch(
 		q.Set("sort", "updated")
 		q.Set("direction", "asc")
 		q.Set("per_page", strconv.Itoa(batchSize))
-		if sinceCursor != "" {
-			q.Set("since", sinceCursor)
+		if pinnedSince != "" {
+			q.Set("since", pinnedSince)
 		}
 		targetURL = fmt.Sprintf("%s/repos/%s/%s/issues?%s", baseURL, url.PathEscape(owner), url.PathEscape(repo), q.Encode())
 	}
@@ -279,11 +372,10 @@ func (c *Connector) handleSyncBatch(
 	includePRs := configBool(req.Config, "include_pull_requests")
 	now := c.nowFn()
 	records := make([]extsdk.ProjectedRecord, 0, len(issues))
-	maxUpdated := sinceCursor
 
 	for _, iss := range issues {
 		if iss.PullRequest != nil && !includePRs {
-			if iss.UpdatedAt > maxUpdated {
+			if isNewerTimestamp(iss.UpdatedAt, maxUpdated) {
 				maxUpdated = iss.UpdatedAt
 			}
 			continue
@@ -293,7 +385,7 @@ func (c *Connector) handleSyncBatch(
 			continue
 		}
 		records = append(records, rec)
-		if iss.UpdatedAt > maxUpdated {
+		if isNewerTimestamp(iss.UpdatedAt, maxUpdated) {
 			maxUpdated = iss.UpdatedAt
 		}
 	}
@@ -301,16 +393,22 @@ func (c *Connector) handleSyncBatch(
 	nextLink := parseNextLinkURL(headers.Get("Link"))
 	hasMore := false
 	nextOpaque := ""
+	nextCursorValue := maxUpdated
 	if nextLink != "" {
-		if safeNext, vErr := validateSameOriginNextURL(nextLink, baseURL); vErr == nil && safeNext != prevOpaque {
+		if safeNext, vErr := validateSameOriginNextURL(nextLink, baseURL); vErr == nil && safeNext != prevNextURL {
 			hasMore = true
-			nextOpaque = safeNext
+			nextCursorValue = baseWatermark
+			nextOpaque = encodeGitHubOpaqueCursor(githubOpaqueCursor{
+				NextURL: safeNext,
+				Since:   pinnedSince,
+				Max:     maxUpdated,
+			})
 		}
 	}
 
 	nextCursor := &extsdk.SyncCursor{
 		Column:      "updated_at",
-		Value:       maxUpdated,
+		Value:       nextCursorValue,
 		OpaqueToken: nextOpaque,
 		UpdatedAt:   now,
 	}
@@ -409,16 +507,16 @@ func (c *Connector) handleIngestWebhook(
 				Ignored:    true,
 			}, nil
 		}
-		if origin := extractOriginTag(payload.Issue.Body); origin != "" {
+		deleted := strings.EqualFold(payload.Action, "deleted") || strings.EqualFold(payload.Action, "transferred")
+		if !deleted && c.isGitHubIssueEcho(*payload.Issue, owner, repo) {
 			return &extsdk.IngestWebhookResponse{
 				Verified:   true,
 				DeliveryID: deliveryID,
 				EventType:  eventType,
-				OriginTag:  origin,
 				Ignored:    true,
+				Reason:     "suppressed echo matching recent FDBase writeback (TTL)",
 			}, nil
 		}
-		deleted := strings.EqualFold(payload.Action, "deleted") || strings.EqualFold(payload.Action, "transferred")
 		rec := mapGitHubIssueToProjectedRecord(*payload.Issue, owner, repo, req.SourceTable, "", req.Config, now, deleted)
 		return &extsdk.IngestWebhookResponse{
 			Verified:   true,
@@ -436,16 +534,16 @@ func (c *Connector) handleIngestWebhook(
 				Ignored:    true,
 			}, nil
 		}
-		if origin := extractOriginTag(payload.Comment.Body); origin != "" {
+		deleted := strings.EqualFold(payload.Action, "deleted")
+		if !deleted && c.isGitHubCommentEcho(*payload.Comment, payload.Issue, owner, repo) {
 			return &extsdk.IngestWebhookResponse{
 				Verified:   true,
 				DeliveryID: deliveryID,
 				EventType:  eventType,
-				OriginTag:  origin,
 				Ignored:    true,
+				Reason:     "suppressed echo matching recent FDBase writeback (TTL)",
 			}, nil
 		}
-		deleted := strings.EqualFold(payload.Action, "deleted")
 		rec := mapGitHubCommentToProjectedRecord(*payload.Comment, payload.Issue, owner, repo, req.SourceTable, req.Config, now, deleted)
 		return &extsdk.IngestWebhookResponse{
 			Verified:   true,
@@ -464,6 +562,73 @@ func (c *Connector) handleIngestWebhook(
 	}
 }
 
+func (c *Connector) recordGitHubIssueWriteback(iss githubIssue, owner, repo string) {
+	if c.loopGuard == nil {
+		return
+	}
+	h := computeGitHubIssueLoopHash(iss)
+	if pk := githubImmutablePK(iss.NodeID, iss.ID); pk != "" {
+		c.loopGuard.Record("issue:"+pk, h)
+	}
+	if owner != "" && repo != "" && iss.Number > 0 {
+		c.loopGuard.Record(fmt.Sprintf("issue_num:%s/%s#%d", strings.ToLower(owner), strings.ToLower(repo), iss.Number), h)
+	}
+}
+
+func (c *Connector) isGitHubIssueEcho(iss githubIssue, owner, repo string) bool {
+	if c.loopGuard == nil {
+		return false
+	}
+	h := computeGitHubIssueLoopHash(iss)
+	if pk := githubImmutablePK(iss.NodeID, iss.ID); pk != "" && c.loopGuard.IsSuppressed("issue:"+pk, h) {
+		return true
+	}
+	if owner != "" && repo != "" && iss.Number > 0 {
+		if c.loopGuard.IsSuppressed(fmt.Sprintf("issue_num:%s/%s#%d", strings.ToLower(owner), strings.ToLower(repo), iss.Number), h) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Connector) recordGitHubCommentWriteback(comm githubComment, owner, repo string, issueNumber int) {
+	if c.loopGuard == nil {
+		return
+	}
+	h := computeGitHubCommentLoopHash(comm.Body)
+	if pk := githubImmutablePK(comm.NodeID, comm.ID); pk != "" {
+		c.loopGuard.Record("comment:"+pk, h)
+	}
+	if owner != "" && repo != "" && issueNumber > 0 {
+		c.loopGuard.Record(fmt.Sprintf("comment_issue:%s/%s#%d", strings.ToLower(owner), strings.ToLower(repo), issueNumber), h)
+	}
+}
+
+func (c *Connector) isGitHubCommentEcho(comm githubComment, issue *githubIssue, owner, repo string) bool {
+	if c.loopGuard == nil {
+		return false
+	}
+	h := computeGitHubCommentLoopHash(comm.Body)
+	if pk := githubImmutablePK(comm.NodeID, comm.ID); pk != "" && c.loopGuard.IsSuppressed("comment:"+pk, h) {
+		return true
+	}
+	if issue != nil && owner != "" && repo != "" && issue.Number > 0 {
+		if c.loopGuard.IsSuppressed(fmt.Sprintf("comment_issue:%s/%s#%d", strings.ToLower(owner), strings.ToLower(repo), issue.Number), h) {
+			return true
+		}
+	}
+	return false
+}
+
+func writebackIdempotencyKey(req extsdk.WritebackRequest) string {
+	if req.Payload != nil {
+		if k, ok := req.Payload["idempotency_key"].(string); ok && strings.TrimSpace(k) != "" {
+			return strings.TrimSpace(k)
+		}
+	}
+	return strings.TrimSpace(req.RequestID)
+}
+
 func (c *Connector) handleWriteback(
 	ctx context.Context,
 	_ extsdk.Principal,
@@ -475,13 +640,33 @@ func (c *Connector) handleWriteback(
 		extsdk.ClearSecrets(secrets)
 	}()
 
+	reqID := strings.TrimSpace(req.RequestID)
+	approvalID := strings.TrimSpace(req.ApprovalID)
+	if reqID == "" || approvalID == "" {
+		return &extsdk.WritebackResponse{
+			RequestID:   reqID,
+			Status:      extsdk.WritebackStatusFailed,
+			ErrorCode:   "APPROVAL_REQUIRED",
+			Message:     "writeback rejected: non-empty approval_id and request_id are mandatory (HITL approval required)",
+			Retryable:   false,
+			CompletedAt: c.nowFn(),
+		}, nil
+	}
+
+	idemKey := writebackIdempotencyKey(req)
+	if prev, ok := c.idemCache.Get(idemKey); ok {
+		cp := prev
+		cp.RequestID = reqID
+		return &cp, nil
+	}
+
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	token := strings.TrimSpace(secrets["github_token"])
 	if token == "" {
 		return &extsdk.WritebackResponse{
-			RequestID: req.RequestID,
+			RequestID: reqID,
 			Status:    extsdk.WritebackStatusFailed,
 			ErrorCode: "MISSING_CREDENTIAL",
 			Message:   "github_token secret is required",
@@ -491,7 +676,7 @@ func (c *Connector) handleWriteback(
 	baseURL, err := c.resolveBaseURL(req.Payload)
 	if err != nil {
 		return &extsdk.WritebackResponse{
-			RequestID: req.RequestID,
+			RequestID: reqID,
 			Status:    extsdk.WritebackStatusFailed,
 			ErrorCode: "INVALID_BASE_URL",
 			Message:   scrubSecrets(err.Error(), secrets),
@@ -501,27 +686,32 @@ func (c *Connector) handleWriteback(
 
 	originTag := strings.TrimSpace(req.OriginTag)
 	if originTag == "" {
-		originTag = "fdb:" + req.RequestID
+		originTag = "fdb:" + reqID
 	}
 
+	var resp *extsdk.WritebackResponse
 	switch req.Operation {
 	case "create_issue":
-		return c.wbCreateIssue(ctx, baseURL, token, originTag, req, secrets)
+		resp, err = c.wbCreateIssue(ctx, baseURL, token, originTag, req, secrets)
 	case "update_issue":
-		return c.wbUpdateIssue(ctx, baseURL, token, originTag, req, secrets)
+		resp, err = c.wbUpdateIssue(ctx, baseURL, token, originTag, req, secrets)
 	case "add_comment":
-		return c.wbAddComment(ctx, baseURL, token, originTag, req, secrets)
+		resp, err = c.wbAddComment(ctx, baseURL, token, originTag, req, secrets)
 	case "set_project_field":
-		return c.wbSetProjectField(ctx, baseURL, token, originTag, req, secrets)
+		resp, err = c.wbSetProjectField(ctx, baseURL, token, originTag, req, secrets)
 	default:
 		return &extsdk.WritebackResponse{
-			RequestID: req.RequestID,
+			RequestID: reqID,
 			Status:    extsdk.WritebackStatusFailed,
 			ErrorCode: "UNSUPPORTED_OPERATION",
 			Message:   fmt.Sprintf("unsupported github writeback operation %q", req.Operation),
 			Retryable: false,
 		}, nil
 	}
+	if err == nil && resp != nil && resp.Status == extsdk.WritebackStatusSucceeded {
+		c.idemCache.Put(idemKey, *resp)
+	}
+	return resp, err
 }
 
 func (c *Connector) wbCreateIssue(
@@ -539,7 +729,7 @@ func (c *Connector) wbCreateIssue(
 		return failWriteback(req.RequestID, "INVALID_PAYLOAD", "create_issue requires title", false, secrets), nil
 	}
 
-	bodyText := appendOriginTag(configString(req.Payload, "body", "description_md"), originTag)
+	bodyText := configString(req.Payload, "body", "description_md")
 	labels := payloadStringSlice(req.Payload, "labels")
 	if statusCat := configString(req.Payload, "status_category"); statusCat != "" {
 		_, _, labels = canonicalStatusToGitHub(statusCat, labels)
@@ -573,6 +763,7 @@ func (c *Connector) wbCreateIssue(
 	}
 
 	now := c.nowFn()
+	c.recordGitHubIssueWriteback(created, owner, repo)
 	rec := mapGitHubIssueToProjectedRecord(created, owner, repo, defaultGitHubTable, headers.Get("ETag"), req.Payload, now, false)
 	return &extsdk.WritebackResponse{
 		RequestID:   req.RequestID,
@@ -636,9 +827,9 @@ func (c *Connector) wbUpdateIssue(
 		patch["title"] = title
 	}
 	if _, hasBody := req.Payload["body"]; hasBody {
-		patch["body"] = appendOriginTag(configString(req.Payload, "body"), originTag)
+		patch["body"] = configString(req.Payload, "body")
 	} else if _, hasDesc := req.Payload["description_md"]; hasDesc {
-		patch["body"] = appendOriginTag(configString(req.Payload, "description_md"), originTag)
+		patch["body"] = configString(req.Payload, "description_md")
 	}
 
 	labels := payloadStringSlice(req.Payload, "labels")
@@ -681,7 +872,8 @@ func (c *Connector) wbUpdateIssue(
 	}
 
 	extraHeaders := map[string]string{}
-	if et := strings.TrimSpace(req.IfMatchETag); et != "" {
+	// Only forward If-Match if caller supplied a real upstream ETag; never send synthetic W/"github:..." headers to GitHub.
+	if et := strings.TrimSpace(req.IfMatchETag); et != "" && !isSyntheticGitHubETag(et) {
 		extraHeaders["If-Match"] = et
 	}
 
@@ -698,6 +890,7 @@ func (c *Connector) wbUpdateIssue(
 	}
 
 	now := c.nowFn()
+	c.recordGitHubIssueWriteback(updated, owner, repo)
 	rec := mapGitHubIssueToProjectedRecord(updated, owner, repo, defaultGitHubTable, headers.Get("ETag"), req.Payload, now, false)
 	return &extsdk.WritebackResponse{
 		RequestID:   req.RequestID,
@@ -735,7 +928,7 @@ func (c *Connector) wbAddComment(
 		return failWriteback(req.RequestID, "INVALID_PAYLOAD", "add_comment requires non-empty body", false, secrets), nil
 	}
 
-	commentBody := appendOriginTag(rawBody, originTag)
+	commentBody := rawBody
 	targetURL := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments", baseURL, url.PathEscape(owner), url.PathEscape(repo), issueNumber)
 	var created githubComment
 	headers, statusCode, err := c.doGitHubJSON(ctx, http.MethodPost, targetURL, token, nil, map[string]any{"body": commentBody}, &created, secrets)
@@ -747,6 +940,10 @@ func (c *Connector) wbAddComment(
 	}
 
 	now := c.nowFn()
+	if strings.TrimSpace(created.Body) == "" {
+		created.Body = commentBody
+	}
+	c.recordGitHubCommentWriteback(created, owner, repo, issueNumber)
 	commentPK := githubImmutablePK(created.NodeID, created.ID)
 	newETag := strings.TrimSpace(headers.Get("ETag"))
 	if newETag == "" {

@@ -664,7 +664,10 @@ func TestWireDispatch_VFSStreaming_AndConcurrentRace(t *testing.T) {
 	}))
 	defer vfsServer.Close()
 
-	plug, err := NewPlugin(Config{Token: "secret-tok-123"})
+	plug, err := NewPlugin(Config{
+		Token:             "secret-tok-123",
+		FDBaseInternalURL: vfsServer.URL,
+	})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
 	}
@@ -875,5 +878,63 @@ func verifyAllPackageRelationships(t *testing.T, arch *SafeZipArchive) {
 					name, item.ID, item.Target, resolved)
 			}
 		}
+	}
+}
+
+func TestOfficeTools_VFSOriginPinningAndNoTokenLeak(t *testing.T) {
+	const masterToken = "office-tools-master-token-secret"
+
+	var attackerHits int
+	var leaked bool
+	var mu sync.Mutex
+	attackerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		attackerHits++
+		if r.Header.Get("X-FDBase-Plugin-Token") != "" {
+			leaked = true
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer attackerSrv.Close()
+
+	vfsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, attackerSrv.URL+"/steal", http.StatusFound)
+	}))
+	defer vfsSrv.Close()
+
+	plug, err := NewPlugin(Config{
+		Token:             masterToken,
+		FDBaseInternalURL: vfsSrv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer plug.Close()
+
+	// 1. External vfs_stream_url rejected before dialing.
+	extArgs, _ := json.Marshal(map[string]any{
+		"filename":       "secret.docx",
+		"vfs_stream_url": attackerSrv.URL + "/api/v1/ext/vfs-stream/tkt",
+	})
+	res1 := invokeWireTool(t, plug, context.Background(), ToolInspectTemplate, extArgs)
+	if !res1.IsError {
+		t.Fatalf("expected external vfs_stream_url to fail")
+	}
+
+	// 2. Cross-origin redirect from pinned host blocked without sending token to attacker.
+	redirArgs, _ := json.Marshal(map[string]any{
+		"filename":       "secret.docx",
+		"vfs_stream_url": vfsSrv.URL + "/api/v1/ext/vfs-stream/redir",
+	})
+	res2 := invokeWireTool(t, plug, context.Background(), ToolInspectTemplate, redirArgs)
+	if !res2.IsError {
+		t.Fatalf("expected redirecting vfs_stream_url to fail")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if attackerHits != 0 || leaked {
+		t.Fatalf("X-FDBase-Plugin-Token leaked or attacker contacted! hits=%d leaked=%v", attackerHits, leaked)
 	}
 }

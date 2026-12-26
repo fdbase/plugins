@@ -4,9 +4,12 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -477,4 +480,284 @@ for line in sys.stdin:
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("expected subprocess to be terminated (not zombie Alive()==true) after stdout protocol error")
+}
+
+func TestStrictMaxWarmPluginsConcurrencyCeiling(t *testing.T) {
+	py := requirePython3(t)
+	sleepyScript := `import json, sys, threading, time
+write_lock = threading.Lock()
+def emit(obj):
+    with write_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+emit({"session_id": "", "event": "heartbeat", "data": {}})
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("event") == "request":
+        sid = msg.get("session_id", "")
+        def run(s):
+            time.sleep(0.06)
+            emit({"session_id": s, "event": "session", "data": {"type": "stream", "data": {"type": "text", "message": {"text": "ok"}}}})
+            emit({"session_id": s, "event": "session", "data": {"type": "end", "data": {}}})
+        threading.Thread(target=run, args=(sid,), daemon=True).start()
+`
+
+	const maxWarm = 2
+	const numPlugins = 6
+	pool := NewPool(PoolConfig{
+		MaxWarmPlugins: maxWarm,
+		MaxConcurrency: 12,
+		IdleTTL:        5 * time.Second,
+	})
+	defer pool.Close()
+
+	pluginIDs := make([]string, numPlugins)
+	for i := 0; i < numPlugins; i++ {
+		id := fmt.Sprintf("org/plug-%d", i)
+		pluginIDs[i] = id
+		dir := writeTestPlugin(t, sleepyScript)
+		if err := pool.RegisterPlugin(PluginRuntimeSpec{
+			PluginID:     id,
+			WorkDir:      dir,
+			PythonBinary: py,
+			ScriptArgs:   []string{"main.py"},
+		}); err != nil {
+			t.Fatalf("register %s: %v", id, err)
+		}
+	}
+
+	stopMon := make(chan struct{})
+	var maxObservedWarm atomic.Int32
+	var monWG sync.WaitGroup
+	monWG.Add(1)
+	go func() {
+		defer monWG.Done()
+		for {
+			select {
+			case <-stopMon:
+				return
+			default:
+				w := int32(pool.Stats().WarmProcesses)
+				for {
+					prev := maxObservedWarm.Load()
+					if w <= prev || maxObservedWarm.CompareAndSwap(prev, w) {
+						break
+					}
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, numPlugins*2)
+	for round := 0; round < 2; round++ {
+		for _, id := range pluginIDs {
+			wg.Add(1)
+			go func(pid string) {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				if _, err := pool.Invoke(ctx, pid, InvocationRequest{Tool: "echo"}); err != nil {
+					errCh <- fmt.Errorf("invoke %s: %w", pid, err)
+				}
+			}(id)
+		}
+	}
+	wg.Wait()
+	close(stopMon)
+	monWG.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	if got := maxObservedWarm.Load(); got > maxWarm {
+		t.Fatalf("MaxWarmPlugins ceiling breached under concurrent load: observed=%d limit=%d", got, maxWarm)
+	}
+	if finalWarm := pool.Stats().WarmProcesses; finalWarm > maxWarm {
+		t.Fatalf("final warm processes %d exceeds MaxWarmPlugins=%d", finalWarm, maxWarm)
+	}
+}
+
+func TestProxyConfigValidationFailClosedAndNoProxyHardening(t *testing.T) {
+	badCases := []struct {
+		name string
+		cfg  ProxyConfig
+	}{
+		{"require_empty", ProxyConfig{RequireProxy: true}},
+		{"require_missing_https", ProxyConfig{HTTPProxy: "http://127.0.0.1:3128", RequireProxy: true}},
+		{"bad_scheme", ProxyConfig{HTTPProxy: "ftp://127.0.0.1:3128"}},
+		{"missing_host", ProxyConfig{HTTPProxy: "http://"}},
+		{"newline_injection", ProxyConfig{HTTPProxy: "http://127.0.0.1:3128\r\nX-Bad: 1"}},
+		{"wildcard_noproxy", ProxyConfig{HTTPProxy: "http://127.0.0.1:3128", HTTPSProxy: "http://127.0.0.1:3128", NoProxy: "*"}},
+		{"imds_noproxy", ProxyConfig{HTTPProxy: "http://127.0.0.1:3128", HTTPSProxy: "http://127.0.0.1:3128", NoProxy: "localhost,169.254.169.254"}},
+		{"gcp_meta_noproxy", ProxyConfig{HTTPProxy: "http://127.0.0.1:3128", HTTPSProxy: "http://127.0.0.1:3128", NoProxy: "metadata.google.internal"}},
+	}
+	for _, tc := range badCases {
+		if err := ValidateProxyConfig(tc.cfg); !errors.Is(err, ErrInvalidProxyConfig) {
+			t.Fatalf("%s: expected ErrInvalidProxyConfig, got %v", tc.name, err)
+		}
+	}
+
+	good := ProxyConfig{
+		HTTPProxy:    "http://127.0.0.1:3128",
+		HTTPSProxy:   "http://127.0.0.1:3128",
+		NoProxy:      "localhost,127.0.0.1",
+		RequireProxy: true,
+	}
+	if err := ValidateProxyConfig(good); err != nil {
+		t.Fatalf("expected valid proxy config, got %v", err)
+	}
+
+	// BuildSubprocessEnv must strip wildcard/metadata NO_PROXY entries defensively.
+	env := BuildSubprocessEnv(ProxyConfig{
+		HTTPProxy:  "http://127.0.0.1:3128",
+		HTTPSProxy: "http://127.0.0.1:3128",
+		NoProxy:    "*,169.254.169.254,localhost",
+	}, nil)
+	joined := strings.Join(env, "\n")
+	if strings.Contains(joined, "169.254.169.254") || strings.Contains(joined, "NO_PROXY=*") {
+		t.Fatalf("unsafe NO_PROXY leaked into env:\n%s", joined)
+	}
+	if !strings.Contains(joined, "NO_PROXY=localhost") {
+		t.Fatalf("expected safe NO_PROXY=localhost preserved, got:\n%s", joined)
+	}
+}
+
+func TestOutEventLogSecretScrubbingAndStderrRingBuffer(t *testing.T) {
+	py := requirePython3(t)
+	script := `import json, sys
+sys.stderr.write("OLD_PREFIX_" + ("X" * 12000) + "\nFINAL_TRACEBACK_MARKER_999\n")
+sys.stderr.flush()
+sys.stdout.write(json.dumps({"session_id": "", "event": "heartbeat", "data": {}}) + "\n")
+sys.stdout.write(json.dumps({
+    "session_id": "",
+    "event": "log",
+    "data": {
+        "level": "info",
+        "message": "auth Authorization: Bearer superSecretBearerToken999 key=sk-proj-secret1234567890 api_key=mytopsecret99 url=https://alice:hunter2pw@example.com/api?token=qtok888"
+    }
+}) + "\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("event") == "request":
+        sid = msg.get("session_id", "")
+        sys.stdout.write(json.dumps({"session_id": sid, "event": "session", "data": {"type": "end", "data": {}}}) + "\n")
+        sys.stdout.flush()
+`
+	dir := writeTestPlugin(t, script)
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	logger := slog.New(slog.NewJSONHandler(&lockedWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	proc, err := StartProcess(context.Background(), PluginRuntimeSpec{
+		PluginID:     "test/scrub",
+		WorkDir:      dir,
+		PythonBinary: py,
+		ScriptArgs:   []string{"main.py"},
+		Logger:       logger,
+	})
+	if err != nil {
+		t.Fatalf("StartProcess: %v", err)
+	}
+	defer proc.Close()
+
+	if _, err := proc.Invoke(context.Background(), InvocationRequest{SessionID: "s1", Tool: "noop"}); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+
+	// Verify log output scrubbed all secrets.
+	deadline := time.Now().Add(2 * time.Second)
+	var logged string
+	for time.Now().Before(deadline) {
+		logMu.Lock()
+		logged = logBuf.String()
+		logMu.Unlock()
+		if strings.Contains(logged, "dify plugin log") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	for _, secret := range []string{"superSecretBearerToken999", "sk-proj-secret1234567890", "mytopsecret99", "hunter2pw", "qtok888"} {
+		if strings.Contains(logged, secret) {
+			t.Fatalf("secret %q leaked into OutEventLog output: %s", secret, logged)
+		}
+	}
+	if !strings.Contains(logged, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] marker in scrubbed log output, got: %s", logged)
+	}
+
+	// Verify stderr ring buffer retained the most recent tail and bounded size.
+	tail := ""
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tail = proc.StderrTail()
+		if strings.Contains(tail, "FINAL_TRACEBACK_MARKER_999") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !strings.Contains(tail, "FINAL_TRACEBACK_MARKER_999") {
+		t.Fatalf("expected stderr ring buffer to keep tail marker, got len=%d", len(tail))
+	}
+	if strings.Contains(tail, "OLD_PREFIX_") {
+		t.Fatalf("expected oldest stderr prefix to be evicted by ring buffer")
+	}
+	if len(tail) > maxStderrCaptureBytes {
+		t.Fatalf("stderr tail length %d exceeds cap %d", len(tail), maxStderrCaptureBytes)
+	}
+}
+
+func TestProcessInvokeCancelTerminatesUncooperativeSubprocess(t *testing.T) {
+	py := requirePython3(t)
+	hangScript := `import json, sys, threading, time
+sys.stdout.write(json.dumps({"session_id": "", "event": "heartbeat", "data": {}}) + "\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    if msg.get("event") == "request":
+        threading.Thread(target=lambda: time.sleep(30), daemon=True).start()
+`
+	dir := writeTestPlugin(t, hangScript)
+	proc, err := StartProcess(context.Background(), PluginRuntimeSpec{
+		PluginID:     "test/hang",
+		WorkDir:      dir,
+		PythonBinary: py,
+		ScriptArgs:   []string{"main.py"},
+		CancelGrace:  50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("StartProcess: %v", err)
+	}
+	defer proc.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	_, err = proc.Invoke(ctx, InvocationRequest{SessionID: "sess-hang", Tool: "hang"})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+	if proc.Alive() {
+		t.Fatalf("expected uncooperative subprocess to be terminated on cancel/timeout so Python threads are not orphaned")
+	}
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  *bytes.Buffer
+}
+
+func (lw *lockedWriter) Write(p []byte) (int, error) {
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	return lw.w.Write(p)
 }

@@ -21,6 +21,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/netsecutil"
 )
 
 //go:embed fdbase-extension.json
@@ -52,6 +53,10 @@ type Config struct {
 	Token             string
 	GraphBaseURL      string
 	AuthBaseURL       string
+	FDBaseInternalURL string
+	VFSUploadURL      string
+	VFSHTTPClient     *http.Client
+	MaxMediaSizeBytes int64
 	HeartbeatInterval time.Duration
 	HTTPClient        *http.Client
 	AllowCustomBase   bool // test seam for httptest loopback servers
@@ -64,6 +69,7 @@ type Connector struct {
 	manifest   *extsdk.ManifestV2
 	client     *wireclient.Client
 	httpClient *http.Client
+	vfsClient  *netsecutil.VFSStreamClient
 
 	tokenMu    sync.Mutex
 	tokenCache map[string]cachedM365Token
@@ -117,10 +123,20 @@ func NewConnector(cfg Config) (*Connector, error) {
 		mCopy.Runtime.Transport = extsdk.TransportReverseWS
 	}
 
+	vfsOrigin := strings.TrimSpace(cfg.FDBaseInternalURL)
+	if vfsOrigin == "" && strings.TrimSpace(cfg.VFSUploadURL) != "" {
+		vfsOrigin = netsecutil.DeriveOriginFromEndpoint(cfg.VFSUploadURL)
+	}
+	if vfsOrigin == "" && strings.TrimSpace(cfg.Endpoint) != "" {
+		vfsOrigin = netsecutil.DeriveOriginFromEndpoint(cfg.Endpoint)
+	}
+	vfsClient := netsecutil.NewVFSStreamClient(vfsOrigin, cfg.Token, 0, cfg.VFSHTTPClient)
+
 	c := &Connector{
 		cfg:        cfg,
 		manifest:   &mCopy,
 		httpClient: hc,
+		vfsClient:  vfsClient,
 	}
 
 	c.client = wireclient.New(wireclient.Config{
@@ -131,6 +147,7 @@ func NewConnector(cfg Config) (*Connector, error) {
 		SocketPath:        cfg.SocketPath,
 		Token:             cfg.Token,
 		HeartbeatInterval: cfg.HeartbeatInterval,
+		Reconnect:         true,
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			extsdk.CapabilityKBConnector,
@@ -733,7 +750,8 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 				mimeType = strings.TrimSpace(it.File.MimeType)
 			}
 
-			// Zero-Base64 AttachmentRef streaming pointer over Microsoft Graph /content endpoint.
+			// Download authenticated attachment with M365 Bearer token and upload via HostVFSMediaSink / CAS
+			// whenever FDBaseInternalURL / VFSUploadURL is configured, avoiding unauthenticated Bearer-only StreamURLs.
 			rawStreamURL := fmt.Sprintf("%s/v1.0/drives/%s/items/%s/content", graphURL, url.PathEscape(itemDriveID), url.PathEscape(it.ID))
 			var attachments []extsdk.ConnectorAttachmentRef
 			if cleanStreamURL, ok := sanitizeAttachmentURL(rawStreamURL, graphURL, c.cfg.AllowCustomBase, c.manifest.Permissions.EgressDomains); ok {
@@ -741,12 +759,43 @@ func (c *Connector) syncDelta(ctx context.Context, in extsdk.ConnectorSyncDeltaI
 				if sizeBytes < 0 {
 					sizeBytes = 0
 				}
-				attachments = append(attachments, extsdk.ConnectorAttachmentRef{
-					StreamURL: cleanStreamURL,
-					Filename:  sanitizeAttachmentFilename(it.Name),
-					MimeType:  mimeType,
-					SizeBytes: sizeBytes,
-				})
+				fname := sanitizeAttachmentFilename(it.Name)
+				if c.vfsClient != nil && c.vfsClient.PinnedOrigin() != "" {
+					if ref, tErr := netsecutil.TransferAuthenticatedAttachment(
+						fetchCtx,
+						c.httpClient,
+						c.vfsClient,
+						rawStreamURL,
+						"Bearer "+token,
+						nil,
+						netsecutil.AttachmentUploadMeta{
+							SpaceSlug: in.SpaceSlug,
+							FileToken: it.ID,
+							Filename:  fname,
+							MimeType:  mimeType,
+							ETag:      strings.TrimSpace(it.ETag),
+							UploadURL: c.cfg.VFSUploadURL,
+						},
+						c.cfg.MaxMediaSizeBytes,
+						secretVals...,
+					); tErr == nil {
+						attachments = append(attachments, *ref)
+					} else {
+						attachments = append(attachments, extsdk.ConnectorAttachmentRef{
+							StreamURL: cleanStreamURL,
+							Filename:  fname,
+							MimeType:  mimeType,
+							SizeBytes: sizeBytes,
+						})
+					}
+				} else {
+					attachments = append(attachments, extsdk.ConnectorAttachmentRef{
+						StreamURL: cleanStreamURL,
+						Filename:  fname,
+						MimeType:  mimeType,
+						SizeBytes: sizeBytes,
+					})
+				}
 			}
 
 			contentMD := ""
@@ -961,7 +1010,7 @@ func (c *Connector) resolveACL(in extsdk.ConnectorResolveACLInput) *extsdk.Conne
 			}
 			mappings = append(mappings, extsdk.ExternalACLSubjectMapping{
 				ExternalPrincipal: p,
-				SubjectType:       "org",
+				SubjectType:       "department",
 				Provider:          "m365",
 				TenantKey:         tenantID,
 				ExternalID:        orgID,

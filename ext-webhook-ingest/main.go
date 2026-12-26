@@ -93,7 +93,7 @@ func main() {
 		maxAudioBytes       = flag.Int64("max-audio-bytes", envInt64OrDefault("FDBASE_WEBHOOK_MAX_AUDIO_BYTES", defaultMaxAudioBytes), "maximum audio webhook payload size in bytes (hard cap 256 MiB)")
 		dedupCacheSize      = flag.Int("dedup-cache-size", envIntOrDefault("FDBASE_WEBHOOK_DEDUP_CACHE_SIZE", defaultDedupCacheSize), "bounded FIFO idempotency deduplication cache capacity")
 		deviceCardsDir      = flag.String("device-cards-dir", os.Getenv("FDBASE_DEVICE_CARDS_DIR"), "optional external directory containing additional Tier 1 JSON device cards")
-		trustedCardPubKeys  = flag.String("device-card-trusted-pubkeys", os.Getenv("FDBASE_DEVICE_CARD_TRUSTED_PUBKEYS"), "comma-separated hex/base64 Ed25519 public keys trusted for Tier 1 device cards")
+		trustedCardPubKeys  = flag.String("device-card-trusted-pubkeys", firstNonEmptyStr(os.Getenv("FDBASE_DEVICE_CARD_TRUSTED_PUBKEYS"), os.Getenv("FDBASE_OFFICIAL_DEVICE_CARD_PUBKEYS"), os.Getenv("FDBASE_OFFICIAL_ROOT_PUBKEYS")), "comma-separated hex/base64 Ed25519 public keys trusted for Tier 1 device cards")
 	)
 	flag.Parse()
 

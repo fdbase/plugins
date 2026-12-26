@@ -14,6 +14,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/netsecutil"
 )
 
 //go:embed fdbase-extension.json
@@ -49,6 +50,7 @@ type Config struct {
 	Transport         string // "reverse_ws" | "unix_socket" | "streamable_http"
 	Endpoint          string
 	SocketPath        string
+	FDBaseInternalURL string
 	Token             string
 	HeartbeatInterval time.Duration
 	ZipLimits         ZipLimits
@@ -65,6 +67,7 @@ type Plugin struct {
 	manifest   *extsdk.ManifestV2
 	client     *wireclient.Client
 	httpClient *http.Client
+	vfsClient  *netsecutil.VFSStreamClient
 	limits     ZipLimits
 	typstOpts  TypstExecOptions
 }
@@ -92,6 +95,10 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		cfg.HeartbeatInterval = 15 * time.Second
 	}
 
+	if strings.TrimSpace(cfg.FDBaseInternalURL) == "" && strings.TrimSpace(cfg.Endpoint) != "" {
+		cfg.FDBaseInternalURL = netsecutil.DeriveOriginFromEndpoint(cfg.Endpoint)
+	}
+	vfsClient := netsecutil.NewVFSStreamClient(cfg.FDBaseInternalURL, cfg.Token, defaultVFSHTTPTimeout, cfg.HTTPClient)
 	hc := cfg.HTTPClient
 	if hc == nil {
 		hc = newVFSHTTPClient()
@@ -116,6 +123,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		cfg:        cfg,
 		manifest:   &mCopy,
 		httpClient: hc,
+		vfsClient:  vfsClient,
 		limits:     cfg.ZipLimits.normalized(),
 		typstOpts: TypstExecOptions{
 			TypstBin:    cfg.TypstBin,
@@ -133,6 +141,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		SocketPath:        cfg.SocketPath,
 		Token:             cfg.Token,
 		HeartbeatInterval: cfg.HeartbeatInterval,
+		Reconnect:         true,
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			"cap.office.tools/v1",
@@ -542,6 +551,9 @@ func (p *Plugin) Run(ctx context.Context) error {
 
 // Close releases idle HTTP connections.
 func (p *Plugin) Close() {
+	if p.vfsClient != nil {
+		p.vfsClient.CloseIdleConnections()
+	}
 	if p.httpClient != nil {
 		p.httpClient.CloseIdleConnections()
 	}
@@ -1491,7 +1503,14 @@ func (p *Plugin) resolveToken(override string) string {
 
 func (p *Plugin) loadInputBytes(ctx context.Context, contentBase64, vfsStreamURL, token string) ([]byte, error) {
 	if strings.TrimSpace(vfsStreamURL) != "" {
-		return fetchVFSStream(ctx, p.httpClient, vfsStreamURL, token, p.limits.MaxArchiveBytes)
+		data, err := p.vfsClient.GetBytes(ctx, vfsStreamURL, token, p.limits.MaxArchiveBytes)
+		if err != nil {
+			if strings.Contains(err.Error(), "exceeds max") {
+				return nil, fmt.Errorf("%w: %v", ErrZipBomb, err)
+			}
+			return nil, err
+		}
+		return data, nil
 	}
 	b64 := strings.TrimSpace(contentBase64)
 	if b64 == "" {
@@ -1531,7 +1550,11 @@ func (p *Plugin) deliverOutput(
 	}
 
 	if strings.TrimSpace(vfsOutputURL) != "" {
-		if err := putVFSStream(ctx, p.httpClient, vfsOutputURL, token, mimeType, expectedSHA256, outBytes); err != nil {
+		extraHdrs := map[string]string{}
+		if exp := strings.TrimSpace(expectedSHA256); exp != "" {
+			extraHdrs["X-Expected-SHA256"] = exp
+		}
+		if err := p.vfsClient.PutBytes(ctx, vfsOutputURL, token, mimeType, outBytes, extraHdrs); err != nil {
 			return nil, err
 		}
 		resp["uploaded"] = true

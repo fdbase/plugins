@@ -31,7 +31,39 @@ const (
 	tokenRefreshSkew            = 60 * time.Second
 	defaultPageSize             = 50
 	maxPageSize                 = 200
+	defaultCursorLookbackMs     = int64(5000)
 )
+
+type feishuProjectOpaqueCursor struct {
+	PageNum int   `json:"page"`
+	SinceMS int64 `json:"since_ms,omitempty"`
+	MaxMS   int64 `json:"max_ms,omitempty"`
+}
+
+func encodeFeishuOpaqueCursor(c feishuProjectOpaqueCursor) string {
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return "page:" + strconv.Itoa(c.PageNum)
+	}
+	return string(raw)
+}
+
+func decodeFeishuOpaqueCursor(raw string) (feishuProjectOpaqueCursor, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return feishuProjectOpaqueCursor{}, false
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var parsed feishuProjectOpaqueCursor
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil && parsed.PageNum > 0 {
+			return parsed, true
+		}
+	}
+	if n, err := strconv.Atoi(strings.TrimPrefix(trimmed, "page:")); err == nil && n > 0 {
+		return feishuProjectOpaqueCursor{PageNum: n}, false
+	}
+	return feishuProjectOpaqueCursor{}, false
+}
 
 type cachedPluginToken struct {
 	token   string
@@ -54,6 +86,7 @@ type Config struct {
 	HTTPClient        *http.Client
 	AllowCustomBase   bool // unit-test seam for httptest loopback servers only
 	NowFunc           func() time.Time
+	AntiLoopTTL       time.Duration
 }
 
 // Connector implements cap.data.connector/v1 for Feishu Project (Meego) over ext/wire v2.
@@ -65,6 +98,9 @@ type Connector struct {
 
 	tokenMu    sync.Mutex
 	tokenCache map[string]cachedPluginToken
+
+	loopGuard *antiLoopGuard
+	idemCache *writebackIdemCache
 }
 
 // NewConnector builds a configured Feishu Project bidirectional data connector sidecar.
@@ -118,6 +154,8 @@ func NewConnector(cfg Config) (*Connector, error) {
 		httpClient: hc,
 		tokenCache: make(map[string]cachedPluginToken),
 	}
+	c.loopGuard = newAntiLoopGuard(cfg.AntiLoopTTL, c.now)
+	c.idemCache = newWritebackIdemCache(defaultWritebackIdemTTL, c.now)
 
 	c.client = wireclient.New(wireclient.Config{
 		Slug:              cfg.Slug,
@@ -127,6 +165,7 @@ func NewConnector(cfg Config) (*Connector, error) {
 		SocketPath:        cfg.SocketPath,
 		Token:             cfg.Token,
 		HeartbeatInterval: cfg.HeartbeatInterval,
+		Reconnect:         true,
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			capDataConnectorV1,
@@ -407,9 +446,39 @@ func (c *Connector) handleSyncBatch(
 		pageSize = maxPageSize
 	}
 	pageNum := 1
-	if req.Cursor != nil && strings.TrimSpace(req.Cursor.OpaqueToken) != "" {
-		if n, convErr := strconv.Atoi(strings.TrimPrefix(strings.TrimSpace(req.Cursor.OpaqueToken), "page:")); convErr == nil && n > 0 {
-			pageNum = n
+	var (
+		baseWatermarkRaw string
+		baseWatermarkMS  int64
+		pinnedSinceMS    int64
+		maxUpdatedMS     int64
+	)
+	if req.Cursor != nil {
+		if req.SyncMode != extsdk.SyncModeFullRefresh && strings.TrimSpace(req.Cursor.Value) != "" {
+			baseWatermarkRaw = strings.TrimSpace(req.Cursor.Value)
+			if ts, ok := parseWebhookTimestamp(baseWatermarkRaw); ok {
+				baseWatermarkMS = ts.UnixMilli()
+			}
+		}
+		pageCursor, structured := decodeFeishuOpaqueCursor(req.Cursor.OpaqueToken)
+		if pageCursor.PageNum > 0 {
+			pageNum = pageCursor.PageNum
+			if structured {
+				pinnedSinceMS = pageCursor.SinceMS
+			} else {
+				pinnedSinceMS = baseWatermarkMS
+			}
+			maxUpdatedMS = baseWatermarkMS
+			if pageCursor.MaxMS > maxUpdatedMS {
+				maxUpdatedMS = pageCursor.MaxMS
+			}
+		} else {
+			maxUpdatedMS = baseWatermarkMS
+			if baseWatermarkMS > 0 {
+				pinnedSinceMS = baseWatermarkMS - defaultCursorLookbackMs
+				if pinnedSinceMS < 1 {
+					pinnedSinceMS = 1
+				}
+			}
 		}
 	}
 
@@ -423,13 +492,9 @@ func (c *Connector) handleSyncBatch(
 		"page_num":            pageNum,
 		"page_size":           pageSize,
 	}
-	var cursorStartMS int64
-	if req.Cursor != nil && strings.TrimSpace(req.Cursor.Value) != "" {
-		if ts, ok := parseWebhookTimestamp(req.Cursor.Value); ok {
-			cursorStartMS = ts.UnixMilli()
-			filterBody["updated_at"] = map[string]any{
-				"start": cursorStartMS,
-			}
+	if pinnedSinceMS > 0 {
+		filterBody["updated_at"] = map[string]any{
+			"start": pinnedSinceMS,
 		}
 	}
 
@@ -453,7 +518,6 @@ func (c *Connector) handleSyncBatch(
 	now := c.now()
 	sourceTable := firstNonEmpty(req.SourceTable, defaultFeishuProjectSourceTable)
 	records := make([]extsdk.ProjectedRecord, 0, len(resp.Data))
-	maxUpdatedMS := cursorStartMS
 	deletedCount := 0
 
 	for _, item := range resp.Data {
@@ -474,12 +538,16 @@ func (c *Connector) handleSyncBatch(
 	nextOpaque := ""
 	if resp.Pagination.Total > 0 && pageNum*pageSize < resp.Pagination.Total {
 		hasMore = true
-		nextOpaque = "page:" + strconv.Itoa(pageNum+1)
+		nextOpaque = encodeFeishuOpaqueCursor(feishuProjectOpaqueCursor{
+			PageNum: pageNum + 1,
+			SinceMS: pinnedSinceMS,
+			MaxMS:   maxUpdatedMS,
+		})
 	}
 
 	nextCursorVal := ""
-	if hasMore && req.Cursor != nil && strings.TrimSpace(req.Cursor.Value) != "" {
-		nextCursorVal = strings.TrimSpace(req.Cursor.Value)
+	if hasMore {
+		nextCursorVal = baseWatermarkRaw
 	} else if maxUpdatedMS > 0 {
 		nextCursorVal = time.UnixMilli(maxUpdatedMS).UTC().Format(time.RFC3339)
 	}
@@ -551,18 +619,6 @@ func (c *Connector) handleIngestWebhook(
 	}
 	deliveryID = firstNonEmpty(deliveryID, headerValueCI(req.Headers, "X-Lark-Request-Id"), headerValueCI(req.Headers, "X-Meego-Event-Id"))
 
-	// Origin Tag echo suppression (loop prevention).
-	if originTag := extractOriginTagFromFeishuWebhook(req.Headers, &env); originTag != "" {
-		return &extsdk.IngestWebhookResponse{
-			Verified:   true,
-			DeliveryID: deliveryID,
-			EventType:  eventType,
-			OriginTag:  originTag,
-			Ignored:    true,
-			Reason:     "suppressed echo from FDBase writeback origin_tag",
-		}, nil
-	}
-
 	if env.Event == nil {
 		return &extsdk.IngestWebhookResponse{
 			Verified:   true,
@@ -616,6 +672,29 @@ func (c *Connector) handleIngestWebhook(
 		item.CurrentNodes = []feishuWorkflowNodeRef{*env.Event.Node}
 	}
 
+	// TTL + writable-field SHA-256 anti-loop echo suppression (replaces permanent origin tag blackhole).
+	if (eventType == "work_item.comment.created" || eventType == "work_item.comment.updated") && env.Event.Comment != nil {
+		if c.isFeishuCommentEcho(env.Event.Comment, item.ID) {
+			return &extsdk.IngestWebhookResponse{
+				Verified:   true,
+				DeliveryID: deliveryID,
+				EventType:  eventType,
+				Ignored:    true,
+				Reason:     "suppressed echo matching recent FDBase writeback (TTL)",
+			}, nil
+		}
+	} else if eventType != "work_item.deleted" && !item.Deleted {
+		if c.isFeishuWorkItemEcho(item) {
+			return &extsdk.IngestWebhookResponse{
+				Verified:   true,
+				DeliveryID: deliveryID,
+				EventType:  eventType,
+				Ignored:    true,
+				Reason:     "suppressed echo matching recent FDBase writeback (TTL)",
+			}, nil
+		}
+	}
+
 	baseURL, _ := c.resolveBaseURL(req.Config)
 	now := c.now()
 	sourceTable := firstNonEmpty(req.SourceTable, defaultFeishuProjectSourceTable)
@@ -641,6 +720,58 @@ func (c *Connector) handleIngestWebhook(
 	}, nil
 }
 
+func (c *Connector) recordFeishuWorkItemWriteback(item feishuWorkItem) {
+	if c.loopGuard == nil || item.ID <= 0 {
+		return
+	}
+	h := computeFeishuWorkItemLoopHash(item)
+	c.loopGuard.Record("work_item:"+strconv.FormatInt(item.ID, 10), h)
+}
+
+func (c *Connector) isFeishuWorkItemEcho(item feishuWorkItem) bool {
+	if c.loopGuard == nil || item.ID <= 0 {
+		return false
+	}
+	h := computeFeishuWorkItemLoopHash(item)
+	return c.loopGuard.IsSuppressed("work_item:"+strconv.FormatInt(item.ID, 10), h)
+}
+
+func (c *Connector) recordFeishuCommentWriteback(commentID string, workItemID int64, content string) {
+	if c.loopGuard == nil {
+		return
+	}
+	h := computeFeishuCommentLoopHash(content)
+	if cid := strings.TrimSpace(commentID); cid != "" {
+		c.loopGuard.Record("comment:"+cid, h)
+	}
+	if workItemID > 0 {
+		c.loopGuard.Record("comment_item:"+strconv.FormatInt(workItemID, 10), h)
+	}
+}
+
+func (c *Connector) isFeishuCommentEcho(comment *feishuComment, workItemID int64) bool {
+	if c.loopGuard == nil || comment == nil {
+		return false
+	}
+	h := computeFeishuCommentLoopHash(comment.Content)
+	if cid := strings.TrimSpace(comment.ID); cid != "" && c.loopGuard.IsSuppressed("comment:"+cid, h) {
+		return true
+	}
+	if workItemID > 0 && c.loopGuard.IsSuppressed("comment_item:"+strconv.FormatInt(workItemID, 10), h) {
+		return true
+	}
+	return false
+}
+
+func writebackIdempotencyKey(req extsdk.WritebackRequest) string {
+	if req.Payload != nil {
+		if k, ok := req.Payload["idempotency_key"].(string); ok && strings.TrimSpace(k) != "" {
+			return strings.TrimSpace(k)
+		}
+	}
+	return strings.TrimSpace(req.RequestID)
+}
+
 func (c *Connector) handleWriteback(
 	ctx context.Context,
 	_ extsdk.Principal,
@@ -652,24 +783,50 @@ func (c *Connector) handleWriteback(
 		extsdk.ClearSecrets(secrets)
 	}()
 
+	reqID := strings.TrimSpace(req.RequestID)
+	approvalID := strings.TrimSpace(req.ApprovalID)
+	if reqID == "" || approvalID == "" {
+		return &extsdk.WritebackResponse{
+			RequestID:   reqID,
+			Status:      extsdk.WritebackStatusFailed,
+			OriginTag:   req.OriginTag,
+			ErrorCode:   "APPROVAL_REQUIRED",
+			Message:     "writeback rejected: non-empty approval_id and request_id are mandatory (HITL approval required)",
+			Retryable:   false,
+			CompletedAt: c.now(),
+		}, nil
+	}
+
+	idemKey := writebackIdempotencyKey(req)
+	if prev, ok := c.idemCache.Get(idemKey); ok {
+		cp := prev
+		cp.RequestID = reqID
+		return &cp, nil
+	}
+
 	cfg := extractWritebackConfig(req.Payload)
 	baseURL, err := c.resolveBaseURL(cfg)
 	if err != nil {
 		return failedWriteback(req, "INVALID_CONFIG", scrubSecrets(err.Error(), secrets), false), nil
 	}
 
+	var resp *extsdk.WritebackResponse
 	switch strings.TrimSpace(req.Operation) {
 	case "create_work_item":
-		return c.wbCreateWorkItem(ctx, baseURL, cfg, req, secrets), nil
+		resp = c.wbCreateWorkItem(ctx, baseURL, cfg, req, secrets)
 	case "update_work_item":
-		return c.wbUpdateWorkItem(ctx, baseURL, cfg, req, secrets), nil
+		resp = c.wbUpdateWorkItem(ctx, baseURL, cfg, req, secrets)
 	case "transition_node":
-		return c.wbTransitionNode(ctx, baseURL, cfg, req, secrets), nil
+		resp = c.wbTransitionNode(ctx, baseURL, cfg, req, secrets)
 	case "add_comment":
-		return c.wbAddComment(ctx, baseURL, cfg, req, secrets), nil
+		resp = c.wbAddComment(ctx, baseURL, cfg, req, secrets)
 	default:
 		return failedWriteback(req, "UNSUPPORTED_OPERATION", fmt.Sprintf("unsupported feishu-project writeback operation %q", req.Operation), false), nil
 	}
+	if resp != nil && resp.Status == extsdk.WritebackStatusSucceeded {
+		c.idemCache.Put(idemKey, *resp)
+	}
+	return resp, nil
 }
 
 func extractWritebackConfig(payload map[string]any) map[string]any {
@@ -780,7 +937,7 @@ func (c *Connector) wbCreateWorkItem(
 		return failedWriteback(req, "INVALID_PARAMS", "create_work_item requires project_key and name/title", false)
 	}
 
-	fieldPairs := buildFeishuFieldValuePairs(req.Payload, req.OriginTag, true)
+	fieldPairs := buildFeishuFieldValuePairs(req.Payload)
 	reqBody := map[string]any{
 		"work_item_type_key": workItemTypeKey,
 		"name":               name,
@@ -816,6 +973,7 @@ func (c *Connector) wbCreateWorkItem(
 	newETag := ""
 	var updatedData map[string]any
 	if fresh, _, fErr := c.fetchWorkItem(ctx, baseURL, projectKey, workItemTypeKey, created.Data, cfg, secrets); fErr == nil && fresh != nil {
+		c.recordFeishuWorkItemWriteback(*fresh)
 		rec := mapFeishuWorkItemToProjectedRecord(*fresh, baseURL, defaultFeishuProjectSourceTable, now, cfg, false)
 		newETag = rec.Lineage.SourceETag
 		updatedData = rec.Data
@@ -856,7 +1014,7 @@ func (c *Connector) wbUpdateWorkItem(
 		return conflictResp
 	}
 
-	updateFields := buildFeishuFieldValuePairs(req.Payload, req.OriginTag, false)
+	updateFields := buildFeishuFieldValuePairs(req.Payload)
 	if name := firstNonEmpty(payloadString(req.Payload, "name"), payloadString(req.Payload, "title")); name != "" {
 		updateFields = append(updateFields, map[string]any{
 			"field_key":   "name",
@@ -890,6 +1048,7 @@ func (c *Connector) wbUpdateWorkItem(
 	if err != nil {
 		return failedWriteback(req, "FETCH_AFTER_WRITE_FAILED", scrubSecrets(err.Error(), secrets), statusCode >= 500)
 	}
+	c.recordFeishuWorkItemWriteback(*fresh)
 	rec := mapFeishuWorkItemToProjectedRecord(*fresh, baseURL, defaultFeishuProjectSourceTable, now, cfg, false)
 	return &extsdk.WritebackResponse{
 		RequestID:   req.RequestID,
@@ -978,9 +1137,6 @@ func (c *Connector) wbTransitionNode(
 	if matched.TransitionID > 0 {
 		execBody["transition_id"] = matched.TransitionID
 	}
-	if req.OriginTag != "" {
-		execBody["origin_tag"] = req.OriginTag
-	}
 	execEndpoint := fmt.Sprintf("%s/open_api/%s/workflow/%s/%d/node/state_change", baseURL, url.PathEscape(projectKey), url.PathEscape(workItemTypeKey), workItemID)
 	body, statusCode, err := c.doFeishuAPI(ctx, http.MethodPost, execEndpoint, execBody, baseURL, cfg, secrets)
 	if err != nil {
@@ -1002,6 +1158,7 @@ func (c *Connector) wbTransitionNode(
 	if err != nil {
 		return failedWriteback(req, "FETCH_AFTER_WRITE_FAILED", scrubSecrets(err.Error(), secrets), statusCode >= 500)
 	}
+	c.recordFeishuWorkItemWriteback(*fresh)
 	rec := mapFeishuWorkItemToProjectedRecord(*fresh, baseURL, defaultFeishuProjectSourceTable, now, cfg, false)
 	return &extsdk.WritebackResponse{
 		RequestID:   req.RequestID,
@@ -1038,7 +1195,7 @@ func (c *Connector) wbAddComment(
 
 	endpoint := fmt.Sprintf("%s/open_api/%s/work_item/%s/%d/comment/create", baseURL, url.PathEscape(projectKey), url.PathEscape(workItemTypeKey), workItemID)
 	body, statusCode, err := c.doFeishuAPI(ctx, http.MethodPost, endpoint, map[string]any{
-		"content": appendOriginTag(text, req.OriginTag),
+		"content": text,
 	}, baseURL, cfg, secrets)
 	if err != nil {
 		return failedWriteback(req, "UPSTREAM_ERROR", scrubSecrets(err.Error(), secrets), true)
@@ -1058,6 +1215,7 @@ func (c *Connector) wbAddComment(
 
 	commentID := extractFeishuScalar(resp.Data)
 	now := c.now()
+	c.recordFeishuCommentWriteback(commentID, workItemID, text)
 	newETag := ""
 	if fresh, _, fErr := c.fetchWorkItem(ctx, baseURL, projectKey, workItemTypeKey, workItemID, cfg, secrets); fErr == nil && fresh != nil {
 		newETag = computeFeishuETag(*fresh)
@@ -1078,12 +1236,12 @@ func (c *Connector) wbAddComment(
 	}
 }
 
-func buildFeishuFieldValuePairs(payload map[string]any, originTag string, includeTagWhenNoDesc bool) []map[string]any {
+func buildFeishuFieldValuePairs(payload map[string]any) []map[string]any {
 	pairs := make([]map[string]any, 0)
-	if desc := firstNonEmpty(payloadString(payload, "description"), payloadString(payload, "description_md")); desc != "" || (includeTagWhenNoDesc && strings.TrimSpace(originTag) != "") {
+	if desc := firstNonEmpty(payloadString(payload, "description"), payloadString(payload, "description_md")); desc != "" {
 		pairs = append(pairs, map[string]any{
 			"field_key":   "description",
-			"field_value": appendOriginTag(desc, originTag),
+			"field_value": desc,
 		})
 	}
 	if prio := firstNonEmpty(payloadString(payload, "priority"), payloadString(payload, "target_priority")); prio != "" {

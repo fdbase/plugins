@@ -6,10 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -185,8 +187,12 @@ func TestJiraSyncBatchIncrementalCursorAndLineage(t *testing.T) {
 			Secrets:     map[string]string{"api_token": "ATATT3xSecretJiraToken12345"},
 		},
 	})
-	if !resp1.HasMore || resp1.NextCursor == nil || resp1.NextCursor.OpaqueToken != "page-2-tok" {
-		t.Fatalf("expected HasMore with nextPageToken, got %+v", resp1)
+	decodedCur, isStructured := decodeJiraOpaqueCursor(resp1.NextCursor.OpaqueToken)
+	if !resp1.HasMore || resp1.NextCursor == nil || !isStructured || decodedCur.NextPageToken != "page-2-tok" {
+		t.Fatalf("expected HasMore with structured nextPageToken, got %+v", resp1)
+	}
+	if resp1.NextCursor.Value != "2026-12-24T00:00:00Z" {
+		t.Fatalf("expected NextCursor.Value pinned while HasMore=true, got %q", resp1.NextCursor.Value)
 	}
 	if len(resp1.Records) != 1 {
 		t.Fatalf("expected 1 record on page 1, got %d", len(resp1.Records))
@@ -235,8 +241,12 @@ func TestJiraSyncBatchIncrementalCursorAndLineage(t *testing.T) {
 	if rec2.Data["status_category"] != "blocked" || rec2.Data["priority"] != "P3" || rec2.Data["assignee_id"] != "usr-bob-fdb" {
 		t.Fatalf("unexpected page 2 mapping: %+v", rec2.Data)
 	}
-	if len(seenJQLs) != 2 || !strings.Contains(seenJQLs[0], `updated >= "2026-12-24 00:00"`) {
-		t.Fatalf("expected JQL incremental watermark, got %v", seenJQLs)
+	// 5s lookback on 2026-12-24T00:00:00Z -> 2026-12-23T23:59:55Z -> Jira JQL "2026-12-23 23:59" pinned across both pages.
+	if len(seenJQLs) != 2 || !strings.Contains(seenJQLs[0], `updated >= "2026-12-23 23:59"`) || seenJQLs[0] != seenJQLs[1] {
+		t.Fatalf("expected pinned JQL incremental watermark with 5s lookback, got %v", seenJQLs)
+	}
+	if resp2.NextCursor == nil || resp2.NextCursor.Value != "2026-12-25T06:00:00Z" || resp2.NextCursor.OpaqueToken != "" {
+		t.Fatalf("expected final NextCursor committed with empty OpaqueToken, got %+v", resp2.NextCursor)
 	}
 }
 
@@ -296,11 +306,12 @@ func TestJiraIngestWebhookSignatureAndOriginTagLoopPrevention(t *testing.T) {
 		t.Fatalf("forged signature must be rejected, got %+v", forgedResp)
 	}
 
-	// 3. Origin Tag echo loop prevention (comment_created carrying [fdbase-origin:...]).
+	// 3. TTL anti-loop guard suppresses recent FDBase comment writeback echo (no permanent origin tag).
+	conn.recordJiraCommentWriteback("9901", "10100", "Approved in FDBase")
 	echoPayload := []byte(`{
 		"webhookEvent": "comment_created",
 		"issue": {"id": "10100", "key": "ENG-100", "fields": {"summary": "Test"}},
-		"comment": {"id": "9901", "body": "Approved in FDBase\n\n[fdbase-origin:fdb-wb-12345678-aabbcc]"}
+		"comment": {"id": "9901", "body": "Approved in FDBase"}
 	}`)
 	echoResp := mustDispatch[extsdk.IngestWebhookResponse](t, conn, wireclient.MethodConnectorIngestWebhook, wireclient.ConnectorIngestWebhookParams{
 		Request: extsdk.IngestWebhookRequest{
@@ -312,8 +323,8 @@ func TestJiraIngestWebhookSignatureAndOriginTagLoopPrevention(t *testing.T) {
 			Secrets:     map[string]string{"webhook_secret": secret},
 		},
 	})
-	if !echoResp.Verified || !echoResp.Ignored || echoResp.OriginTag != "fdb-wb-12345678-aabbcc" || len(echoResp.Records) != 0 {
-		t.Fatalf("expected Origin Tag echo to be suppressed, got %+v", echoResp)
+	if !echoResp.Verified || !echoResp.Ignored || len(echoResp.Records) != 0 {
+		t.Fatalf("expected recent writeback comment echo to be suppressed, got %+v", echoResp)
 	}
 }
 
@@ -389,8 +400,8 @@ func TestJiraWritebackTransitionsProbeAndOptimisticLock(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/rest/api/3/issue/10042/comment":
 			var reqBody map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&reqBody)
-			if !strings.Contains(extractJiraText(reqBody["body"]), "[fdbase-origin:fdb-wb-c1]") {
-				t.Errorf("expected origin tag embedded in comment body")
+			if strings.Contains(extractJiraText(reqBody["body"]), "fdbase-origin") {
+				t.Errorf("comment body must not be polluted with permanent origin tag: %q", extractJiraText(reqBody["body"]))
 			}
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": "cmt-55"})
@@ -418,6 +429,7 @@ func TestJiraWritebackTransitionsProbeAndOptimisticLock(t *testing.T) {
 	staleResp := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
 		Request: extsdk.WritebackRequest{
 			RequestID:   "wb-stale",
+			ApprovalID:  "appr-jira-stale",
 			ConnectorID: "conn-jira-1",
 			SpaceSlug:   "eng",
 			Operation:   "transition_issue",
@@ -435,6 +447,7 @@ func TestJiraWritebackTransitionsProbeAndOptimisticLock(t *testing.T) {
 	illegalResp := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
 		Request: extsdk.WritebackRequest{
 			RequestID:   "wb-illegal",
+			ApprovalID:  "appr-jira-illegal",
 			ConnectorID: "conn-jira-1",
 			SpaceSlug:   "eng",
 			Operation:   "transition_issue",
@@ -454,6 +467,7 @@ func TestJiraWritebackTransitionsProbeAndOptimisticLock(t *testing.T) {
 	missingFieldResp := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
 		Request: extsdk.WritebackRequest{
 			RequestID:   "wb-missing-field",
+			ApprovalID:  "appr-jira-missing",
 			ConnectorID: "conn-jira-1",
 			SpaceSlug:   "eng",
 			Operation:   "transition_issue",
@@ -473,6 +487,7 @@ func TestJiraWritebackTransitionsProbeAndOptimisticLock(t *testing.T) {
 	okTrResp := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
 		Request: extsdk.WritebackRequest{
 			RequestID:   "wb-legal-tr",
+			ApprovalID:  "appr-jira-tr",
 			ConnectorID: "conn-jira-1",
 			SpaceSlug:   "eng",
 			Operation:   "transition_issue",
@@ -489,10 +504,11 @@ func TestJiraWritebackTransitionsProbeAndOptimisticLock(t *testing.T) {
 		t.Fatalf("expected exactly 1 transition POST, got %d", transitionPostCount.Load())
 	}
 
-	// 5. link_issue & add_comment with Origin Tag.
+	// 5. link_issue & add_comment cleanly without permanent origin tag pollution.
 	linkResp := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
 		Request: extsdk.WritebackRequest{
 			RequestID:   "wb-link",
+			ApprovalID:  "appr-jira-link",
 			ConnectorID: "conn-jira-1",
 			SpaceSlug:   "eng",
 			Operation:   "link_issue",
@@ -508,6 +524,7 @@ func TestJiraWritebackTransitionsProbeAndOptimisticLock(t *testing.T) {
 	cmtResp := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
 		Request: extsdk.WritebackRequest{
 			RequestID:   "wb-cmt",
+			ApprovalID:  "appr-jira-cmt",
 			ConnectorID: "conn-jira-1",
 			SpaceSlug:   "eng",
 			Operation:   "add_comment",
@@ -520,10 +537,11 @@ func TestJiraWritebackTransitionsProbeAndOptimisticLock(t *testing.T) {
 		t.Fatalf("expected add_comment succeeded, got %+v", cmtResp)
 	}
 
-	// 6. create_issue & update_issue with Origin Tag and matching ETag.
+	// 6. create_issue & update_issue with matching ETag.
 	createResp := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
 		Request: extsdk.WritebackRequest{
 			RequestID:   "wb-create",
+			ApprovalID:  "appr-jira-create",
 			ConnectorID: "conn-jira-1",
 			SpaceSlug:   "eng",
 			Operation:   "create_issue",
@@ -539,6 +557,7 @@ func TestJiraWritebackTransitionsProbeAndOptimisticLock(t *testing.T) {
 	updResp := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
 		Request: extsdk.WritebackRequest{
 			RequestID:   "wb-upd",
+			ApprovalID:  "appr-jira-upd",
 			ConnectorID: "conn-jira-1",
 			SpaceSlug:   "eng",
 			Operation:   "update_issue",
@@ -637,5 +656,273 @@ func TestJiraZeroSecretLeakage(t *testing.T) {
 	}
 	if strings.Contains(rpcErr.Message, secretToken) {
 		t.Fatalf("secret token leaked into RPC error message: %s", rpcErr.Message)
+	}
+}
+
+func TestJiraProxyAwareNoDeadlock(t *testing.T) {
+	var proxied atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"issues":[]}`)
+	}))
+	defer proxySrv.Close()
+
+	t.Setenv("HTTP_PROXY", proxySrv.URL)
+	t.Setenv("HTTPS_PROXY", proxySrv.URL)
+	t.Setenv("NO_PROXY", "")
+
+	// 1. Default mode (no private allowlist) routes public Jira host through loopback proxy without deadlock.
+	hc := newHardenedHTTPClient(false, []string{"*.atlassian.net"}, nil, nil)
+	req, _ := http.NewRequest(http.MethodGet, "http://acme.atlassian.net/rest/api/3/search", nil)
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatalf("expected proxied request to succeed without deadlock, got: %v", err)
+	}
+	_ = resp.Body.Close()
+	if proxied.Load() != 1 {
+		t.Fatalf("expected 1 proxied request, got %d", proxied.Load())
+	}
+
+	// 2. With private Jira Data Center allowlist active, proxy also works without deadlock while metadata SSRF stays blocked.
+	dcAllow := parsePrivateHostAllowlist("jira.internal.corp")
+	hcDC := newHardenedHTTPClient(false, []string{"*.atlassian.net"}, dcAllow, nil)
+	reqDC, _ := http.NewRequest(http.MethodGet, "http://jira.internal.corp/rest/api/2/search", nil)
+	respDC, err := hcDC.Do(reqDC)
+	if err != nil {
+		t.Fatalf("expected DC allowlisted request via proxy to succeed, got: %v", err)
+	}
+	_ = respDC.Body.Close()
+	if proxied.Load() != 2 {
+		t.Fatalf("expected 2 proxied requests, got %d", proxied.Load())
+	}
+
+	badReq, _ := http.NewRequest(http.MethodGet, "http://169.254.169.254/latest/meta-data/", nil)
+	if badResp, err := hcDC.Do(badReq); err == nil {
+		_ = badResp.Body.Close()
+		t.Fatalf("expected cloud metadata SSRF target to be blocked")
+	}
+	if proxied.Load() != 2 {
+		t.Fatalf("forbidden SSRF target must never reach proxy")
+	}
+}
+
+func TestJiraAntiLoopGuard_BodyFieldOnlyHumanEditAndTTL(t *testing.T) {
+	var clockMu sync.Mutex
+	curNow := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+
+	var curStatus atomic.Value
+	curStatus.Store("To Do")
+	var curSummary atomic.Value
+	curSummary.Store("Initial Jira Issue")
+	var curDesc atomic.Value
+	curDesc.Store("Clean description")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/rest/api/3/issue":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "20001", "key": "ENG-201"})
+		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/issue/20001":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":  "20001",
+				"key": "ENG-201",
+				"fields": map[string]any{
+					"summary":     curSummary.Load().(string),
+					"description": curDesc.Load().(string),
+					"status":      map[string]any{"name": curStatus.Load().(string), "statusCategory": map[string]any{"key": "indeterminate"}},
+					"priority":    map[string]any{"name": "High"},
+					"project":     map[string]any{"key": "ENG"},
+					"updated":     "2026-12-25T10:00:00.000+0000",
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/issue/20001/transitions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"transitions": []map[string]any{
+					{"id": "21", "name": "Start", "to": map[string]any{"name": "In Progress", "statusCategory": map[string]any{"key": "indeterminate"}}},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/rest/api/3/issue/20001/transitions":
+			curStatus.Store("In Progress")
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	conn, err := NewConnector(Config{
+		BaseURL:         srv.URL,
+		DeploymentMode:  "cloud",
+		AuthEmail:       "bot@example.com",
+		AllowCustomBase: true,
+		Now:             getNow,
+		AntiLoopTTL:     30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	secret := "whsec_jira_loop"
+	sendIssueWebhook := func(summary, desc, statusName string) extsdk.IngestWebhookResponse {
+		t.Helper()
+		rawBody, _ := json.Marshal(map[string]any{
+			"webhookEvent": "jira:issue_updated",
+			"issue": map[string]any{
+				"id":  "20001",
+				"key": "ENG-201",
+				"fields": map[string]any{
+					"summary":     summary,
+					"description": desc,
+					"status":      map[string]any{"name": statusName, "statusCategory": map[string]any{"key": "indeterminate"}},
+					"priority":    map[string]any{"name": "High"},
+					"project":     map[string]any{"key": "ENG"},
+					"updated":     "2026-12-25T10:00:02.000+0000",
+				},
+			},
+		})
+		return mustDispatch[extsdk.IngestWebhookResponse](t, conn, wireclient.MethodConnectorIngestWebhook, wireclient.ConnectorIngestWebhookParams{
+			Request: extsdk.IngestWebhookRequest{
+				ConnectorID: "conn-jira-1",
+				SpaceSlug:   "eng",
+				SourceTable: "jira.issues",
+				Headers:     map[string]string{"X-Hub-Signature": signJiraPayload(rawBody, secret)},
+				RawBody:     rawBody,
+				Secrets:     map[string]string{"webhook_secret": secret},
+			},
+		})
+	}
+
+	// 1. Writeback create_issue -> matching echo suppressed within TTL.
+	_ = mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "wb-j-loop-1",
+			ApprovalID:  "appr-j-loop-1",
+			ConnectorID: "conn-jira-1",
+			SpaceSlug:   "eng",
+			Operation:   "create_issue",
+			Payload:     map[string]any{"project_key": "ENG", "summary": "Initial Jira Issue", "description": "Clean description", "priority": "P1"},
+			Secrets:     map[string]string{"api_token": "jira_tok"},
+		},
+	})
+
+	echo1 := sendIssueWebhook("Initial Jira Issue", "Clean description", "To Do")
+	if !echo1.Verified || !echo1.Ignored || len(echo1.Records) != 0 {
+		t.Fatalf("expected create_issue echo suppressed, got %+v", echo1)
+	}
+
+	// 2. Subsequent human edit on the SAME issue (changed status/summary) MUST NOT be blackholed!
+	humanEdit := sendIssueWebhook("Initial Jira Issue", "Clean description", "Blocked")
+	if !humanEdit.Verified || humanEdit.Ignored || len(humanEdit.Records) != 1 {
+		t.Fatalf("human edit on FDBase-created issue must NOT be blackholed, got %+v", humanEdit)
+	}
+
+	// 3. Field-only writeback (transition_issue, no body edit) -> field-only echo MUST be suppressed!
+	_ = mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "wb-j-loop-2",
+			ApprovalID:  "appr-j-loop-2",
+			ConnectorID: "conn-jira-1",
+			SpaceSlug:   "eng",
+			Operation:   "transition_issue",
+			Payload:     map[string]any{"source_pk": "20001", "target_status_category": "in_progress"},
+			Secrets:     map[string]string{"api_token": "jira_tok"},
+		},
+	})
+
+	fieldEcho := sendIssueWebhook("Initial Jira Issue", "Clean description", "In Progress")
+	if !fieldEcho.Verified || !fieldEcho.Ignored || len(fieldEcho.Records) != 0 {
+		t.Fatalf("expected field-only transition echo suppressed, got %+v", fieldEcho)
+	}
+
+	// 4. After TTL expiry, same webhook is no longer suppressed.
+	clockMu.Lock()
+	curNow = curNow.Add(35 * time.Second)
+	clockMu.Unlock()
+
+	afterTTL := sendIssueWebhook("Initial Jira Issue", "Clean description", "In Progress")
+	if !afterTTL.Verified || afterTTL.Ignored || len(afterTTL.Records) != 1 {
+		t.Fatalf("expected webhook after TTL expiry to be ingested, got %+v", afterTTL)
+	}
+}
+
+func TestJiraWriteback_ApprovalIDAndIdempotency(t *testing.T) {
+	var createCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/rest/api/3/issue" {
+			createCalls.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "30001", "key": "ENG-301"})
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/issue/30001" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "30001", "key": "ENG-301",
+				"fields": map[string]any{"summary": "Idem Jira", "updated": "2026-12-25T10:00:00.000+0000"},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	conn, err := NewConnector(Config{BaseURL: srv.URL, AllowCustomBase: true})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	// 1. Missing ApprovalID rejected with 0 upstream calls.
+	noAppr := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "wb-j-no-appr",
+			ConnectorID: "conn-jira-1",
+			SpaceSlug:   "eng",
+			Operation:   "create_issue",
+			Payload:     map[string]any{"project_key": "ENG", "summary": "Blocked"},
+			Secrets:     map[string]string{"api_token": "jira_tok"},
+		},
+	})
+	if noAppr.Status != extsdk.WritebackStatusFailed || noAppr.ErrorCode != "APPROVAL_REQUIRED" || createCalls.Load() != 0 {
+		t.Fatalf("expected APPROVAL_REQUIRED with 0 calls, got %+v calls=%d", noAppr, createCalls.Load())
+	}
+
+	// 2. Duplicate idempotency key returns cached response without calling upstream twice.
+	r1 := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "wb-j-idem-1",
+			ApprovalID:  "appr-j-idem-1",
+			ConnectorID: "conn-jira-1",
+			SpaceSlug:   "eng",
+			Operation:   "create_issue",
+			Payload:     map[string]any{"project_key": "ENG", "summary": "Idem Jira", "idempotency_key": "idem-jira-1"},
+			Secrets:     map[string]string{"api_token": "jira_tok"},
+		},
+	})
+	if r1.Status != extsdk.WritebackStatusSucceeded || createCalls.Load() != 1 {
+		t.Fatalf("expected first call succeeded with 1 POST, got %+v calls=%d", r1, createCalls.Load())
+	}
+
+	r2 := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "wb-j-idem-1-retry",
+			ApprovalID:  "appr-j-idem-1",
+			ConnectorID: "conn-jira-1",
+			SpaceSlug:   "eng",
+			Operation:   "create_issue",
+			Payload:     map[string]any{"project_key": "ENG", "summary": "Idem Jira", "idempotency_key": "idem-jira-1"},
+			Secrets:     map[string]string{"api_token": "jira_tok"},
+		},
+	})
+	if r2.Status != extsdk.WritebackStatusSucceeded || r2.ExternalRef != r1.ExternalRef || createCalls.Load() != 1 {
+		t.Fatalf("expected cached response with 1 total POST, got %+v calls=%d", r2, createCalls.Load())
 	}
 }

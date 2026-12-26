@@ -12,6 +12,8 @@ DEFAULT_PLUGIN_VERSION = "0.9.0"
 DEFAULT_WIRE_ENDPOINT = "ws://127.0.0.1:8080/api/v1/ext/wire/ws"
 DEFAULT_MAX_AUDIO_BYTES = 512 * 1024 * 1024  # 512 MiB
 DEFAULT_MAX_FRAME_BYTES = 16 * 1024 * 1024   # 16 MiB (matches wire.DefaultMaxFrameBytes)
+DEFAULT_MAX_CONCURRENT_RPCS = 4
+DEFAULT_MAX_CONCURRENT_DOWNLOADS = 2
 
 
 @dataclass
@@ -20,8 +22,10 @@ class PluginConfig:
 
     slug: str = DEFAULT_PLUGIN_SLUG
     version: str = DEFAULT_PLUGIN_VERSION
-    transport: str = "reverse_ws"  # "reverse_ws" | "streamable_http"
+    transport: str = "reverse_ws"  # "reverse_ws" | "unix_socket" | "streamable_http"
     endpoint: str = DEFAULT_WIRE_ENDPOINT
+    socket_path: str = ""
+    internal_url: str = ""
     plugin_token: str = ""
     allowed_host_origins: tuple[str, ...] = ()
 
@@ -34,6 +38,8 @@ class PluginConfig:
 
     max_audio_bytes: int = DEFAULT_MAX_AUDIO_BYTES
     max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES
+    max_concurrent_rpcs: int = DEFAULT_MAX_CONCURRENT_RPCS
+    max_concurrent_downloads: int = DEFAULT_MAX_CONCURRENT_DOWNLOADS
     temp_base_dir: str | None = None
 
     heartbeat_interval_sec: float = 15.0
@@ -48,12 +54,16 @@ class PluginConfig:
     http_compat_api_token: str = ""
 
     def effective_allowed_origins(self) -> tuple[str, ...]:
-        """Return explicit authorized origins, or derive one from wire endpoint."""
+        """Return explicit authorized origins, or derive from FDBASE_INTERNAL_URL / wire endpoint."""
         cleaned = tuple(o.strip().rstrip("/") for o in self.allowed_host_origins if o and o.strip())
         if cleaned:
             return cleaned
-        if self.endpoint:
-            return (derive_origin_from_endpoint(self.endpoint),)
+        internal = (self.internal_url or os.environ.get("FDBASE_INTERNAL_URL") or "").strip()
+        if internal:
+            return (derive_origin_from_endpoint(internal),)
+        ep = (self.endpoint or "").strip()
+        if ep and ep.lower().startswith(("http://", "https://", "ws://", "wss://")):
+            return (derive_origin_from_endpoint(ep),)
         return ()
 
     @classmethod
@@ -72,6 +82,8 @@ class PluginConfig:
             slug=os.environ.get("FDBASE_PLUGIN_SLUG", DEFAULT_PLUGIN_SLUG).strip() or DEFAULT_PLUGIN_SLUG,
             transport=os.environ.get("FDBASE_WIRE_TRANSPORT", "reverse_ws").strip() or "reverse_ws",
             endpoint=os.environ.get("FDBASE_WIRE_ENDPOINT", DEFAULT_WIRE_ENDPOINT).strip() or DEFAULT_WIRE_ENDPOINT,
+            socket_path=os.environ.get("FDBASE_WIRE_SOCKET", "").strip(),
+            internal_url=os.environ.get("FDBASE_INTERNAL_URL", "").strip(),
             plugin_token=os.environ.get("FDBASE_PLUGIN_TOKEN", "").strip(),
             allowed_host_origins=origins,
             deployment_mode=os.environ.get("FDBASE_ASR_MODE", "auto").strip() or "auto",
@@ -81,6 +93,10 @@ class PluginConfig:
             idle_unload_sec=max(0.0, float(os.environ.get("FDBASE_ASR_IDLE_UNLOAD_SEC", "0"))),
             batch_size=max(1, min(32, int(os.environ.get("FDBASE_ASR_BATCH_SIZE", "8")))),
             max_audio_bytes=max(1024 * 1024, int(os.environ.get("FDBASE_ASR_MAX_AUDIO_BYTES", str(DEFAULT_MAX_AUDIO_BYTES)))),
+            max_concurrent_rpcs=max(1, int(os.environ.get("FDBASE_ASR_MAX_CONCURRENT_RPCS", str(DEFAULT_MAX_CONCURRENT_RPCS)))),
+            max_concurrent_downloads=max(
+                1, int(os.environ.get("FDBASE_ASR_MAX_CONCURRENT_DOWNLOADS", str(DEFAULT_MAX_CONCURRENT_DOWNLOADS)))
+            ),
             temp_base_dir=os.environ.get("FDBASE_ASR_TMP_DIR") or None,
             heartbeat_interval_sec=max(1.0, float(os.environ.get("FDBASE_WIRE_HEARTBEAT_SEC", "15"))),
             enable_http_compat=_env_bool("FDBASE_ASR_ENABLE_HTTP_COMPAT", False),

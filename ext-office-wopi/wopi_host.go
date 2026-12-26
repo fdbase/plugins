@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/fdbase/plugins/internal/netsecutil"
 )
 
 const (
@@ -45,7 +47,7 @@ type WOPIHost struct {
 	sessions          *SessionStore
 	locks             *LockManager
 	fileStates        *FileStateStore
-	httpClient        *http.Client
+	vfsClient         *netsecutil.VFSStreamClient
 	fdbaseInternalURL string
 	defaultToken      string
 	engineKind        string
@@ -67,10 +69,6 @@ type WOPIHostConfig struct {
 }
 
 func NewWOPIHost(cfg WOPIHostConfig) *WOPIHost {
-	hc := cfg.HTTPClient
-	if hc == nil {
-		hc = &http.Client{Timeout: 60 * time.Second}
-	}
 	locks := cfg.Locks
 	if locks == nil {
 		locks = NewLockManager(DefaultLockTTL, nil)
@@ -87,14 +85,17 @@ func NewWOPIHost(cfg WOPIHostConfig) *WOPIHost {
 	if maxBytes <= 0 {
 		maxBytes = maxWOPIFileBytes
 	}
+	internalURL := strings.TrimRight(strings.TrimSpace(cfg.FDBaseInternalURL), "/")
+	defaultTok := strings.TrimSpace(cfg.DefaultToken)
+	vfsClient := netsecutil.NewVFSStreamClient(internalURL, defaultTok, 60*time.Second, cfg.HTTPClient)
 	h := &WOPIHost{
 		signer:            cfg.Signer,
 		sessions:          sessions,
 		locks:             locks,
 		fileStates:        states,
-		httpClient:        hc,
-		fdbaseInternalURL: strings.TrimRight(strings.TrimSpace(cfg.FDBaseInternalURL), "/"),
-		defaultToken:      strings.TrimSpace(cfg.DefaultToken),
+		vfsClient:         vfsClient,
+		fdbaseInternalURL: internalURL,
+		defaultToken:      defaultTok,
 		engineKind:        cfg.EngineKind,
 		maxFileBytes:      maxBytes,
 	}
@@ -197,9 +198,8 @@ func (h *WOPIHost) resolveStreamTarget(claims WOPITokenClaims) (streamURL, plugi
 	if streamURL == "" {
 		return "", "", errors.New("vfs stream target unavailable or session expired")
 	}
-	u, parseErr := url.Parse(streamURL)
-	if parseErr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", "", errors.New("invalid vfs stream url")
+	if _, valErr := h.vfsClient.ValidateURL(streamURL); valErr != nil {
+		return "", "", fmt.Errorf("invalid vfs stream url: %w", valErr)
 	}
 	return streamURL, pluginToken, nil
 }
@@ -264,16 +264,7 @@ func (h *WOPIHost) handleGetFile(w http.ResponseWriter, r *http.Request, fileID 
 		return
 	}
 
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, streamURL, nil)
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to construct upstream stream request"})
-		return
-	}
-	if pluginToken != "" {
-		upReq.Header.Set("X-FDBase-Plugin-Token", pluginToken)
-	}
-
-	upResp, err := h.httpClient.Do(upReq)
+	upResp, err := h.vfsClient.Do(r.Context(), http.MethodGet, streamURL, pluginToken, nil, nil)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "upstream vfs-stream unavailable"})
 		return
@@ -428,24 +419,14 @@ func (h *WOPIHost) handlePutFile(w http.ResponseWriter, r *http.Request, fileID 
 		limit: h.maxFileBytes,
 	}
 
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPut, streamURL, counter)
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to construct upstream PUT request"})
-		return
-	}
-	if r.ContentLength >= 0 {
-		upReq.ContentLength = r.ContentLength
-	}
-	upReq.Header.Set("Content-Type", "application/octet-stream")
-	if pluginToken != "" {
-		upReq.Header.Set("X-FDBase-Plugin-Token", pluginToken)
+	headers := map[string]string{
+		"Content-Type": "application/octet-stream",
 	}
 	if meta.SHA256 != "" {
-		upReq.Header.Set("X-Expected-SHA256", meta.SHA256)
-		upReq.Header.Set("If-Match", `"`+meta.SHA256+`"`)
+		headers["X-Expected-SHA256"] = meta.SHA256
+		headers["If-Match"] = `"` + meta.SHA256 + `"`
 	}
-
-	upResp, err := h.httpClient.Do(upReq)
+	upResp, err := h.vfsClient.Do(r.Context(), http.MethodPut, streamURL, pluginToken, counter, headers)
 	if err != nil {
 		if counter.over {
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "uploaded file exceeds size limit"})

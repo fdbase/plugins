@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/fdbase/plugins/internal/netsecutil"
 )
 
 const (
@@ -153,19 +155,7 @@ func isPDFHeader(b []byte) bool {
 // Note: loopback and RFC1918 private addresses are allowed because FDBase control-plane
 // VFS endpoints and Gotenberg sidecars typically communicate over loopback or private Docker networks.
 func isMetadataOrUnsafeIP(addr netip.Addr) bool {
-	if !addr.IsValid() {
-		return true
-	}
-	addr = addr.Unmap()
-	if addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsInterfaceLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified() ||
-		addr == awsMetaV6 {
-		return true
-	}
-	return false
+	return netsecutil.IsMetadataIP(addr)
 }
 
 // isForbiddenMetadataHost blocks well-known cloud metadata hostnames and unsafe IP literals.
@@ -324,7 +314,7 @@ func newHardenedHTTPClient(timeout time.Duration, base *http.Client) *http.Clien
 			KeepAlive: 30 * time.Second,
 		}
 		transport = &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
+			Proxy:                 nil, // Never leak internal VFS tokens or sidecar traffic through ambient HTTP_PROXY
 			DialContext:           safeInternalDialContext(dialer),
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          16,

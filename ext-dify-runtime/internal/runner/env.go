@@ -13,6 +13,7 @@ package runner
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -20,7 +21,21 @@ import (
 	"strings"
 )
 
-var validEntrypointRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)*$`)
+var (
+	validEntrypointRe     = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)*$`)
+	ErrInvalidProxyConfig = errors.New("runner: invalid or missing netsec proxy configuration")
+)
+
+var forbiddenNoProxyHosts = map[string]struct{}{
+	"*":                        {},
+	"169.254.169.254":          {},
+	"169.254.0.0/16":           {},
+	"metadata.google.internal": {},
+	"metadata.goog":            {},
+	"instance-data":            {},
+	"fd00:ec2::254":            {},
+	"100.100.100.200":          {},
+}
 
 // ValidateEntrypoint verifies that a Python -m entrypoint is a clean dotted identifier.
 func ValidateEntrypoint(entry string) error {
@@ -37,9 +52,111 @@ func ValidateEntrypoint(entry string) error {
 // ProxyConfig binds plugin subprocess outbound HTTP/HTTPS traffic to the host
 // FDBase netsec SSRF proxy.
 type ProxyConfig struct {
-	HTTPProxy  string
-	HTTPSProxy string
-	NoProxy    string
+	HTTPProxy    string
+	HTTPSProxy   string
+	NoProxy      string
+	RequireProxy bool
+}
+
+// Validate checks that proxy URLs and NO_PROXY entries are well-formed and safe.
+// When RequireProxy is true, both HTTPProxy and HTTPSProxy must be configured.
+func (p ProxyConfig) Validate() error {
+	return ValidateProxyConfig(p)
+}
+
+// ValidateProxyConfig validates proxy URLs and fail-closed requirements.
+func ValidateProxyConfig(cfg ProxyConfig) error {
+	httpP := strings.TrimSpace(cfg.HTTPProxy)
+	httpsP := strings.TrimSpace(cfg.HTTPSProxy)
+	if cfg.RequireProxy {
+		if httpP == "" || httpsP == "" {
+			return fmt.Errorf("%w: both HTTP_PROXY and HTTPS_PROXY are required when fail-closed proxy enforcement is enabled", ErrInvalidProxyConfig)
+		}
+	}
+	if httpP != "" {
+		if err := validateProxyURL("HTTP_PROXY", httpP); err != nil {
+			return err
+		}
+	}
+	if httpsP != "" {
+		if err := validateProxyURL("HTTPS_PROXY", httpsP); err != nil {
+			return err
+		}
+	}
+	if np := strings.TrimSpace(cfg.NoProxy); np != "" {
+		if err := validateNoProxy(np); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateProxyURL(field, raw string) error {
+	if strings.ContainsAny(raw, "\r\n\x00 \t") {
+		return fmt.Errorf("%w: %s contains invalid whitespace or control characters", ErrInvalidProxyConfig, field)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%w: parse %s: %v", ErrInvalidProxyConfig, field, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return fmt.Errorf("%w: %s unsupported scheme %q", ErrInvalidProxyConfig, field, u.Scheme)
+	}
+	if u.Host == "" || strings.TrimSpace(u.Hostname()) == "" {
+		return fmt.Errorf("%w: %s missing host", ErrInvalidProxyConfig, field)
+	}
+	return nil
+}
+
+func validateNoProxy(raw string) error {
+	if strings.ContainsAny(raw, "\r\n\x00") {
+		return fmt.Errorf("%w: NO_PROXY contains control characters", ErrInvalidProxyConfig)
+	}
+	for _, part := range strings.Split(raw, ",") {
+		entry := strings.ToLower(strings.TrimSpace(part))
+		if entry == "" {
+			continue
+		}
+		if strings.ContainsAny(entry, " \t") {
+			return fmt.Errorf("%w: NO_PROXY entry %q contains whitespace", ErrInvalidProxyConfig, entry)
+		}
+		hostOnly := entry
+		if h, _, ok := strings.Cut(entry, ":"); ok && !strings.HasPrefix(entry, "[") {
+			hostOnly = h
+		}
+		hostOnly = strings.Trim(hostOnly, "[]")
+		if _, blocked := forbiddenNoProxyHosts[entry]; blocked {
+			return fmt.Errorf("%w: NO_PROXY entry %q is forbidden", ErrInvalidProxyConfig, entry)
+		}
+		if _, blocked := forbiddenNoProxyHosts[hostOnly]; blocked {
+			return fmt.Errorf("%w: NO_PROXY host %q is forbidden", ErrInvalidProxyConfig, hostOnly)
+		}
+		if strings.HasPrefix(hostOnly, "169.254.") {
+			return fmt.Errorf("%w: NO_PROXY link-local metadata entry %q is forbidden", ErrInvalidProxyConfig, entry)
+		}
+	}
+	return nil
+}
+
+func sanitizeNoProxy(raw string) string {
+	if strings.ContainsAny(raw, "\r\n\x00") {
+		return ""
+	}
+	var safe []string
+	for _, part := range strings.Split(raw, ",") {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			continue
+		}
+		if err := validateNoProxy(entry); err != nil {
+			continue
+		}
+		safe = append(safe, entry)
+	}
+	return strings.Join(safe, ",")
 }
 
 // pluginEnvAllowlist enumerates the only host environment variables that a
@@ -80,15 +197,15 @@ func BuildSubprocessEnv(proxy ProxyConfig, extra map[string]string) []string {
 		envMap[k] = v
 	}
 
-	if p := strings.TrimSpace(proxy.HTTPProxy); p != "" {
+	if p := strings.TrimSpace(proxy.HTTPProxy); p != "" && validateProxyURL("HTTP_PROXY", p) == nil {
 		envMap["HTTP_PROXY"] = p
 		envMap["http_proxy"] = p
 	}
-	if p := strings.TrimSpace(proxy.HTTPSProxy); p != "" {
+	if p := strings.TrimSpace(proxy.HTTPSProxy); p != "" && validateProxyURL("HTTPS_PROXY", p) == nil {
 		envMap["HTTPS_PROXY"] = p
 		envMap["https_proxy"] = p
 	}
-	if np := strings.TrimSpace(proxy.NoProxy); np != "" {
+	if np := sanitizeNoProxy(proxy.NoProxy); np != "" {
 		envMap["NO_PROXY"] = np
 		envMap["no_proxy"] = np
 	}
