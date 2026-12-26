@@ -16,9 +16,10 @@ import (
 const portalMobileMaxItems = 10
 
 // handleMobileSummary serves GET /mobile/summary (host proxy: /api/v1/ext/routes/ext-external-portal/mobile/summary)
-// returning a tenant-scoped, RBAC-checked, XSS-sanitized `tone.blocks/v1` L1 mobile summary card.
+// returning a tenant-scoped, RBAC-checked, XSS-sanitized `tone.blocks/v1` mobile summary card by default,
+// or a validated `tone.blocks/v2` document with declarative `data_query` and `action_submit` when `?schema=v2` is requested.
 // Internal whispers, stripped confidential field lists, and guest link tokens are NEVER exposed here.
-func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal, q url.Values) wireclient.HTTPInvokeResult {
+func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal, rawQuery string) wireclient.HTTPInvokeResult {
 	if err := requireInternalPrincipal(principal, false); err != nil {
 		return p.internalJSONError(err)
 	}
@@ -27,6 +28,7 @@ func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Princ
 		return p.internalJSONError(err)
 	}
 
+	q, _ := url.ParseQuery(rawQuery)
 	statusFilter := strings.TrimSpace(q.Get("status"))
 	roleFilter := strings.TrimSpace(q.Get("role"))
 	queryFilter := strings.TrimSpace(q.Get("q"))
@@ -166,6 +168,35 @@ func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Princ
 		"展示当前空间发出的外部对账链接进度、待处理争议与电子签认统计。",
 		children,
 	)
+	if appstorekit.IsToneIRV2(rawQuery) {
+		slug := strings.TrimSpace(p.cfg.Slug)
+		if slug == "" {
+			slug = "ext-external-portal"
+		}
+		portalsRoute := fmt.Sprintf("/api/v1/ext/routes/%s/portals", slug)
+		v2Doc, err := appstorekit.UpgradeMobileSummaryToV2(
+			doc,
+			&extsdk.ToneDataQuery{
+				Source:         portalsRoute,
+				Method:         "GET",
+				FieldKeys:      []string{"fld_portal_total", "fld_portal_active", "fld_open_disputes", "fld_portal_signed"},
+				RefreshSeconds: 30,
+			},
+			"portal_create_action_form",
+			"发起外部对账页",
+			&extsdk.ToneActionSubmit{
+				Target:         portalsRoute,
+				Method:         "POST",
+				ConfirmMessage: "确认生成新的免登录外部对账链接？",
+				PayloadFields:  []string{"fld_doc_no", "fld_title", "fld_partner_name", "fld_total_amount"},
+				RefreshQueries: []string{portalsRoute},
+			},
+		)
+		if err != nil {
+			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"error": "failed to build tone.blocks/v2 summary"})
+		}
+		return wireclient.JSONResponse(http.StatusOK, v2Doc)
+	}
 	return wireclient.JSONResponse(http.StatusOK, doc)
 }
 

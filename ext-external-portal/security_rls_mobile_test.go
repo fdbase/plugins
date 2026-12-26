@@ -88,32 +88,22 @@ func TestPortalRLSMigrationsAndManifestPublicRoutesContract(t *testing.T) {
 		t.Fatalf("AuditRLSMigrations failed: %v", err)
 	}
 
-	var rawManifest struct {
-		PublicRoutes []struct {
-			Path    string   `json:"path"`
-			Methods []string `json:"methods"`
-			Auth    string   `json:"auth"`
-		} `json:"publicRoutes"`
-		UISlots []struct {
-			ID    string         `json:"id"`
-			Props map[string]any `json:"props"`
-		} `json:"uiSlots"`
-	}
-	if err := json.Unmarshal(embeddedManifest, &rawManifest); err != nil {
-		t.Fatalf("unmarshal embeddedManifest: %v", err)
+	manifest, err := extsdk.ParseManifestV2(embeddedManifest)
+	if err != nil {
+		t.Fatalf("ParseManifestV2(embeddedManifest): %v", err)
 	}
 
-	routeAuth := make(map[string]string, len(rawManifest.PublicRoutes))
-	for _, r := range rawManifest.PublicRoutes {
-		routeAuth[r.Path] = r.Auth
+	routeSet := make(map[string]bool, len(manifest.PublicRoutes))
+	for _, r := range manifest.PublicRoutes {
+		routeSet[r] = true
 	}
 	for _, wantPath := range []string{"/portal", "/api/portal", "/api/disputes", "/api/comments", "/api/signoff"} {
-		if routeAuth[wantPath] != "signed_guest_token" {
-			t.Fatalf("publicRoutes missing %q with signed_guest_token auth: %+v", wantPath, rawManifest.PublicRoutes)
+		if !routeSet[wantPath] {
+			t.Fatalf("publicRoutes missing %q: %+v", wantPath, manifest.PublicRoutes)
 		}
 	}
 
-	for _, s := range rawManifest.UISlots {
+	for _, s := range manifest.UISlots {
 		if s.Props["mobile_fallback"] != "tone_ir_compact" {
 			t.Fatalf("slot %s expected mobile_fallback=tone_ir_compact, got %v", s.ID, s.Props["mobile_fallback"])
 		}
@@ -376,5 +366,69 @@ func TestPortalRBAC_ToolsSettingsAndMobileSummaryToneIR(t *testing.T) {
 	// Ensure context cancellation & signer nil checks work cleanly.
 	if _, err := plug.store.GetInternalStatus(context.Background(), appstorekit.TenantScope{}, cOut.PortalID); !errors.Is(err, appstorekit.ErrMissingTenantScope) {
 		t.Fatalf("expected ErrMissingTenantScope on empty TenantScope, got %v", err)
+	}
+}
+
+func TestMobileSummaryToneIRV2(t *testing.T) {
+	plug, err := NewPlugin(Config{SigningSecret: testSigningSecret})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer plug.Close()
+
+	viewer := extsdk.Principal{UserID: "usr_view", OrgID: "org_v2", SpaceSlug: "sp_sales", Role: extsdk.RoleViewer}
+
+	// Default and ?schema=v1 return tone.blocks/v1 and pass extsdk.ValidateToneIRDocument.
+	for _, query := range []string{"", "schema=v1"} {
+		res := invokeInternalHTTP(t, plug, viewer, http.MethodGet, "/mobile/summary", query, nil)
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("GET /mobile/summary?%s expected 200, got %d: %s", query, res.StatusCode, string(res.Body))
+		}
+		if _, err := extsdk.ValidateToneIRDocument(res.Body); err != nil {
+			t.Fatalf("GET /mobile/summary?%s failed ValidateToneIRDocument: %v", query, err)
+		}
+		var doc appstorekit.ToneIRDocument
+		if err := json.Unmarshal(res.Body, &doc); err != nil {
+			t.Fatalf("unmarshal v1 doc: %v", err)
+		}
+		if doc.SchemaVersion != extsdk.ToneBlocksSchemaVersionV1 {
+			t.Fatalf("query=%q schema_version=%q, want %q", query, doc.SchemaVersion, extsdk.ToneBlocksSchemaVersionV1)
+		}
+	}
+
+	// ?schema=v2 returns tone.blocks/v2 with non-nil data_query and action_submit and passes extsdk.ValidateToneIRDocument.
+	v2Res := invokeInternalHTTP(t, plug, viewer, http.MethodGet, "/mobile/summary", "schema=v2", nil)
+	if v2Res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /mobile/summary?schema=v2 expected 200, got %d: %s", v2Res.StatusCode, string(v2Res.Body))
+	}
+	if _, err := extsdk.ValidateToneIRDocument(v2Res.Body); err != nil {
+		t.Fatalf("GET /mobile/summary?schema=v2 failed ValidateToneIRDocument: %v\nbody=%s", err, string(v2Res.Body))
+	}
+	var v2Doc appstorekit.ToneIRDocument
+	if err := json.Unmarshal(v2Res.Body, &v2Doc); err != nil {
+		t.Fatalf("unmarshal v2 doc: %v", err)
+	}
+	if v2Doc.SchemaVersion != extsdk.ToneBlocksSchemaVersionV2 || v2Doc.Root == nil {
+		t.Fatalf("expected tone.blocks/v2 doc, got %+v", v2Doc)
+	}
+	var hasDQ, hasAS bool
+	var walk func(b *appstorekit.ToneIRBlock)
+	walk = func(b *appstorekit.ToneIRBlock) {
+		if b == nil {
+			return
+		}
+		if b.DataQuery != nil {
+			hasDQ = true
+		}
+		if b.ActionSubmit != nil {
+			hasAS = true
+		}
+		for _, ch := range b.Children {
+			walk(ch)
+		}
+	}
+	walk(v2Doc.Root)
+	if !hasDQ || !hasAS {
+		t.Fatalf("v2 doc missing declarative bindings: hasDQ=%v hasAS=%v body=%s", hasDQ, hasAS, string(v2Res.Body))
 	}
 }

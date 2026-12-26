@@ -663,12 +663,12 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 			"pending_approvals": p.store.PendingCount(),
 		}), nil
 
-	// --- Mobile Tone IR Summary ---
+	// --- Mobile Tone IR Summary (`tone.blocks/v1` default, `?schema=v2` for `tone.blocks/v2`) ---
 	case len(segs) == 2 && segs[0] == "mobile" && segs[1] == "summary":
 		if method != http.MethodGet {
 			return wireclient.JSONResponse(http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}), nil
 		}
-		return p.handleMobileSummary(ctx, req.Principal, q), nil
+		return p.handleMobileSummary(ctx, req.Principal, req.Query), nil
 
 	// --- Templates ---
 	case len(segs) == 1 && segs[0] == "templates":

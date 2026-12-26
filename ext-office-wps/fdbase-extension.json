@@ -107,7 +107,7 @@
           "desktop"
         ],
         "mobile_fallback": {
-          "mode": "card",
+          "mode": "summary_card",
           "title": {
             "en": "Open on Desktop for WPS Preview & Editing",
             "zh-CN": "请在桌面端打开 WPS 在线预览与协作编辑"

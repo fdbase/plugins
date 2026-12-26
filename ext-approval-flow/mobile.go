@@ -16,8 +16,9 @@ import (
 const approvalMobileMaxItems = 10
 
 // handleMobileSummary serves GET /mobile/summary (host proxy: /api/v1/ext/routes/ext-approval-flow/mobile/summary)
-// returning a tenant-scoped, RBAC-checked, XSS-sanitized `tone.blocks/v1` L1 mobile summary card.
-func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal, q url.Values) wireclient.HTTPInvokeResult {
+// returning a tenant-scoped, RBAC-checked, XSS-sanitized `tone.blocks/v1` mobile summary card by default,
+// or a validated `tone.blocks/v2` document with declarative `data_query` and `action_submit` when `?schema=v2` is requested.
+func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal, rawQuery string) wireclient.HTTPInvokeResult {
 	if err := requireInternalPrincipal(principal, false); err != nil {
 		return p.jsonError(err)
 	}
@@ -26,6 +27,7 @@ func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Princ
 		return p.jsonError(err)
 	}
 
+	q, _ := url.ParseQuery(rawQuery)
 	scopeFilter := strings.TrimSpace(q.Get("scope"))
 	if scopeFilter == "" {
 		scopeFilter = "all"
@@ -146,6 +148,36 @@ func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Princ
 		"展示当前空间待办审批、超时预警、审批单摘要与哈希审计链状态。",
 		children,
 	)
+	if appstorekit.IsToneIRV2(rawQuery) {
+		slug := strings.TrimSpace(p.cfg.Slug)
+		if slug == "" {
+			slug = "ext-approval-flow"
+		}
+		requestsRoute := fmt.Sprintf("/api/v1/ext/routes/%s/requests", slug)
+		v2Doc, err := appstorekit.UpgradeMobileSummaryToV2(
+			doc,
+			&extsdk.ToneDataQuery{
+				Source:         requestsRoute,
+				Method:         "GET",
+				FieldKeys:      []string{"fld_pending_my_action", "fld_total_pending", "fld_overdue_count", "fld_total_approved"},
+				RefreshSeconds: 30,
+			},
+			"approval_submit_action_form",
+			"发起审批申请",
+			&extsdk.ToneActionSubmit{
+				Target:         requestsRoute,
+				Method:         "POST",
+				ConfirmMessage: "确认提交新的审批申请单？",
+				PayloadFields:  []string{"fld_template_id", "fld_title", "fld_amount", "fld_reason"},
+				RefreshQueries: []string{requestsRoute},
+				RequiresHITL:   true,
+			},
+		)
+		if err != nil {
+			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"error": "failed to build tone.blocks/v2 summary"})
+		}
+		return wireclient.JSONResponse(http.StatusOK, v2Doc)
+	}
 	return wireclient.JSONResponse(http.StatusOK, doc)
 }
 

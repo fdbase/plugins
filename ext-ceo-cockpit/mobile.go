@@ -15,8 +15,8 @@ import (
 const cockpitMobileMaxRows = 8
 
 // handleMobileSummary serves GET /mobile/summary (host proxy: /api/v1/ext/routes/ext-ceo-cockpit/mobile/summary)
-// returning a live RBAC-gated, tenant-scoped `tone.blocks/v1` L1 mobile summary document.
-func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal) wireclient.HTTPInvokeResult {
+// returning a live RBAC-gated, tenant-scoped `tone.blocks/v1` (default) or `tone.blocks/v2` (`?schema=v2`) mobile summary document.
+func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal, rawQuery string) wireclient.HTTPInvokeResult {
 	if err := appstorekit.RequireReadAccess(principal); err != nil {
 		return cockpitAuthErrorResponse(err)
 	}
@@ -178,6 +178,29 @@ func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Princ
 		"展示当前空间真实毛利、高危逾期应收与近期经营晨报摘要。",
 		children,
 	)
+	if appstorekit.IsToneIRV2(rawQuery) {
+		v2Doc, err := appstorekit.UpgradeMobileSummaryToV2(
+			doc,
+			&extsdk.ToneDataQuery{
+				Source:         "ontology://ceo_cockpit/cockpit_brief_snapshot",
+				Method:         "GET",
+				FieldKeys:      []string{"fld_as_of_date", "fld_company_name", "fld_health_signal", "fld_brief_headline"},
+				RefreshSeconds: 60,
+			},
+			"cockpit_v2_brief_action",
+			"一键生成最新老板晨报",
+			&extsdk.ToneActionSubmit{
+				Target:         fmt.Sprintf("/api/v1/ext/routes/%s/morning-brief", p.cfg.Slug),
+				Method:         "POST",
+				PayloadFields:  []string{"fld_as_of_date", "fld_company_name"},
+				ConfirmMessage: "确认拉取最新经营数据生成 60 秒老板晨报？",
+			},
+		)
+		if err != nil {
+			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"error": "failed to build tone.blocks/v2 summary"})
+		}
+		doc = v2Doc
+	}
 	return wireclient.JSONResponse(http.StatusOK, doc)
 }
 

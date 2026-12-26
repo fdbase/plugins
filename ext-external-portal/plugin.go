@@ -706,12 +706,12 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 			"active_portals": p.store.ActiveCount(),
 		}), nil
 
-	// --- Mobile L1 Tone IR Summary ---
+	// --- Mobile Tone IR Summary (`tone.blocks/v1` default, `?schema=v2` for `tone.blocks/v2`) ---
 	case cleanPath == "/mobile/summary":
 		if method != http.MethodGet {
 			return wireclient.JSONResponse(http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}), nil
 		}
-		return p.handleMobileSummary(ctx, req.Principal, q), nil
+		return p.handleMobileSummary(ctx, req.Principal, req.Query), nil
 
 	// --- Runtime Settings (Read: Authenticated Member/Viewer, Update: Admin/Owner Only) ---
 	case cleanPath == "/settings":

@@ -64,7 +64,7 @@ func (t *registerCaptureTransport) WriteFrame(_ context.Context, payload []byte)
 		}
 		resBody, _ := json.Marshal(wireclient.RegisterResult{
 			Accepted:        true,
-			PluginSlug:      params.Slug,
+			PluginSlug:      params.PluginSlug,
 			ProtocolVersion: "2.0",
 		})
 		resp, _ := json.Marshal(wireclient.Frame{

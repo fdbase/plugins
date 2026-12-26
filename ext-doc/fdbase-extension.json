@@ -156,7 +156,7 @@
           "web",
           "desktop"
         ],
-        "mobile_fallback": "tone_ir",
+        "mobile_fallback": "tone_ir_compact",
         "tone_ir_endpoint": "/api/v1/ext/routes/ext-doc/mobile-view",
         "api_base": "/api/v1/ext/routes/ext-doc",
         "static_base": "/apps/ext-doc",
@@ -196,7 +196,7 @@
           "web",
           "desktop"
         ],
-        "mobile_fallback": "tone_ir",
+        "mobile_fallback": "tone_ir_compact",
         "tone_ir_endpoint": "/api/v1/ext/routes/ext-doc/mobile-view",
         "api_base": "/api/v1/ext/routes/ext-doc",
         "static_base": "/apps/ext-doc",

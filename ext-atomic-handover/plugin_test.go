@@ -183,10 +183,6 @@ func TestManifestCompliance_ZeroJargon_AndToolSpecs(t *testing.T) {
 		t.Fatalf("expected schemaVersion %q, got %q", extsdk.SchemaVersionV2, m2Direct.SchemaVersion)
 	}
 
-	m1 := plug.ManifestV1()
-	if err := m1.Validate(); err != nil {
-		t.Fatalf("ManifestV1.Validate: %v", err)
-	}
 	m2 := plug.ManifestV2()
 	if err := m2.Validate(); err != nil {
 		t.Fatalf("ManifestV2.Validate: %v", err)

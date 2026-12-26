@@ -679,8 +679,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 		if method != http.MethodGet {
 			return wireclient.JSONResponse(http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}), nil
 		}
-		q, _ := url.ParseQuery(req.Query)
-		return p.handleMobileSummary(ctx, req.Principal, q), nil
+		return p.handleMobileSummary(ctx, req.Principal, req.Query), nil
 	}
 
 	if cleanPath == "/settings" {

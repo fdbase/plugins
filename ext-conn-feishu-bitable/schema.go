@@ -782,6 +782,26 @@ func (c *Connector) discoverSchema(ctx context.Context, req DiscoverSchemaReques
 	}, nil
 }
 
+// handleDiscoverSchemaTyped implements extsdk v0.12.0 wireclient.ConnectorDiscoverSchemaHandler
+// for canonical `connector.discover_schema` RPC dispatch.
+func (c *Connector) handleDiscoverSchemaTyped(
+	ctx context.Context,
+	_ extsdk.Principal,
+	req extsdk.DiscoverSchemaRequest,
+) (*extsdk.DiscoverSchemaResponse, error) {
+	secretVals := collectSecretValues(mergeSecretsFromConfig(req.Config, req.Secrets))
+	out, err := c.discoverSchema(ctx, req)
+	if err != nil {
+		return nil, &wireclient.RPCError{Code: wireclient.CodeInternalError, Message: scrubSecrets(err.Error(), secretVals...)}
+	}
+	return &extsdk.DiscoverSchemaResponse{
+		SourceSystem: out.SourceSystem,
+		SourceAppID:  out.SourceAppID,
+		Tables:       out.Tables,
+		DiscoveredAt: out.DiscoveredAt,
+	}, nil
+}
+
 // handleDiscoverSchemaRPC handles direct wire v2 RPC calls for `connector.discover_schema`.
 // It accepts both the canonical `{principal, request}` envelope and a flat DiscoverSchemaRequest.
 func (c *Connector) handleDiscoverSchemaRPC(ctx context.Context, params json.RawMessage) (json.RawMessage, error) {

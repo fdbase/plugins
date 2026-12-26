@@ -244,7 +244,6 @@ type cidAttachmentMeta struct {
 // zero-trust security, embedded Tone UI, Wire v2 tools, and Ontology wire_provider.
 type Plugin struct {
 	cfg        Config
-	manifestV1 *extsdk.Manifest
 	manifestV2 *extsdk.ManifestV2
 	client     *wireclient.Client
 	store      storage.Store
@@ -280,18 +279,18 @@ type Plugin struct {
 	closeOnce      sync.Once
 }
 
-func loadEmbeddedManifest() (*extsdk.Manifest, *extsdk.ManifestV2, error) {
+func loadEmbeddedManifest() (*extsdk.ManifestV2, error) {
 	m2, err := extsdk.ParseManifestV2(embeddedManifest)
 	if err != nil {
-		return nil, nil, fmt.Errorf("parse embedded ext-mail-archive manifest v2: %w", err)
+		return nil, fmt.Errorf("parse embedded ext-mail-archive manifest v2: %w", err)
 	}
-	return m2.ToManifestV1(), m2, nil
+	return m2, nil
 }
 
 // NewPlugin initializes ext-mail-archive with PG17 isolated schema migrations (or MemStore fallback),
 // L2-CAS-01 client (or os.Root LocalCASStore fallback), and full Wire v2 handlers.
 func NewPlugin(cfg Config) (*Plugin, error) {
-	m1, m2, err := loadEmbeddedManifest()
+	m2, err := loadEmbeddedManifest()
 	if err != nil {
 		return nil, err
 	}
@@ -442,7 +441,6 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 
 	p := &Plugin{
 		cfg:            cfg,
-		manifestV1:     m1,
 		manifestV2:     &mCopy,
 		store:          store,
 		pgPool:         pgPool,

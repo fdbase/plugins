@@ -195,6 +195,8 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		HandleOntologyGet(p.handleOntologyGet).
 		HandleOntologyMutate(p.handleOntologyMutate)
 
+	p.engine.SetWireClient(p.client)
+
 	return p, nil
 }
 
@@ -537,7 +539,8 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 		if method != http.MethodGet {
 			return jsonHTTPResult(http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"}), nil
 		}
-		return p.handleMobileSummary(ctx, req.Principal, nil), nil
+		qVals, _ := url.ParseQuery(req.Query)
+		return p.handleMobileSummary(ctx, req.Principal, qVals), nil
 	}
 	if err := checkAuth(req.Principal, isWriteMethod(method, apiPath)); err != nil {
 		return p.errorHTTPResult(err), nil
@@ -590,8 +593,12 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 		return jsonHTTPResult(http.StatusOK, conn), nil
 
 	case len(segs) == 2 && segs[0] == "connections" && method == http.MethodDelete:
+		existingConn, _, _ := p.store.GetConnection(ctx, segs[1])
 		if err := p.store.DeleteConnection(ctx, segs[1]); err != nil {
 			return p.errorHTTPResult(err), nil
+		}
+		if existingConn != nil {
+			p.engine.deleteCredentialsFromHostVault(ctx, existingConn.SecretRef)
 		}
 		return jsonHTTPResult(http.StatusOK, map[string]any{"deleted": true, "connection_id": segs[1]}), nil
 

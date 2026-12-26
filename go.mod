@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/coder/websocket v1.8.17
-	github.com/fdbase/fdbase/server/pkg/extsdk v0.11.0
+	github.com/fdbase/fdbase/server/pkg/extsdk v0.12.0
 	github.com/jackc/pgx/v5 v5.7.6
 	github.com/xuri/excelize/v2 v2.11.1
 	golang.org/x/net v0.62.0

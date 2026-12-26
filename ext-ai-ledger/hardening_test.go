@@ -206,3 +206,80 @@ func TestLedgerRBAC_AndCrossTenantIsolation(t *testing.T) {
 		t.Fatalf("tenant B mobile summary leaked tenant A data: status=%d body=%s", mobB.StatusCode, string(mobB.Body))
 	}
 }
+
+func TestMobileSummaryToneIRV2(t *testing.T) {
+	plug, err := NewPlugin(Config{Now: fixedNow, DevEphemeral: true})
+	if err != nil {
+		t.Fatalf("NewPlugin: %v", err)
+	}
+	defer func() { _ = plug.Close() }()
+
+	viewer := extsdk.Principal{
+		UserID:    "usr-v2-viewer",
+		OrgID:     "org-v2",
+		SpaceSlug: "space-fin",
+		Role:      extsdk.RoleViewer,
+	}
+
+	for _, query := range []string{"period_month=2026-12", "period_month=2026-12&schema=v1"} {
+		res := invokeLedgerHTTPRaw(t, plug, wireclient.HTTPInvokeParams{
+			Method:    http.MethodGet,
+			Path:      "/mobile/summary",
+			Query:     query,
+			Principal: viewer,
+		})
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("GET /mobile/summary?%s expected 200, got %d: %s", query, res.StatusCode, string(res.Body))
+		}
+		if _, err := extsdk.ValidateToneIRDocument(res.Body); err != nil {
+			t.Fatalf("GET /mobile/summary?%s failed ValidateToneIRDocument: %v", query, err)
+		}
+		var doc appstorekit.ToneIRDocument
+		if err := json.Unmarshal(res.Body, &doc); err != nil {
+			t.Fatalf("unmarshal v1 doc: %v", err)
+		}
+		if doc.SchemaVersion != extsdk.ToneBlocksSchemaVersionV1 {
+			t.Fatalf("query=%q schema_version=%q, want %q", query, doc.SchemaVersion, extsdk.ToneBlocksSchemaVersionV1)
+		}
+	}
+
+	v2Res := invokeLedgerHTTPRaw(t, plug, wireclient.HTTPInvokeParams{
+		Method:    http.MethodGet,
+		Path:      "/mobile/summary",
+		Query:     "period_month=2026-12&schema=v2",
+		Principal: viewer,
+	})
+	if v2Res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /mobile/summary?schema=v2 expected 200, got %d: %s", v2Res.StatusCode, string(v2Res.Body))
+	}
+	if _, err := extsdk.ValidateToneIRDocument(v2Res.Body); err != nil {
+		t.Fatalf("GET /mobile/summary?schema=v2 failed ValidateToneIRDocument: %v\nbody=%s", err, string(v2Res.Body))
+	}
+	var v2Doc appstorekit.ToneIRDocument
+	if err := json.Unmarshal(v2Res.Body, &v2Doc); err != nil {
+		t.Fatalf("unmarshal v2 doc: %v", err)
+	}
+	if v2Doc.SchemaVersion != extsdk.ToneBlocksSchemaVersionV2 || v2Doc.Root == nil {
+		t.Fatalf("expected tone.blocks/v2 doc, got %+v", v2Doc)
+	}
+	var hasDQ, hasAS bool
+	var walk func(b *appstorekit.ToneIRBlock)
+	walk = func(b *appstorekit.ToneIRBlock) {
+		if b == nil {
+			return
+		}
+		if b.DataQuery != nil {
+			hasDQ = true
+		}
+		if b.ActionSubmit != nil {
+			hasAS = true
+		}
+		for _, ch := range b.Children {
+			walk(ch)
+		}
+	}
+	walk(v2Doc.Root)
+	if !hasDQ || !hasAS {
+		t.Fatalf("v2 doc missing declarative bindings: hasDQ=%v hasAS=%v body=%s", hasDQ, hasAS, string(v2Res.Body))
+	}
+}

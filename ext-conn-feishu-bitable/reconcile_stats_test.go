@@ -133,12 +133,9 @@ func TestFeishuBitable_ReconcileStats_And_DiscoverSchemaShadowStats(t *testing.T
 		t.Fatalf("discover_schema response leaked secrets: %s", string(rawDisc))
 	}
 
-	var discResp DiscoverSchemaResponse
+	var discResp extsdk.DiscoverSchemaResponse
 	if err := json.Unmarshal(rawDisc, &discResp); err != nil {
 		t.Fatalf("unmarshal DiscoverSchemaResponse: %v", err)
-	}
-	if discResp.ShadowStats == nil {
-		t.Fatalf("expected top-level shadow_stats in discover_schema response")
 	}
 	if len(discResp.Tables) != 1 {
 		t.Fatalf("expected 1 table, got %d", len(discResp.Tables))

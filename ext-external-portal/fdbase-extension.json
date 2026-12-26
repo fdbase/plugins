@@ -143,46 +143,11 @@
     "space:write"
   ],
   "publicRoutes": [
-    {
-      "path": "/portal",
-      "methods": [
-        "GET"
-      ],
-      "auth": "signed_guest_token",
-      "description": "Login-free partner reconciliation page verified by HMAC-SHA256 tenant-bound guest link token."
-    },
-    {
-      "path": "/api/portal",
-      "methods": [
-        "GET"
-      ],
-      "auth": "signed_guest_token",
-      "description": "Sanitized partner reconciliation JSON view verified by HMAC-SHA256 tenant-bound guest link token."
-    },
-    {
-      "path": "/api/disputes",
-      "methods": [
-        "POST"
-      ],
-      "auth": "signed_guest_token",
-      "description": "Submit line-item dispute authenticated via signed guest link token."
-    },
-    {
-      "path": "/api/comments",
-      "methods": [
-        "POST"
-      ],
-      "auth": "signed_guest_token",
-      "description": "Submit external partner comment or receipt note authenticated via signed guest link token."
-    },
-    {
-      "path": "/api/signoff",
-      "methods": [
-        "POST"
-      ],
-      "auth": "signed_guest_token",
-      "description": "Submit immutable electronic signoff authenticated via signed guest link token."
-    }
+    "/portal",
+    "/api/portal",
+    "/api/disputes",
+    "/api/comments",
+    "/api/signoff"
   ],
   "permissions": {
     "requiredRole": "member",

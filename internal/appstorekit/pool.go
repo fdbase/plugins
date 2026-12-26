@@ -28,12 +28,17 @@ const (
 	EnvLegacyAppDSN      = "FDBASE_APP_DSN"
 	EnvDatabaseURL       = "DATABASE_URL"
 	EnvMaxConns          = "FDBASE_PLUGIN_DB_MAX_CONNS"
+	EnvStorageMode       = "FDBASE_APP_STORAGE_MODE"
 
 	StorageModePG17   = "pg17"
+	StorageModeHostDB = "host-db"
 	StorageModeMemory = "memory"
 
 	defaultPingTimeout = 10 * time.Second
 )
+
+// ErrInvalidStorageMode is returned when --storage-mode or FDBASE_APP_STORAGE_MODE specifies an unknown backend.
+var ErrInvalidStorageMode = errors.New("appstorekit: unsupported storage mode (expected pg17, host-db, or memory)")
 
 // ErrDatabaseURLRequired is returned on startup when no PostgreSQL DSN is configured
 // and explicit ephemeral mode (--dev-ephemeral / --memory) was not opted into.
@@ -57,7 +62,7 @@ func ValidateSchemaName(schema string) error {
 type DBConfig struct {
 	DatabaseURL  string
 	DevEphemeral bool
-	Mode         string // "pg17" or "memory"
+	Mode         string // "pg17", "host-db", or "memory"
 	MaxConns     int32
 }
 
@@ -65,11 +70,12 @@ type DBConfig struct {
 type DBFlags struct {
 	fs           *flag.FlagSet
 	databaseURL  string
+	storageMode  string
 	devEphemeral bool
 	memoryAlias  bool
 }
 
-// RegisterDBFlags registers -database-url, -dev-ephemeral, and -memory on fs (defaulting to flag.CommandLine).
+// RegisterDBFlags registers -database-url, -storage-mode, -dev-ephemeral, and -memory on fs (defaulting to flag.CommandLine).
 func RegisterDBFlags(fs *flag.FlagSet, schemaName string) *DBFlags {
 	if fs == nil {
 		fs = flag.CommandLine
@@ -78,6 +84,7 @@ func RegisterDBFlags(fs *flag.FlagSet, schemaName string) *DBFlags {
 	desc := fmt.Sprintf("isolated PostgreSQL 17 %s database URL (env: %s > %s > %s)",
 		schemaName, EnvPluginDatabaseURL, EnvAppSchemaDSN, EnvDatabaseURL)
 	fs.StringVar(&f.databaseURL, "database-url", "", desc)
+	fs.StringVar(&f.storageMode, "storage-mode", "", fmt.Sprintf("storage backend mode: pg17 | host-db | memory (env: %s)", EnvStorageMode))
 	fs.BoolVar(&f.devEphemeral, "dev-ephemeral", false, "explicitly allow volatile in-memory storage when no database URL is configured (development/tests only)")
 	fs.BoolVar(&f.memoryAlias, "memory", false, "alias for --dev-ephemeral: allow volatile in-memory storage when no database URL is configured")
 	return f
@@ -89,15 +96,22 @@ func (f *DBFlags) Resolve() (DBConfig, error) {
 }
 
 func (f *DBFlags) resolveWithEnv(getenv func(string) string) (DBConfig, error) {
-	var flagDSN string
-	flagDSNSet := false
-	ephemeral := f.devEphemeral || f.memoryAlias
+	var (
+		flagDSN         string
+		flagDSNSet      bool
+		flagMode        string
+		flagModeSet     bool
+		ephemeral       = f.devEphemeral || f.memoryAlias
+	)
 	if f.fs != nil {
 		f.fs.Visit(func(fl *flag.Flag) {
 			switch fl.Name {
 			case "database-url":
 				flagDSN = f.databaseURL
 				flagDSNSet = true
+			case "storage-mode":
+				flagMode = f.storageMode
+				flagModeSet = true
 			case "dev-ephemeral", "memory":
 				if f.devEphemeral || f.memoryAlias {
 					ephemeral = true
@@ -108,7 +122,10 @@ func (f *DBFlags) resolveWithEnv(getenv func(string) string) (DBConfig, error) {
 	if !flagDSNSet {
 		flagDSN = f.databaseURL
 	}
-	return ResolveStorageConfigWithEnv(flagDSN, ephemeral, getenv)
+	if !flagModeSet {
+		flagMode = f.storageMode
+	}
+	return ResolveStorageConfigModeWithEnv(flagDSN, flagMode, ephemeral, getenv)
 }
 
 // ResolveDatabaseURL returns the highest-precedence non-empty DSN from:
@@ -161,32 +178,76 @@ func ResolveMaxConnsWithEnv(getenv func(string) string) int32 {
 	return int32(n)
 }
 
-// ResolveStorageConfig enforces fail-closed startup unless a DSN is provided or devEphemeral is true.
+// ResolveStorageConfig enforces fail-closed startup unless a DSN is provided, host-db mode is active, or devEphemeral is true.
 func ResolveStorageConfig(flagDSN string, devEphemeral bool) (DBConfig, error) {
-	return ResolveStorageConfigWithEnv(flagDSN, devEphemeral, os.Getenv)
+	return ResolveStorageConfigModeWithEnv(flagDSN, "", devEphemeral, os.Getenv)
 }
 
 // ResolveStorageConfigWithEnv is the testable form of ResolveStorageConfig.
 func ResolveStorageConfigWithEnv(flagDSN string, devEphemeral bool, getenv func(string) string) (DBConfig, error) {
+	return ResolveStorageConfigModeWithEnv(flagDSN, "", devEphemeral, getenv)
+}
+
+// ResolveStorageConfigModeWithEnv resolves explicit --storage-mode / FDBASE_APP_STORAGE_MODE alongside
+// direct PG17 DSN and dev-ephemeral memory mode using fail-closed semantics.
+func ResolveStorageConfigModeWithEnv(flagDSN, flagMode string, devEphemeral bool, getenv func(string) string) (DBConfig, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	mode := strings.ToLower(strings.TrimSpace(flagMode))
+	if mode == "" {
+		mode = strings.ToLower(strings.TrimSpace(getenv(EnvStorageMode)))
+	}
 	dsn := ResolveDatabaseURLWithEnv(flagDSN, getenv)
 	maxConns := ResolveMaxConnsWithEnv(getenv)
-	if dsn != "" {
+
+	switch mode {
+	case StorageModeHostDB, "host_db":
+		// Host AppPlanePool mode over Wire v2 UDS host.db.* requires zero direct PG17 connections or DSN.
 		return DBConfig{
-			DatabaseURL:  dsn,
+			DatabaseURL:  "",
 			DevEphemeral: false,
-			Mode:         StorageModePG17,
-			MaxConns:     maxConns,
+			Mode:         StorageModeHostDB,
+			MaxConns:     0,
 		}, nil
-	}
-	if devEphemeral {
+	case StorageModeMemory:
 		return DBConfig{
 			DatabaseURL:  "",
 			DevEphemeral: true,
 			Mode:         StorageModeMemory,
 			MaxConns:     0,
 		}, nil
+	case StorageModePG17:
+		if dsn == "" {
+			return DBConfig{}, ErrDatabaseURLRequired
+		}
+		return DBConfig{
+			DatabaseURL:  dsn,
+			DevEphemeral: false,
+			Mode:         StorageModePG17,
+			MaxConns:     maxConns,
+		}, nil
+	case "":
+		if dsn != "" {
+			return DBConfig{
+				DatabaseURL:  dsn,
+				DevEphemeral: false,
+				Mode:         StorageModePG17,
+				MaxConns:     maxConns,
+			}, nil
+		}
+		if devEphemeral {
+			return DBConfig{
+				DatabaseURL:  "",
+				DevEphemeral: true,
+				Mode:         StorageModeMemory,
+				MaxConns:     0,
+			}, nil
+		}
+		return DBConfig{}, ErrDatabaseURLRequired
+	default:
+		return DBConfig{}, fmt.Errorf("%w: %q", ErrInvalidStorageMode, mode)
 	}
-	return DBConfig{}, ErrDatabaseURLRequired
 }
 
 // BuildPoolConfig constructs a hardened pgxpool.Config pinned to schemaName with bounded MaxConns.

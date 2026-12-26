@@ -4,19 +4,38 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
 )
 
 // SyncEngine coordinates connection validation, incremental cursor extraction,
 // SHA-256 content diffing, conflict detection, and reconciliation reporting.
 type SyncEngine struct {
-	store           ERPStore
-	adapters        *AdapterRegistry
-	secOpts         URLSecurityOptions
-	defaultBatch    int
-	defaultTimeout  int
-	defaultCreds    map[string]ConnectionCredentials
-	now             func() time.Time
+	store          ERPStore
+	adapters       *AdapterRegistry
+	secOpts        URLSecurityOptions
+	defaultBatch   int
+	defaultTimeout int
+	defaultCreds   map[string]ConnectionCredentials
+	now            func() time.Time
+	wireMu         sync.RWMutex
+	wire           *wireclient.Client
+}
+
+// SetWireClient attaches a live Wire v2 host client for `host.vault.{put,get,delete}`
+// credential management and `event.emit` Ontology sync change events.
+func (e *SyncEngine) SetWireClient(c *wireclient.Client) {
+	e.wireMu.Lock()
+	defer e.wireMu.Unlock()
+	e.wire = c
+}
+
+func (e *SyncEngine) wireClient() *wireclient.Client {
+	e.wireMu.RLock()
+	defer e.wireMu.RUnlock()
+	return e.wire
 }
 
 type SyncEngineConfig struct {
@@ -156,6 +175,12 @@ func (e *SyncEngine) UpsertConnection(ctx context.Context, in UpsertConnectionIn
 	if credsPtr != nil && credsPtr.PrimarySecret() != "" {
 		conn.HasSecret = true
 		conn.SecretMask = MaskSecret(credsPtr.PrimarySecret())
+		// Prefer host microkernel Vault (`host.vault.put`) when a live Wire host client is attached;
+		// fall back transparently to AES-256-GCM SecretBox in PG/memory when offline.
+		if vaultRef, storedInVault := e.storeCredentialsInHostVault(ctx, conn.ConnectionID, *credsPtr); storedInVault {
+			conn.SecretRef = vaultRef
+			credsPtr = nil
+		}
 	} else if conn.SecretRef != "" {
 		conn.HasSecret = true
 		conn.SecretMask = "ref:" + conn.SecretRef
@@ -164,8 +189,13 @@ func (e *SyncEngine) UpsertConnection(ctx context.Context, in UpsertConnectionIn
 	return e.store.UpsertConnection(ctx, conn, credsPtr)
 }
 
-func (e *SyncEngine) resolveCredentials(conn *ERPConnection, stored ConnectionCredentials) ConnectionCredentials {
+func (e *SyncEngine) resolveCredentials(ctx context.Context, conn *ERPConnection, stored ConnectionCredentials) ConnectionCredentials {
 	out := stored
+	if out.PrimarySecret() == "" && conn != nil && strings.HasPrefix(conn.SecretRef, erpVaultRefPrefix) {
+		if vaultCreds, ok := e.loadCredentialsFromHostVault(ctx, conn); ok {
+			out = vaultCreds
+		}
+	}
 	if def, ok := e.defaultCreds[conn.AdapterKind]; ok {
 		if out.AppKey == "" {
 			out.AppKey = def.AppKey
@@ -196,7 +226,7 @@ func (e *SyncEngine) TestConnection(ctx context.Context, connectionID string) (T
 	if err != nil {
 		return TestConnectionResult{}, err
 	}
-	creds := e.resolveCredentials(conn, storedCreds)
+	creds := e.resolveCredentials(ctx, conn, storedCreds)
 	res, testErr := adapter.TestConnection(ctx, conn, creds)
 	res.Message = ScrubSecrets(res.Message, creds.RawSecretValues()...)
 
@@ -241,7 +271,7 @@ func (e *SyncEngine) RunSync(ctx context.Context, in SyncRunInput) (*SyncRunRepo
 	if err != nil {
 		return nil, err
 	}
-	creds := e.resolveCredentials(conn, storedCreds)
+	creds := e.resolveCredentials(ctx, conn, storedCreds)
 
 	cursorBefore := ""
 	if !in.ResetCursor {
@@ -449,6 +479,7 @@ func (e *SyncEngine) RunSync(ctx context.Context, in SyncRunInput) (*SyncRunRepo
 	if err := e.store.CommitSyncBatch(ctx, report, upserts, nextCursor); err != nil {
 		return nil, err
 	}
+	e.emitOntologySyncEvent(ctx, report)
 	return report, nil
 }
 
@@ -462,7 +493,12 @@ func (e *SyncEngine) ResolveConflict(ctx context.Context, in ResolveConflictInpu
 	if !IsValidResolution(res) {
 		return nil, fmt.Errorf("%w: resolution must be keep_source, keep_local, or skip", ErrInvalidInput)
 	}
-	return e.store.ResolveConflict(ctx, recID, res, in.ResolvedBy, strings.TrimSpace(in.Note), e.now().UTC())
+	rec, err := e.store.ResolveConflict(ctx, recID, res, in.ResolvedBy, strings.TrimSpace(in.Note), e.now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	e.emitOntologyConflictResolvedEvent(ctx, rec)
+	return rec, nil
 }
 
 func detectConflictReason(existing, incoming *SyncedRecord, policy string) string {
