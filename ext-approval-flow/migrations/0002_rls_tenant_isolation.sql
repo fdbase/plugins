@@ -3,7 +3,7 @@
 
 CREATE SCHEMA IF NOT EXISTS app_approval_flow;
 
--- 1. approval_templates: tenant columns + built-in shared read-only RLS
+-- 1. approval_templates: tenant columns + split read/write RLS (read-only __builtin__ catalog, strict tenant writes)
 ALTER TABLE approval_templates ADD COLUMN IF NOT EXISTS org_id TEXT NOT NULL DEFAULT '__builtin__';
 ALTER TABLE approval_templates ADD COLUMN IF NOT EXISTS space_id TEXT NOT NULL DEFAULT '__builtin__';
 UPDATE approval_templates SET org_id = '__builtin__', space_id = '__builtin__' WHERE is_builtin = TRUE AND (org_id = '' OR space_id = '');
@@ -17,17 +17,45 @@ CREATE INDEX IF NOT EXISTS idx_approval_templates_tenant
 ALTER TABLE approval_templates ENABLE ROW LEVEL SECURITY;
 ALTER TABLE approval_templates FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS approval_templates_tenant_isolation ON approval_templates;
-CREATE POLICY approval_templates_tenant_isolation ON approval_templates
+DROP POLICY IF EXISTS approval_templates_tenant_select ON approval_templates;
+CREATE POLICY approval_templates_tenant_select ON approval_templates
+    FOR SELECT
     USING (
         (is_builtin = TRUE AND org_id = '__builtin__' AND space_id = '__builtin__')
         OR (
-            org_id = current_setting('fdbase.org_id', true)
-            AND space_id = current_setting('fdbase.space_id', true)
+            org_id <> '' AND space_id <> ''
+            AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+            AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
         )
+    );
+DROP POLICY IF EXISTS approval_templates_tenant_insert ON approval_templates;
+CREATE POLICY approval_templates_tenant_insert ON approval_templates
+    FOR INSERT
+    WITH CHECK (
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
+    );
+DROP POLICY IF EXISTS approval_templates_tenant_update ON approval_templates;
+CREATE POLICY approval_templates_tenant_update ON approval_templates
+    FOR UPDATE
+    USING (
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     )
     WITH CHECK (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
+    );
+DROP POLICY IF EXISTS approval_templates_tenant_delete ON approval_templates;
+CREATE POLICY approval_templates_tenant_delete ON approval_templates
+    FOR DELETE
+    USING (
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     );
 
 -- 2. approval_requests: tenant columns + L1 HITL correlation + strict RLS
@@ -52,12 +80,14 @@ ALTER TABLE approval_requests FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS approval_requests_tenant_isolation ON approval_requests;
 CREATE POLICY approval_requests_tenant_isolation ON approval_requests
     USING (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     )
     WITH CHECK (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     );
 
 -- 3. approval_audit_ledger: tenant columns + O(1) head & per-request indexes + strict RLS
@@ -76,10 +106,12 @@ ALTER TABLE approval_audit_ledger FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS approval_audit_ledger_tenant_isolation ON approval_audit_ledger;
 CREATE POLICY approval_audit_ledger_tenant_isolation ON approval_audit_ledger
     USING (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     )
     WITH CHECK (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     );

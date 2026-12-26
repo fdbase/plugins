@@ -209,17 +209,32 @@ func AuditRLSMigrations(schemaName string, migrations []MigrationFile, expectedT
 			errs = append(errs, fmt.Sprintf("table %s: missing FORCE ROW LEVEL SECURITY", t))
 		}
 
-		policyRe := regexp.MustCompile(`(?is)CREATE\s+POLICY\s+[a-zA-Z0-9_]+\s+ON\s+(?:` + regexp.QuoteMeta(schemaName) + `\.)?` + qTbl + `\b(.*?);`)
-		polMatch := policyRe.FindStringSubmatch(allSQL)
-		if polMatch == nil {
+		policyRe := regexp.MustCompile(`(?is)CREATE\s+POLICY\s+([a-zA-Z0-9_]+)\s+ON\s+(?:` + regexp.QuoteMeta(schemaName) + `\.)?` + qTbl + `\b(.*?);`)
+		polMatches := policyRe.FindAllStringSubmatch(allSQL, -1)
+		if len(polMatches) == 0 {
 			errs = append(errs, fmt.Sprintf("table %s: missing CREATE POLICY", t))
 		} else {
-			polBody := polMatch[1]
-			if !strings.Contains(polBody, "current_setting('fdbase.org_id', true)") {
-				errs = append(errs, fmt.Sprintf("table %s: RLS policy missing current_setting('fdbase.org_id', true)", t))
-			}
-			if !strings.Contains(polBody, "current_setting('fdbase.space_id', true)") {
-				errs = append(errs, fmt.Sprintf("table %s: RLS policy missing current_setting('fdbase.space_id', true)", t))
+			forSelectRe := regexp.MustCompile(`(?i)\bFOR\s+SELECT\b`)
+			nullifOrgRe := regexp.MustCompile(`(?i)NULLIF\s*\(\s*current_setting\s*\(\s*'fdbase\.org_id'\s*,\s*true\s*\)\s*,\s*''\s*\)`)
+			nullifSpaceRe := regexp.MustCompile(`(?i)NULLIF\s*\(\s*current_setting\s*\(\s*'fdbase\.space_id'\s*,\s*true\s*\)\s*,\s*''\s*\)`)
+			bareOrgRe := regexp.MustCompile(`(?i)current_setting\s*\(\s*'fdbase\.org_id'\s*,\s*true\s*\)`)
+			bareSpaceRe := regexp.MustCompile(`(?i)current_setting\s*\(\s*'fdbase\.space_id'\s*,\s*true\s*\)`)
+			for _, pm := range polMatches {
+				polName := pm[1]
+				polBody := pm[2]
+				orgWrapped := len(nullifOrgRe.FindAllStringIndex(polBody, -1))
+				orgTotal := len(bareOrgRe.FindAllStringIndex(polBody, -1))
+				if orgWrapped == 0 || orgWrapped != orgTotal {
+					errs = append(errs, fmt.Sprintf("table %s policy %s: must wrap every current_setting('fdbase.org_id', true) in NULLIF(..., '')", t, polName))
+				}
+				spaceWrapped := len(nullifSpaceRe.FindAllStringIndex(polBody, -1))
+				spaceTotal := len(bareSpaceRe.FindAllStringIndex(polBody, -1))
+				if spaceWrapped == 0 || spaceWrapped != spaceTotal {
+					errs = append(errs, fmt.Sprintf("table %s policy %s: must wrap every current_setting('fdbase.space_id', true) in NULLIF(..., '')", t, polName))
+				}
+				if !forSelectRe.MatchString(polBody) && strings.Contains(polBody, "'__builtin__'") {
+					errs = append(errs, fmt.Sprintf("table %s policy %s: non-SELECT policy must not reference '__builtin__' (split read FOR SELECT vs write policies)", t, polName))
+				}
 			}
 		}
 	}

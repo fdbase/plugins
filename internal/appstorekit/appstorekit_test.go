@@ -277,6 +277,104 @@ CREATE TABLE IF NOT EXISTS demo_items (id TEXT PRIMARY KEY);
 	if err := AuditRLSMigrations("app_demo", []MigrationFile{{Name: "0001.sql", SQL: badSQL}}, []string{"demo_items"}); err == nil {
 		t.Fatalf("expected missing RLS/tenant columns to fail audit")
 	}
+
+	// Bare current_setting without NULLIF(..., '') must be rejected.
+	bareCurrentSettingSQL := `
+CREATE SCHEMA IF NOT EXISTS app_demo;
+CREATE TABLE IF NOT EXISTS demo_items (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL DEFAULT '',
+    space_id TEXT NOT NULL DEFAULT ''
+);
+ALTER TABLE demo_items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE demo_items FORCE ROW LEVEL SECURITY;
+CREATE POLICY demo_items_tenant_isolation ON demo_items
+    USING (
+        org_id = current_setting('fdbase.org_id', true)
+        AND space_id = current_setting('fdbase.space_id', true)
+    );
+`
+	if err := AuditRLSMigrations("app_demo", []MigrationFile{{Name: "0001.sql", SQL: bareCurrentSettingSQL}}, []string{"demo_items"}); err == nil {
+		t.Fatalf("expected bare current_setting without NULLIF(..., '') to fail audit")
+	}
+
+	// Single FOR ALL policy referencing '__builtin__' must be rejected (allows cross-tenant DELETE/UPDATE hijack).
+	unsafeBuiltinAllSQL := `
+CREATE SCHEMA IF NOT EXISTS app_demo;
+CREATE TABLE IF NOT EXISTS demo_catalog (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL DEFAULT '__builtin__',
+    space_id TEXT NOT NULL DEFAULT '__builtin__'
+);
+ALTER TABLE demo_catalog ENABLE ROW LEVEL SECURITY;
+ALTER TABLE demo_catalog FORCE ROW LEVEL SECURITY;
+CREATE POLICY demo_catalog_all ON demo_catalog
+    USING (
+        (org_id = '__builtin__' AND space_id = '__builtin__')
+        OR (
+            org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+            AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
+        )
+    )
+    WITH CHECK (
+        org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
+    );
+`
+	if err := AuditRLSMigrations("app_demo", []MigrationFile{{Name: "0001.sql", SQL: unsafeBuiltinAllSQL}}, []string{"demo_catalog"}); err == nil {
+		t.Fatalf("expected non-SELECT policy referencing '__builtin__' to fail audit")
+	}
+
+	// Properly split FOR SELECT (__builtin__ allowed) + FOR INSERT/UPDATE/DELETE (strict tenant) must pass.
+	safeSplitBuiltinSQL := `
+CREATE SCHEMA IF NOT EXISTS app_demo;
+CREATE TABLE IF NOT EXISTS demo_catalog (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL DEFAULT '__builtin__',
+    space_id TEXT NOT NULL DEFAULT '__builtin__'
+);
+ALTER TABLE demo_catalog ENABLE ROW LEVEL SECURITY;
+ALTER TABLE demo_catalog FORCE ROW LEVEL SECURITY;
+CREATE POLICY demo_catalog_select ON demo_catalog
+    FOR SELECT
+    USING (
+        (org_id = '__builtin__' AND space_id = '__builtin__')
+        OR (
+            org_id <> '' AND space_id <> ''
+            AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+            AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
+        )
+    );
+CREATE POLICY demo_catalog_insert ON demo_catalog
+    FOR INSERT
+    WITH CHECK (
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
+    );
+CREATE POLICY demo_catalog_update ON demo_catalog
+    FOR UPDATE
+    USING (
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
+    )
+    WITH CHECK (
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
+    );
+CREATE POLICY demo_catalog_delete ON demo_catalog
+    FOR DELETE
+    USING (
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
+    );
+`
+	if err := AuditRLSMigrations("app_demo", []MigrationFile{{Name: "0001.sql", SQL: safeSplitBuiltinSQL}}, []string{"demo_catalog"}); err != nil {
+		t.Fatalf("expected split SELECT/write __builtin__ RLS migration to pass: %v", err)
+	}
 }
 
 func TestSanitizeToneIRText(t *testing.T) {

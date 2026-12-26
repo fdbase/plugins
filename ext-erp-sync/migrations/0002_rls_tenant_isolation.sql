@@ -18,12 +18,14 @@ ALTER TABLE erp_connections FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS erp_connections_tenant_isolation ON erp_connections;
 CREATE POLICY erp_connections_tenant_isolation ON erp_connections
     USING (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     )
     WITH CHECK (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     );
 
 -- 2. erp_cursors: tenant columns + strict RLS
@@ -38,12 +40,14 @@ ALTER TABLE erp_cursors FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS erp_cursors_tenant_isolation ON erp_cursors;
 CREATE POLICY erp_cursors_tenant_isolation ON erp_cursors
     USING (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     )
     WITH CHECK (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     );
 
 -- 3. erp_sync_runs: tenant columns + strict RLS
@@ -60,12 +64,14 @@ ALTER TABLE erp_sync_runs FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS erp_sync_runs_tenant_isolation ON erp_sync_runs;
 CREATE POLICY erp_sync_runs_tenant_isolation ON erp_sync_runs
     USING (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     )
     WITH CHECK (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     );
 
 -- 4. erp_records: tenant columns + strict RLS
@@ -82,10 +88,12 @@ ALTER TABLE erp_records FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS erp_records_tenant_isolation ON erp_records;
 CREATE POLICY erp_records_tenant_isolation ON erp_records
     USING (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     )
     WITH CHECK (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     );

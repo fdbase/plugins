@@ -18,12 +18,14 @@ ALTER TABLE sandbox_settings FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS sandbox_settings_tenant_isolation ON sandbox_settings;
 CREATE POLICY sandbox_settings_tenant_isolation ON sandbox_settings
     USING (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     )
     WITH CHECK (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     );
 
 -- 2. sandbox_baselines
@@ -40,12 +42,14 @@ ALTER TABLE sandbox_baselines FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS sandbox_baselines_tenant_isolation ON sandbox_baselines;
 CREATE POLICY sandbox_baselines_tenant_isolation ON sandbox_baselines
     USING (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     )
     WITH CHECK (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     );
 
 -- 3. sandbox_snapshots
@@ -62,12 +66,14 @@ ALTER TABLE sandbox_snapshots FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS sandbox_snapshots_tenant_isolation ON sandbox_snapshots;
 CREATE POLICY sandbox_snapshots_tenant_isolation ON sandbox_snapshots
     USING (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     )
     WITH CHECK (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     );
 
 -- 4. sandbox_comparisons
@@ -84,10 +90,12 @@ ALTER TABLE sandbox_comparisons FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS sandbox_comparisons_tenant_isolation ON sandbox_comparisons;
 CREATE POLICY sandbox_comparisons_tenant_isolation ON sandbox_comparisons
     USING (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     )
     WITH CHECK (
-        org_id = current_setting('fdbase.org_id', true)
-        AND space_id = current_setting('fdbase.space_id', true)
+        org_id <> '' AND space_id <> ''
+        AND org_id = NULLIF(current_setting('fdbase.org_id', true), '')
+        AND space_id = NULLIF(current_setting('fdbase.space_id', true), '')
     );
