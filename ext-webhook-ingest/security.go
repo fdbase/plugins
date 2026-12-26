@@ -467,10 +467,19 @@ func NewSSRFSafeHTTPClient(policy SSRFPolicy, timeout time.Duration) *http.Clien
 		KeepAlive: 30 * time.Second,
 	}
 
-	_, trustedOrigin, trustedHost, trustedErr := normalizeOrigin(policy.TrustedControlPlane)
+	trustedScheme, trustedOrigin, trustedHost, trustedErr := normalizeOrigin(policy.TrustedControlPlane)
+	baseProxy := netsecutil.ProxyFunc(policy.AllowTestLoopback)
 
 	transport := &http.Transport{
-		Proxy:               netsecutil.ProxyFunc(policy.AllowTestLoopback || trustedErr == nil && trustedOrigin != ""),
+		Proxy: func(req *http.Request) (*url.URL, error) {
+			if req != nil && req.URL != nil && trustedErr == nil && trustedOrigin != "" {
+				if rScheme, rOrigin, _, err := normalizeOrigin(req.URL.String()); err == nil && rScheme == trustedScheme && rOrigin == trustedOrigin {
+					// Never route TrustedControlPlane calls (which carry X-FDBase-Plugin-Token) through ambient proxies.
+					return nil, nil
+				}
+			}
+			return baseProxy(req)
+		},
 		MaxIdleConns:        16,
 		IdleConnTimeout:     60 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second,

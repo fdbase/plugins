@@ -20,6 +20,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/fdbase/plugins/internal/channelkit"
+	"github.com/fdbase/plugins/internal/netsecutil"
 )
 
 const (
@@ -428,55 +429,24 @@ func validateSocketModeURL(rawWSURL, apiBase string) error {
 	return nil
 }
 
-func dialSlackSocketModeWS(ctx context.Context, wsURL, apiBase, appToken string) (*websocket.Conn, func(), error) {
+func newSlackSocketModeTransport(enforcePublicIP bool) *http.Transport {
 	baseDialer := &net.Dialer{
 		Timeout:   5 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
-	enforcePublicIP := isDefaultSlackAPIBase(apiBase)
-
-	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+	allowPrivate := !enforcePublicIP
+	return &http.Transport{
+		Proxy: netsecutil.ProxyFunc(allowPrivate),
 		TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS12,
 		},
-		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
-			if !enforcePublicIP {
-				return baseDialer.DialContext(dctx, network, addr)
-			}
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, fmt.Errorf("invalid socket mode dial address")
-			}
-			if ip, err := netip.ParseAddr(host); err == nil {
-				if isBlockedSocketIP(ip) {
-					return nil, fmt.Errorf("socket mode blocked non-public IP %s", ip.String())
-				}
-				return baseDialer.DialContext(dctx, network, net.JoinHostPort(ip.String(), port))
-			}
-			resolved, err := net.DefaultResolver.LookupIPAddr(dctx, host)
-			if err != nil || len(resolved) == 0 {
-				return nil, fmt.Errorf("socket mode dns lookup failed for %q", host)
-			}
-			safeIPs := make([]netip.Addr, 0, len(resolved))
-			for _, r := range resolved {
-				addrIP, ok := netip.AddrFromSlice(r.IP)
-				if !ok || isBlockedSocketIP(addrIP) {
-					return nil, fmt.Errorf("socket mode blocked resolved non-public IP for %q", host)
-				}
-				safeIPs = append(safeIPs, addrIP.Unmap())
-			}
-			var lastErr error
-			for _, ip := range safeIPs {
-				conn, dErr := baseDialer.DialContext(dctx, network, net.JoinHostPort(ip.String(), port))
-				if dErr == nil {
-					return conn, nil
-				}
-				lastErr = dErr
-			}
-			return nil, lastErr
-		},
+		DialContext: netsecutil.SafeDialContext(baseDialer, allowPrivate),
 	}
+}
+
+func dialSlackSocketModeWS(ctx context.Context, wsURL, apiBase, appToken string) (*websocket.Conn, func(), error) {
+	enforcePublicIP := isDefaultSlackAPIBase(apiBase)
+	transport := newSlackSocketModeTransport(enforcePublicIP)
 
 	dialClient := &http.Client{
 		Transport:     transport,
