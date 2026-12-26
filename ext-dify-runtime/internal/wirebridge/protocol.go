@@ -46,8 +46,23 @@ const (
 	CodeMethodNotFound = -32601
 	CodeInvalidParams  = -32602
 	CodeInternalError  = -32603
+	CodeServerBusy     = -32001
 	CodeCanceled       = -32800
 )
+
+// RPCCancelParams is received on rpc.cancel to abort an in-flight RPC by request ID.
+type RPCCancelParams struct {
+	ID        uint64 `json:"id,omitempty"`
+	RequestID uint64 `json:"request_id,omitempty"`
+}
+
+// TargetID returns the JSON-RPC request ID targeted for cancellation.
+func (p RPCCancelParams) TargetID() uint64 {
+	if p.ID != 0 {
+		return p.ID
+	}
+	return p.RequestID
+}
 
 // RPCError is a JSON-RPC 2.0 structured error object.
 type RPCError struct {

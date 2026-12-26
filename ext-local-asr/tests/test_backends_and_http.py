@@ -199,6 +199,97 @@ def test_form_a_mac_sidecar_zero_resident_vram_and_unload_on_error(tmp_path: pat
     assert rt_fail.is_model_loaded is False
 
 
+def test_mac_tier_c_queue_depth_hysteresis_avoids_unload_while_queued(tmp_path: pathlib.Path):
+    """When idle_unload_sec == 0 (Mac Tier C), queued requests reuse warm weights and unload only when drained."""
+    import threading
+
+    audio = tmp_path / "queued.wav"
+    audio.write_bytes(b"RIFF0000")
+
+    first_started = threading.Event()
+    allow_first_finish = threading.Event()
+    second_started = threading.Event()
+    unload_count_when_second_started: list[int] = []
+    call_idx = {"n": 0}
+
+    asr = _TrackingASRBackend()
+    diar = _TrackingDiarizerBackend()
+
+    class _BarrierCoreService(_FakeCoreService):
+        def transcribe_stateless(self, audio_path, *, asr_backend=None, diarizer_backend=None, **kwargs):
+            call_idx["n"] += 1
+            idx = call_idx["n"]
+            if idx == 1:
+                if asr_backend is not None and not asr_backend.loaded:
+                    asr_backend.load()
+                if diarizer_backend is not None:
+                    diarizer_backend.diarize(audio_path)
+                first_started.set()
+                assert allow_first_finish.wait(timeout=3.0)
+            else:
+                unload_count_when_second_started.append(asr.unload_calls)
+                second_started.set()
+                if asr_backend is not None and not asr_backend.loaded:
+                    asr_backend.load()
+                if diarizer_backend is not None:
+                    diarizer_backend.diarize(audio_path)
+            return {
+                "segments": [],
+                "raw_segments": [],
+                "text": f"call-{idx}",
+                "speaker_centroids": {},
+                "speaker_matches": {},
+                "corrections_applied": [],
+                "embedding_model_id": "campp-192-v1",
+                "duration_sec": 1.0,
+            }
+
+    cfg = PluginConfig(deployment_mode="mac_sidecar", idle_unload_sec=0)
+    rt = DualFormASRRuntime(
+        cfg,
+        core_service=_BarrierCoreService(),
+        asr_backend_factory=lambda: asr,
+        diarizer_backend_factory=lambda: diar,
+    )
+
+    results: list[dict] = []
+    errors: list[BaseException] = []
+
+    def run_job():
+        try:
+            results.append(rt.transcribe(audio))
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=run_job)
+    t1.start()
+    assert first_started.wait(timeout=3.0)
+
+    # Start second job while job 1 holds rt._lock; wait until job 2 registers in _pending_jobs.
+    t2 = threading.Thread(target=run_job)
+    t2.start()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and int(rt.health_details()["queued_jobs"]) < 2:
+        time.sleep(0.01)
+    assert int(rt.health_details()["queued_jobs"]) == 2
+
+    # Let job 1 finish: because job 2 is queued, weights MUST NOT unload between jobs!
+    allow_first_finish.set()
+    t1.join(timeout=3.0)
+    t2.join(timeout=3.0)
+
+    assert errors == []
+    assert len(results) == 2
+    assert second_started.is_set()
+    assert unload_count_when_second_started == [0]
+    assert asr.load_calls == 1
+    # Once queue drains to 0, Mac Tier C unloads immediately to keep 0 resident VRAM.
+    assert asr.unload_calls == 1
+    assert diar.unload_calls == 1
+    assert rt.is_model_loaded is False
+    assert rt.health_details()["queued_jobs"] == "0"
+
+
 def test_real_local_asr_service_contract_if_available(tmp_path: pathlib.Path):
     """Cross-repo contract test against real `local_asr.service` when available on PYTHONPATH."""
     try:

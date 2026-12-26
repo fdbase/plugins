@@ -27,6 +27,8 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/netsecutil"
+	"golang.org/x/sync/singleflight"
 )
 
 //go:embed fdbase-extension.json
@@ -59,6 +61,10 @@ type Config struct {
 	Token             string
 	APIBaseURL        string
 	TokenURL          string
+	FDBaseInternalURL string
+	VFSUploadURL      string
+	VFSHTTPClient     *http.Client
+	MaxMediaSizeBytes int64
 	HeartbeatInterval time.Duration
 	HTTPClient        *http.Client
 	AllowCustomBase   bool // test seam for httptest loopback servers
@@ -71,9 +77,12 @@ type Connector struct {
 	manifest   *extsdk.ManifestV2
 	client     *wireclient.Client
 	httpClient *http.Client
+	vfsClient  *netsecutil.VFSStreamClient
 
-	tokenMu    sync.Mutex
-	tokenCache map[string]cachedGDriveToken
+	tokenMu        sync.Mutex
+	tokenCache     map[string]cachedGDriveToken
+	rotatedRefresh map[string]string
+	tokenFlight    singleflight.Group
 }
 
 // NewConnector validates the embedded manifest and builds a Google Drive connector sidecar.
@@ -124,10 +133,21 @@ func NewConnector(cfg Config) (*Connector, error) {
 		mCopy.Runtime.Transport = extsdk.TransportReverseWS
 	}
 
+	vfsOrigin := strings.TrimSpace(cfg.FDBaseInternalURL)
+	if vfsOrigin == "" && strings.TrimSpace(cfg.VFSUploadURL) != "" {
+		vfsOrigin = netsecutil.DeriveOriginFromEndpoint(cfg.VFSUploadURL)
+	}
+	if vfsOrigin == "" && strings.TrimSpace(cfg.Endpoint) != "" {
+		vfsOrigin = netsecutil.DeriveOriginFromEndpoint(cfg.Endpoint)
+	}
+	vfsClient := netsecutil.NewVFSStreamClient(vfsOrigin, cfg.Token, 0, cfg.VFSHTTPClient)
+
 	c := &Connector{
-		cfg:        cfg,
-		manifest:   &mCopy,
-		httpClient: hc,
+		cfg:            cfg,
+		manifest:       &mCopy,
+		httpClient:     hc,
+		vfsClient:      vfsClient,
+		rotatedRefresh: make(map[string]string),
 	}
 
 	c.client = wireclient.New(wireclient.Config{
@@ -138,6 +158,7 @@ func NewConnector(cfg Config) (*Connector, error) {
 		SocketPath:        cfg.SocketPath,
 		Token:             cfg.Token,
 		HeartbeatInterval: cfg.HeartbeatInterval,
+		Reconnect:         true,
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			extsdk.CapabilityKBConnector,
@@ -324,143 +345,188 @@ func (c *Connector) fetchAccessToken(ctx context.Context, tokenURL string, cfg m
 		c.tokenMu.Unlock()
 	}
 
-	secretVals := collectSecretValues(secrets)
-	authMode, _ := cfg["auth_mode"].(string)
-	saEmail, _ := cfg["service_account_email"].(string)
-	saKey := strings.TrimSpace(secrets["service_account_private_key"])
-	clientID, _ := cfg["client_id"].(string)
-	if strings.TrimSpace(clientID) == "" {
-		clientID = secrets["client_id"]
-	}
-	clientSecret := strings.TrimSpace(secrets["client_secret"])
-	refreshToken := strings.TrimSpace(secrets["refresh_token"])
-	staticAccess := strings.TrimSpace(secrets["access_token"])
-
-	isSA := strings.EqualFold(strings.TrimSpace(authMode), "service_account") || (strings.TrimSpace(saEmail) != "" && saKey != "")
-
-	if !isSA && refreshToken == "" && staticAccess != "" {
-		return gdriveTokenResult{Token: staticAccess}, nil
-	}
-
-	form := url.Values{}
-	if isSA {
-		if strings.TrimSpace(saEmail) == "" || saKey == "" {
-			return gdriveTokenResult{ReauthRequired: true}, errors.New("gdrive service_account_email and service_account_private_key are required")
+	doFetch := func() (gdriveTokenResult, error) {
+		now := c.cfg.Now()
+		if useCache {
+			c.tokenMu.Lock()
+			if cached, ok := c.tokenCache[cacheKey]; ok && now.Before(cached.expires) {
+				c.tokenMu.Unlock()
+				return gdriveTokenResult{Token: cached.token}, nil
+			}
+			c.tokenMu.Unlock()
 		}
-		subject, _ := cfg["delegated_subject"].(string)
-		assertion, err := buildServiceAccountAssertion(strings.TrimSpace(saEmail), saKey, subject, tokenURL, now)
-		if err != nil {
-			return gdriveTokenResult{ReauthRequired: true}, errors.New(scrubSecrets(err.Error(), secretVals...))
+
+		secretVals := collectSecretValues(secrets)
+		authMode, _ := cfg["auth_mode"].(string)
+		saEmail, _ := cfg["service_account_email"].(string)
+		saKey := strings.TrimSpace(secrets["service_account_private_key"])
+		clientID, _ := cfg["client_id"].(string)
+		if strings.TrimSpace(clientID) == "" {
+			clientID = secrets["client_id"]
 		}
-		form.Set("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
-		form.Set("assertion", assertion)
-	} else {
-		if strings.TrimSpace(clientID) == "" || refreshToken == "" {
-			return gdriveTokenResult{ReauthRequired: true}, errors.New("gdrive requires (client_id + refresh_token), access_token, or service_account credentials")
+		clientSecret := strings.TrimSpace(secrets["client_secret"])
+		refreshToken := strings.TrimSpace(secrets["refresh_token"])
+		// Honor any previously provider-rotated refresh_token for this cacheKey.
+		if refreshToken != "" {
+			c.tokenMu.Lock()
+			if rotated := strings.TrimSpace(c.rotatedRefresh[cacheKey]); rotated != "" {
+				refreshToken = rotated
+				secretVals = append(secretVals, rotated)
+			}
+			c.tokenMu.Unlock()
 		}
-		form.Set("grant_type", "refresh_token")
-		form.Set("client_id", strings.TrimSpace(clientID))
-		if clientSecret != "" {
-			form.Set("client_secret", clientSecret)
+		staticAccess := strings.TrimSpace(secrets["access_token"])
+
+		isSA := strings.EqualFold(strings.TrimSpace(authMode), "service_account") || (strings.TrimSpace(saEmail) != "" && saKey != "")
+
+		if !isSA && refreshToken == "" && staticAccess != "" {
+			return gdriveTokenResult{Token: staticAccess}, nil
 		}
-		form.Set("refresh_token", refreshToken)
-	}
-	encodedForm := form.Encode()
 
-	makeReq := func() (*http.Request, error) {
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(encodedForm))
-		if reqErr != nil {
-			return nil, reqErr
+		form := url.Values{}
+		if isSA {
+			if strings.TrimSpace(saEmail) == "" || saKey == "" {
+				return gdriveTokenResult{ReauthRequired: true}, errors.New("gdrive service_account_email and service_account_private_key are required")
+			}
+			subject, _ := cfg["delegated_subject"].(string)
+			assertion, err := buildServiceAccountAssertion(strings.TrimSpace(saEmail), saKey, subject, tokenURL, now)
+			if err != nil {
+				return gdriveTokenResult{ReauthRequired: true}, errors.New(scrubSecrets(err.Error(), secretVals...))
+			}
+			form.Set("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
+			form.Set("assertion", assertion)
+		} else {
+			if strings.TrimSpace(clientID) == "" || refreshToken == "" {
+				return gdriveTokenResult{ReauthRequired: true}, errors.New("gdrive requires (client_id + refresh_token), access_token, or service_account credentials")
+			}
+			form.Set("grant_type", "refresh_token")
+			form.Set("client_id", strings.TrimSpace(clientID))
+			if clientSecret != "" {
+				form.Set("client_secret", clientSecret)
+			}
+			form.Set("refresh_token", refreshToken)
 		}
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		return req, nil
-	}
+		encodedForm := form.Encode()
 
-	var (
-		resp *http.Response
-		err  error
-	)
-	if useCache {
-		resp, err = doWithRateLimitRetry(ctx, c.httpClient, makeReq, secretVals...)
-	} else {
-		var req *http.Request
-		req, err = makeReq()
-		if err == nil {
-			resp, err = c.httpClient.Do(req)
+		makeReq := func() (*http.Request, error) {
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(encodedForm))
+			if reqErr != nil {
+				return nil, reqErr
+			}
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			return req, nil
 		}
-	}
-	if err != nil {
-		return gdriveTokenResult{}, errors.New(scrubSecrets(err.Error(), secretVals...))
-	}
-	defer resp.Body.Close()
 
-	remaining, resetAt := parseRateLimitHeaders(resp.Header, now, 100)
-	if resp.StatusCode == http.StatusTooManyRequests {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return gdriveTokenResult{
-			RateLimited:        true,
-			RateLimitRemaining: 0,
-			RateLimitResetAt:   resetAt,
-		}, errors.New("gdrive token endpoint rate limited (HTTP 429)")
-	}
-
-	raw, readErr := readBoundedBody(resp.Body, maxGDriveRespBytes)
-	if readErr != nil {
-		return gdriveTokenResult{}, errors.New(scrubSecrets(readErr.Error(), secretVals...))
-	}
-
-	var parsed struct {
-		AccessToken      string `json:"access_token"`
-		ExpiresIn        int64  `json:"expires_in"`
-		Error            string `json:"error"`
-		ErrorDescription string `json:"error_description"`
-	}
-	_ = json.Unmarshal(raw, &parsed)
-	if parsed.AccessToken != "" {
-		secretVals = append(secretVals, parsed.AccessToken)
-	}
-	safeDesc := scrubSecrets(parsed.ErrorDescription, secretVals...)
-
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
-		parsed.Error == "invalid_grant" || parsed.Error == "invalid_client" || parsed.Error == "unauthorized_client" {
-		return gdriveTokenResult{ReauthRequired: true}, fmt.Errorf("gdrive authentication failed (%s): %s", parsed.Error, safeDesc)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 || strings.TrimSpace(parsed.AccessToken) == "" {
-		return gdriveTokenResult{}, fmt.Errorf("gdrive token endpoint returned status=%d error=%s: %s", resp.StatusCode, parsed.Error, safeDesc)
-	}
-
-	ttl := time.Duration(parsed.ExpiresIn) * time.Second
-	if ttl > 60*time.Second {
-		ttl -= 60 * time.Second
-	} else if ttl <= 0 {
-		ttl = 5 * time.Minute
-	}
-
-	c.tokenMu.Lock()
-	if c.tokenCache == nil {
-		c.tokenCache = make(map[string]cachedGDriveToken)
-	}
-	if len(c.tokenCache) >= maxGDriveTokenCacheSize {
-		for k, v := range c.tokenCache {
-			if !now.Before(v.expires) {
-				delete(c.tokenCache, k)
+		var (
+			resp *http.Response
+			err  error
+		)
+		if useCache {
+			resp, err = doWithRateLimitRetry(ctx, c.httpClient, makeReq, secretVals...)
+		} else {
+			var req *http.Request
+			req, err = makeReq()
+			if err == nil {
+				resp, err = c.httpClient.Do(req)
 			}
 		}
-		if len(c.tokenCache) >= maxGDriveTokenCacheSize {
-			clear(c.tokenCache)
+		if err != nil {
+			return gdriveTokenResult{}, errors.New(scrubSecrets(err.Error(), secretVals...))
 		}
-	}
-	c.tokenCache[cacheKey] = cachedGDriveToken{
-		token:   parsed.AccessToken,
-		expires: now.Add(ttl),
-	}
-	c.tokenMu.Unlock()
+		defer resp.Body.Close()
 
-	return gdriveTokenResult{
-		Token:              parsed.AccessToken,
-		RateLimitRemaining: remaining,
-		RateLimitResetAt:   resetAt,
-	}, nil
+		remaining, resetAt := parseRateLimitHeaders(resp.Header, now, 100)
+		if resp.StatusCode == http.StatusTooManyRequests {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			return gdriveTokenResult{
+				RateLimited:        true,
+				RateLimitRemaining: 0,
+				RateLimitResetAt:   resetAt,
+			}, errors.New("gdrive token endpoint rate limited (HTTP 429)")
+		}
+
+		raw, readErr := readBoundedBody(resp.Body, maxGDriveRespBytes)
+		if readErr != nil {
+			return gdriveTokenResult{}, errors.New(scrubSecrets(readErr.Error(), secretVals...))
+		}
+
+		var parsed struct {
+			AccessToken      string `json:"access_token"`
+			RefreshToken     string `json:"refresh_token"`
+			ExpiresIn        int64  `json:"expires_in"`
+			Error            string `json:"error"`
+			ErrorDescription string `json:"error_description"`
+		}
+		_ = json.Unmarshal(raw, &parsed)
+		if parsed.AccessToken != "" {
+			secretVals = append(secretVals, parsed.AccessToken)
+		}
+		if parsed.RefreshToken != "" {
+			secretVals = append(secretVals, parsed.RefreshToken)
+		}
+		safeDesc := scrubSecrets(parsed.ErrorDescription, secretVals...)
+
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
+			parsed.Error == "invalid_grant" || parsed.Error == "invalid_client" || parsed.Error == "unauthorized_client" {
+			return gdriveTokenResult{ReauthRequired: true}, fmt.Errorf("gdrive authentication failed (%s): %s", parsed.Error, safeDesc)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 || strings.TrimSpace(parsed.AccessToken) == "" {
+			return gdriveTokenResult{}, fmt.Errorf("gdrive token endpoint returned status=%d error=%s: %s", resp.StatusCode, parsed.Error, safeDesc)
+		}
+
+		ttl := time.Duration(parsed.ExpiresIn) * time.Second
+		if ttl > 60*time.Second {
+			ttl -= 60 * time.Second
+		} else if ttl <= 0 {
+			ttl = 5 * time.Minute
+		}
+
+		c.tokenMu.Lock()
+		if c.tokenCache == nil {
+			c.tokenCache = make(map[string]cachedGDriveToken)
+		}
+		if len(c.tokenCache) >= maxGDriveTokenCacheSize {
+			for k, v := range c.tokenCache {
+				if !now.Before(v.expires) {
+					delete(c.tokenCache, k)
+				}
+			}
+			if len(c.tokenCache) >= maxGDriveTokenCacheSize {
+				clear(c.tokenCache)
+			}
+		}
+		c.tokenCache[cacheKey] = cachedGDriveToken{
+			token:   parsed.AccessToken,
+			expires: now.Add(ttl),
+		}
+		if rotated := strings.TrimSpace(parsed.RefreshToken); rotated != "" {
+			if c.rotatedRefresh == nil {
+				c.rotatedRefresh = make(map[string]string)
+			}
+			if len(c.rotatedRefresh) >= maxGDriveTokenCacheSize {
+				clear(c.rotatedRefresh)
+			}
+			c.rotatedRefresh[cacheKey] = rotated
+		}
+		c.tokenMu.Unlock()
+
+		return gdriveTokenResult{
+			Token:              parsed.AccessToken,
+			RateLimitRemaining: remaining,
+			RateLimitResetAt:   resetAt,
+		}, nil
+	}
+
+	if !useCache {
+		return doFetch()
+	}
+	v, err, _ := c.tokenFlight.Do(cacheKey, func() (any, error) {
+		return doFetch()
+	})
+	if res, ok := v.(gdriveTokenResult); ok {
+		return res, err
+	}
+	return gdriveTokenResult{}, err
 }
 
 func (c *Connector) probeHealth(ctx context.Context, in extsdk.ConnectorHealthProbeInput) extsdk.ConnectorHealthProbeOutput {
@@ -850,12 +916,42 @@ fetchLoop:
 				if exportMime != "" {
 					attMime = exportMime
 				}
-				attachments = append(attachments, extsdk.ConnectorAttachmentRef{
-					StreamURL: cleanStreamURL,
-					Filename:  fname,
-					MimeType:  attMime,
-					SizeBytes: sizeBytes,
-				})
+				if c.vfsClient != nil && c.vfsClient.PinnedOrigin() != "" {
+					if ref, tErr := netsecutil.TransferAuthenticatedAttachment(
+						fetchCtx,
+						c.httpClient,
+						c.vfsClient,
+						streamURL,
+						"Bearer "+token,
+						nil,
+						netsecutil.AttachmentUploadMeta{
+							SpaceSlug: in.SpaceSlug,
+							FileToken: file.ID,
+							Filename:  fname,
+							MimeType:  attMime,
+							ETag:      strings.TrimSpace(file.Version),
+							UploadURL: c.cfg.VFSUploadURL,
+						},
+						c.cfg.MaxMediaSizeBytes,
+						secretVals...,
+					); tErr == nil {
+						attachments = append(attachments, *ref)
+					} else {
+						attachments = append(attachments, extsdk.ConnectorAttachmentRef{
+							StreamURL: cleanStreamURL,
+							Filename:  fname,
+							MimeType:  attMime,
+							SizeBytes: sizeBytes,
+						})
+					}
+				} else {
+					attachments = append(attachments, extsdk.ConnectorAttachmentRef{
+						StreamURL: cleanStreamURL,
+						Filename:  fname,
+						MimeType:  attMime,
+						SizeBytes: sizeBytes,
+					})
+				}
 			}
 
 			contentMD := ""
@@ -1127,7 +1223,7 @@ func (c *Connector) resolveACL(in extsdk.ConnectorResolveACLInput) *extsdk.Conne
 			if dom != "" {
 				mappings = append(mappings, extsdk.ExternalACLSubjectMapping{
 					ExternalPrincipal: p,
-					SubjectType:       "org",
+					SubjectType:       "department",
 					Provider:          "gdrive",
 					ExternalID:        dom,
 				})

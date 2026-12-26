@@ -343,8 +343,13 @@ func TestM365Connector_OAuth_DeltaPagination_ACLMirror_And_ScrubSecrets(t *testi
 	if len(aclOut.Mappings) != 4 {
 		t.Fatalf("expected 4 ACL mappings, got %+v", aclOut.Mappings)
 	}
-	if aclOut.Mappings[0].Provider != "m365" || aclOut.Mappings[0].TenantKey != "tenant-corp" || aclOut.Mappings[1].SubjectType != "department" || aclOut.Mappings[3].SubjectType != "org" {
+	if aclOut.Mappings[0].Provider != "m365" || aclOut.Mappings[0].TenantKey != "tenant-corp" || aclOut.Mappings[1].SubjectType != "department" || aclOut.Mappings[3].SubjectType != "department" {
 		t.Fatalf("unexpected ACL mappings: %+v", aclOut.Mappings)
+	}
+	for i, m := range aclOut.Mappings {
+		if err := m.Validate(); err != nil {
+			t.Fatalf("ACL mapping %d failed Validate(): %v (%+v)", i, err, m)
+		}
 	}
 
 	// 7. Concurrent syncDelta calls under -race.

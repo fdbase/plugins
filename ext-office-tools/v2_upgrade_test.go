@@ -633,7 +633,7 @@ func TestPPTX_CorporateMasterTemplateFill_And_AppendSemanticCards(t *testing.T) 
 	}))
 	defer srv.Close()
 
-	plug, err := NewPlugin(Config{})
+	plug, err := NewPlugin(Config{FDBaseInternalURL: srv.URL})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
 	}

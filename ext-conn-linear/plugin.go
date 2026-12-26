@@ -20,11 +20,77 @@ import (
 var embeddedManifest []byte
 
 const (
-	defaultLinearSlug    = "ext-conn-linear"
-	defaultLinearBaseURL = "https://api.linear.app"
-	capDataConnectorV1   = "cap.data.connector/v1"
-	maxLinearRespBytes   = 4 << 20
+	defaultLinearSlug     = "ext-conn-linear"
+	defaultLinearBaseURL  = "https://api.linear.app"
+	capDataConnectorV1    = "cap.data.connector/v1"
+	maxLinearRespBytes    = 4 << 20
+	defaultCursorLookback = 5 * time.Second
 )
+
+type linearOpaqueCursor struct {
+	After string `json:"after"`
+	Since string `json:"since,omitempty"`
+	Max   string `json:"max,omitempty"`
+}
+
+func encodeLinearOpaqueCursor(c linearOpaqueCursor) string {
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return c.After
+	}
+	return string(raw)
+}
+
+func decodeLinearOpaqueCursor(raw string) (linearOpaqueCursor, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return linearOpaqueCursor{}, false
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var parsed linearOpaqueCursor
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil && strings.TrimSpace(parsed.After) != "" {
+			parsed.After = strings.TrimSpace(parsed.After)
+			parsed.Since = strings.TrimSpace(parsed.Since)
+			parsed.Max = strings.TrimSpace(parsed.Max)
+			return parsed, true
+		}
+	}
+	return linearOpaqueCursor{After: trimmed}, false
+}
+
+func applyLookbackRFC3339(raw string, lookback time.Duration) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || lookback <= 0 {
+		return s
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			rewound := t.UTC().Add(-lookback)
+			if rewound.Nanosecond() == 0 {
+				return rewound.Format(time.RFC3339)
+			}
+			return rewound.Format(time.RFC3339Nano)
+		}
+	}
+	return s
+}
+
+func isNewerTimestamp(candidate, current string) bool {
+	c := strings.TrimSpace(candidate)
+	cur := strings.TrimSpace(current)
+	if c == "" {
+		return false
+	}
+	if cur == "" {
+		return true
+	}
+	tc, errC := time.Parse(time.RFC3339Nano, c)
+	tCur, errCur := time.Parse(time.RFC3339Nano, cur)
+	if errC == nil && errCur == nil {
+		return tc.After(tCur)
+	}
+	return c > cur
+}
 
 // Config configures the Linear Tier C bidirectional data connector.
 type Config struct {
@@ -39,6 +105,7 @@ type Config struct {
 	HTTPClient        *http.Client
 	AllowCustomBase   bool
 	Now               func() time.Time
+	AntiLoopTTL       time.Duration
 }
 
 // Connector implements cap.data.connector/v1 for Linear over ext/wire v2.
@@ -48,6 +115,8 @@ type Connector struct {
 	client     *wireclient.Client
 	httpClient *http.Client
 	nowFn      func() time.Time
+	loopGuard  *antiLoopGuard
+	idemCache  *writebackIdemCache
 }
 
 // NewConnector builds a configured Linear bidirectional connector sidecar.
@@ -102,6 +171,8 @@ func NewConnector(cfg Config) (*Connector, error) {
 		manifest:   &mCopy,
 		httpClient: hc,
 		nowFn:      nowFn,
+		loopGuard:  newAntiLoopGuard(cfg.AntiLoopTTL, nowFn),
+		idemCache:  newWritebackIdemCache(defaultWritebackIdemTTL, nowFn),
 	}
 
 	c.client = wireclient.New(wireclient.Config{
@@ -112,6 +183,7 @@ func NewConnector(cfg Config) (*Connector, error) {
 		SocketPath:        cfg.SocketPath,
 		Token:             cfg.Token,
 		HeartbeatInterval: cfg.HeartbeatInterval,
+		Reconnect:         true,
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			capDataConnectorV1,
@@ -228,17 +300,38 @@ func (c *Connector) handleSyncBatch(
 	}
 
 	var (
-		prevAfter   string
-		sinceCursor string
+		prevAfter     string
+		baseWatermark string
+		filterSince   string
+		maxUpdated    string
 	)
 	if req.Cursor != nil {
-		prevAfter = strings.TrimSpace(req.Cursor.OpaqueToken)
-		sinceCursor = strings.TrimSpace(req.Cursor.Value)
+		if req.SyncMode != extsdk.SyncModeFullRefresh {
+			baseWatermark = strings.TrimSpace(req.Cursor.Value)
+		}
+		pageCursor, structured := decodeLinearOpaqueCursor(req.Cursor.OpaqueToken)
+		prevAfter = pageCursor.After
+		if prevAfter != "" {
+			if structured {
+				filterSince = pageCursor.Since
+			} else {
+				filterSince = baseWatermark
+			}
+			maxUpdated = baseWatermark
+			if isNewerTimestamp(pageCursor.Max, maxUpdated) {
+				maxUpdated = pageCursor.Max
+			}
+		} else {
+			maxUpdated = baseWatermark
+			if baseWatermark != "" {
+				filterSince = applyLookbackRFC3339(baseWatermark, defaultCursorLookback)
+			}
+		}
 	}
 
 	filter := map[string]any{}
-	if sinceCursor != "" {
-		filter["updatedAt"] = map[string]any{"gte": sinceCursor}
+	if filterSince != "" {
+		filter["updatedAt"] = map[string]any{"gte": filterSince}
 	}
 	if teamID := configString(req.Config, "team_id"); teamID != "" {
 		filter["team"] = map[string]any{"id": map[string]any{"eq": teamID}}
@@ -284,7 +377,6 @@ func (c *Connector) handleSyncBatch(
 	nodes := gqlResp.Data.Issues.Nodes
 	records := make([]extsdk.ProjectedRecord, 0, len(nodes))
 	deletedCount := 0
-	maxUpdated := sinceCursor
 
 	for _, iss := range nodes {
 		if strings.TrimSpace(iss.ID) == "" {
@@ -295,7 +387,7 @@ func (c *Connector) handleSyncBatch(
 			deletedCount++
 		}
 		records = append(records, rec)
-		if iss.UpdatedAt > maxUpdated {
+		if isNewerTimestamp(iss.UpdatedAt, maxUpdated) {
 			maxUpdated = iss.UpdatedAt
 		}
 	}
@@ -306,16 +398,26 @@ func (c *Connector) handleSyncBatch(
 		hasMore = false
 		endCursor = ""
 	}
-	if !hasMore {
-		endCursor = ""
+
+	nextCursorValue := maxUpdated
+	nextOpaque := ""
+	if hasMore {
+		// Pin original watermark in NextCursor.Value until pagination finishes;
+		// carry pinned filterSince + running maxUpdated in OpaqueToken so DESC pages never drop older items.
+		nextCursorValue = baseWatermark
+		nextOpaque = encodeLinearOpaqueCursor(linearOpaqueCursor{
+			After: endCursor,
+			Since: filterSince,
+			Max:   maxUpdated,
+		})
 	}
 
 	return &extsdk.SyncBatchResponse{
 		Records: records,
 		NextCursor: &extsdk.SyncCursor{
 			Column:      "updatedAt",
-			Value:       maxUpdated,
-			OpaqueToken: endCursor,
+			Value:       nextCursorValue,
+			OpaqueToken: nextOpaque,
 			UpdatedAt:   now,
 		},
 		HasMore: hasMore,
@@ -412,16 +514,16 @@ func (c *Connector) handleIngestWebhook(
 				Reason:     "malformed linear Issue webhook data",
 			}, nil
 		}
-		if origin := extractOriginTag(iss.Description); origin != "" {
+		deleted := action == "remove" || iss.Trashed || strings.TrimSpace(iss.ArchivedAt) != ""
+		if !deleted && c.isLinearIssueEcho(iss) {
 			return &extsdk.IngestWebhookResponse{
 				Verified:   true,
 				DeliveryID: deliveryID,
 				EventType:  "Issue." + action,
-				OriginTag:  origin,
 				Ignored:    true,
+				Reason:     "suppressed echo matching recent FDBase writeback (TTL)",
 			}, nil
 		}
-		deleted := action == "remove" || iss.Trashed || strings.TrimSpace(iss.ArchivedAt) != ""
 		rec := mapLinearIssueToProjectedRecord(iss, req.SourceTable, req.Config, now, deleted)
 		return &extsdk.IngestWebhookResponse{
 			Verified:   true,
@@ -441,16 +543,16 @@ func (c *Connector) handleIngestWebhook(
 				Reason:     "malformed linear Comment webhook data",
 			}, nil
 		}
-		if origin := extractOriginTag(comm.Body); origin != "" {
+		deleted := action == "remove"
+		if !deleted && c.isLinearCommentEcho(comm) {
 			return &extsdk.IngestWebhookResponse{
 				Verified:   true,
 				DeliveryID: deliveryID,
 				EventType:  "Comment." + action,
-				OriginTag:  origin,
 				Ignored:    true,
+				Reason:     "suppressed echo matching recent FDBase writeback (TTL)",
 			}, nil
 		}
-		deleted := action == "remove"
 		rec := mapLinearCommentToProjectedRecord(comm, req.SourceTable, now, deleted)
 		return &extsdk.IngestWebhookResponse{
 			Verified:   true,
@@ -469,6 +571,69 @@ func (c *Connector) handleIngestWebhook(
 	}
 }
 
+func (c *Connector) recordLinearIssueWriteback(iss linearIssue) {
+	if c.loopGuard == nil || strings.TrimSpace(iss.ID) == "" {
+		return
+	}
+	entityKey := "issue:" + strings.TrimSpace(iss.ID)
+	for _, h := range computeLinearIssueLoopHashes(iss) {
+		c.loopGuard.Record(entityKey, h)
+	}
+}
+
+func (c *Connector) isLinearIssueEcho(iss linearIssue) bool {
+	if c.loopGuard == nil || strings.TrimSpace(iss.ID) == "" {
+		return false
+	}
+	entityKey := "issue:" + strings.TrimSpace(iss.ID)
+	for _, h := range computeLinearIssueLoopHashes(iss) {
+		if c.loopGuard.IsSuppressed(entityKey, h) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Connector) recordLinearCommentWriteback(commentID, issueID, body string) {
+	if c.loopGuard == nil {
+		return
+	}
+	h := computeLinearCommentLoopHash(body)
+	if cid := strings.TrimSpace(commentID); cid != "" {
+		c.loopGuard.Record("comment:"+cid, h)
+	}
+	if iid := strings.TrimSpace(issueID); iid != "" {
+		c.loopGuard.Record("comment_issue:"+iid, h)
+	}
+}
+
+func (c *Connector) isLinearCommentEcho(comm linearComment) bool {
+	if c.loopGuard == nil {
+		return false
+	}
+	h := computeLinearCommentLoopHash(comm.Body)
+	if cid := strings.TrimSpace(comm.ID); cid != "" && c.loopGuard.IsSuppressed("comment:"+cid, h) {
+		return true
+	}
+	issueID := strings.TrimSpace(comm.IssueID)
+	if issueID == "" && comm.Issue != nil {
+		issueID = strings.TrimSpace(comm.Issue.ID)
+	}
+	if issueID != "" && c.loopGuard.IsSuppressed("comment_issue:"+issueID, h) {
+		return true
+	}
+	return false
+}
+
+func writebackIdempotencyKey(req extsdk.WritebackRequest) string {
+	if req.Payload != nil {
+		if k, ok := req.Payload["idempotency_key"].(string); ok && strings.TrimSpace(k) != "" {
+			return strings.TrimSpace(k)
+		}
+	}
+	return strings.TrimSpace(req.RequestID)
+}
+
 func (c *Connector) handleWriteback(
 	ctx context.Context,
 	_ extsdk.Principal,
@@ -480,35 +645,60 @@ func (c *Connector) handleWriteback(
 		extsdk.ClearSecrets(secrets)
 	}()
 
+	reqID := strings.TrimSpace(req.RequestID)
+	approvalID := strings.TrimSpace(req.ApprovalID)
+	if reqID == "" || approvalID == "" {
+		return &extsdk.WritebackResponse{
+			RequestID:   reqID,
+			Status:      extsdk.WritebackStatusFailed,
+			ErrorCode:   "APPROVAL_REQUIRED",
+			Message:     "writeback rejected: non-empty approval_id and request_id are mandatory (HITL approval required)",
+			Retryable:   false,
+			CompletedAt: c.nowFn(),
+		}, nil
+	}
+
+	idemKey := writebackIdempotencyKey(req)
+	if prev, ok := c.idemCache.Get(idemKey); ok {
+		cp := prev
+		cp.RequestID = reqID
+		return &cp, nil
+	}
+
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	apiKey := strings.TrimSpace(secrets["linear_api_key"])
 	if apiKey == "" {
-		return failWriteback(req.RequestID, "MISSING_CREDENTIAL", "linear_api_key secret is required", false, secrets), nil
+		return failWriteback(reqID, "MISSING_CREDENTIAL", "linear_api_key secret is required", false, secrets), nil
 	}
 	endpoint, err := c.resolveGraphQLEndpoint()
 	if err != nil {
-		return failWriteback(req.RequestID, "INVALID_BASE_URL", err.Error(), false, secrets), nil
+		return failWriteback(reqID, "INVALID_BASE_URL", err.Error(), false, secrets), nil
 	}
 
 	originTag := strings.TrimSpace(req.OriginTag)
 	if originTag == "" {
-		originTag = "fdb:" + req.RequestID
+		originTag = "fdb:" + reqID
 	}
 
+	var resp *extsdk.WritebackResponse
 	switch req.Operation {
 	case "create_issue":
-		return c.wbCreateIssue(ctx, endpoint, apiKey, originTag, req, secrets)
+		resp, err = c.wbCreateIssue(ctx, endpoint, apiKey, originTag, req, secrets)
 	case "update_issue":
-		return c.wbUpdateIssue(ctx, endpoint, apiKey, originTag, req, secrets)
+		resp, err = c.wbUpdateIssue(ctx, endpoint, apiKey, originTag, req, secrets)
 	case "add_comment":
-		return c.wbAddComment(ctx, endpoint, apiKey, originTag, req, secrets)
+		resp, err = c.wbAddComment(ctx, endpoint, apiKey, originTag, req, secrets)
 	case "update_cycle":
-		return c.wbUpdateCycle(ctx, endpoint, apiKey, originTag, req, secrets)
+		resp, err = c.wbUpdateCycle(ctx, endpoint, apiKey, originTag, req, secrets)
 	default:
-		return failWriteback(req.RequestID, "UNSUPPORTED_OPERATION", fmt.Sprintf("unsupported linear writeback operation %q", req.Operation), false, secrets), nil
+		return failWriteback(reqID, "UNSUPPORTED_OPERATION", fmt.Sprintf("unsupported linear writeback operation %q", req.Operation), false, secrets), nil
 	}
+	if err == nil && resp != nil && resp.Status == extsdk.WritebackStatusSucceeded {
+		c.idemCache.Put(idemKey, *resp)
+	}
+	return resp, err
 }
 
 const linearIssueCreateMutation = `mutation IssueCreate($input: IssueCreateInput!) {
@@ -527,6 +717,7 @@ const linearIssueCreateMutation = `mutation IssueCreate($input: IssueCreateInput
       assignee { id name email }
       cycle { id number name startsAt endsAt }
       team { id key name }
+      labels { nodes { id name } }
     }
   }
 }`
@@ -544,9 +735,11 @@ func (c *Connector) wbCreateIssue(
 	}
 
 	input := map[string]any{
-		"teamId":      teamID,
-		"title":       title,
-		"description": appendOriginTag(configString(req.Payload, "description", "description_md"), originTag),
+		"teamId": teamID,
+		"title":  title,
+	}
+	if desc := configString(req.Payload, "description", "description_md"); desc != "" {
+		input["description"] = desc
 	}
 	if prioStr := configString(req.Payload, "priority"); prioStr != "" {
 		if p, ok := canonicalPriorityToLinear(prioStr); ok {
@@ -593,6 +786,7 @@ func (c *Connector) wbCreateIssue(
 
 	now := c.nowFn()
 	iss := *gqlResp.Data.IssueCreate.Issue
+	c.recordLinearIssueWriteback(iss)
 	rec := mapLinearIssueToProjectedRecord(iss, defaultLinearTable, req.Payload, now, false)
 	extRef := strings.TrimSpace(iss.Identifier)
 	if extRef == "" {
@@ -637,6 +831,7 @@ const linearIssueUpdateMutation = `mutation IssueUpdate($id: String!, $input: Is
       assignee { id name email }
       cycle { id number name startsAt endsAt }
       team { id key name }
+      labels { nodes { id name } }
     }
   }
 }`
@@ -697,9 +892,9 @@ func (c *Connector) wbUpdateIssue(
 		input["title"] = title
 	}
 	if hasKey(req.Payload, "description") {
-		input["description"] = appendOriginTag(configString(req.Payload, "description"), originTag)
+		input["description"] = configString(req.Payload, "description")
 	} else if hasKey(req.Payload, "description_md") {
-		input["description"] = appendOriginTag(configString(req.Payload, "description_md"), originTag)
+		input["description"] = configString(req.Payload, "description_md")
 	}
 	if prioStr := configString(req.Payload, "priority"); prioStr != "" {
 		if p, ok := canonicalPriorityToLinear(prioStr); ok {
@@ -766,7 +961,7 @@ func (c *Connector) wbUpdateCycle(
 		input["dueDate"] = dueDate
 	}
 	if desc := configString(req.Payload, "description", "description_md"); desc != "" {
-		input["description"] = appendOriginTag(desc, originTag)
+		input["description"] = desc
 	}
 
 	return c.execIssueUpdate(ctx, endpoint, apiKey, issueID, originTag, req.RequestID, input, req.Payload, secrets)
@@ -806,6 +1001,7 @@ func (c *Connector) execIssueUpdate(
 
 	now := c.nowFn()
 	iss := *gqlResp.Data.IssueUpdate.Issue
+	c.recordLinearIssueWriteback(iss)
 	rec := mapLinearIssueToProjectedRecord(iss, defaultLinearTable, cfgPayload, now, false)
 	extRef := strings.TrimSpace(iss.Identifier)
 	if extRef == "" {
@@ -855,7 +1051,7 @@ func (c *Connector) wbAddComment(
 
 	input := map[string]any{
 		"issueId": issueID,
-		"body":    appendOriginTag(rawBody, originTag),
+		"body":    rawBody,
 	}
 
 	var gqlResp struct {
@@ -883,6 +1079,7 @@ func (c *Connector) wbAddComment(
 
 	now := c.nowFn()
 	comm := *gqlResp.Data.CommentCreate.Comment
+	c.recordLinearCommentWriteback(comm.ID, issueID, comm.Body)
 	ts := strings.TrimSpace(comm.UpdatedAt)
 	if ts == "" {
 		ts = strings.TrimSpace(comm.CreatedAt)

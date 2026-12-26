@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/fdbase/plugins/internal/netsecutil"
 )
 
 const (
@@ -85,46 +87,18 @@ func isForbiddenPublicHost(host string) bool {
 }
 
 func safeDialContext(dialer *net.Dialer, allowPrivate bool) func(ctx context.Context, network, address string) (net.Conn, error) {
+	if !allowPrivate {
+		return netsecutil.SafeDialContext(dialer, false)
+	}
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
+		host, _, err := net.SplitHostPort(address)
 		if err != nil {
 			return nil, fmt.Errorf("invalid dial address %q", address)
 		}
-		if allowPrivate {
-			if isForbiddenMetadataHost(host) {
-				return nil, fmt.Errorf("outbound connection to cloud metadata host %q blocked", host)
-			}
-			return dialer.DialContext(ctx, network, address)
+		if netsecutil.IsMetadataHost(host) {
+			return nil, fmt.Errorf("outbound connection to cloud metadata host %q blocked", host)
 		}
-		if isForbiddenPublicHost(host) {
-			return nil, fmt.Errorf("outbound connection to forbidden host %q blocked", host)
-		}
-		if ip, err := netip.ParseAddr(host); err == nil {
-			if isBlockedPublicIP(ip) {
-				return nil, fmt.Errorf("outbound connection to non-public IP %s blocked", ip.String())
-			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-		}
-		resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-		if err != nil {
-			return nil, fmt.Errorf("dns lookup failed for %q: %w", host, err)
-		}
-		if len(resolved) == 0 {
-			return nil, fmt.Errorf("dns lookup returned no addresses for %q", host)
-		}
-		var lastErr error
-		for _, r := range resolved {
-			addr, ok := netip.AddrFromSlice(r.IP)
-			if !ok || isBlockedPublicIP(addr) {
-				return nil, fmt.Errorf("outbound connection to resolved private/metadata IP for %q blocked", host)
-			}
-			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(addr.Unmap().String(), port))
-			if dialErr == nil {
-				return conn, nil
-			}
-			lastErr = dialErr
-		}
-		return nil, lastErr
+		return dialer.DialContext(ctx, network, address)
 	}
 }
 
@@ -134,7 +108,7 @@ func newHardenedTransport(allowPrivate bool) *http.Transport {
 		KeepAlive: 30 * time.Second,
 	}
 	return &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 netsecutil.ProxyFunc(allowPrivate),
 		DialContext:           safeDialContext(dialer, allowPrivate),
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          32,

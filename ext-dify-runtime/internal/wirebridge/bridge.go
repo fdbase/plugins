@@ -19,19 +19,27 @@ import (
 	"github.com/fdbase/plugins/ext-dify-runtime/internal/runner"
 )
 
+const (
+	DefaultHeartbeatInterval = 15 * time.Second
+	DefaultMaxConcurrentRPCs = 32
+)
+
 // Config configures the ext/wire v2 bridge for ext-dify-runtime.
 type Config struct {
-	Slug       string
-	Version    string
-	Transport  string
-	Endpoint   string
-	SocketPath string
-	Token      string
-	Manifest   *extsdk.ManifestV2
-	Pool       *runner.Pool
-	Backcall   *backcall.Bridge
-	HostCaller backcall.HostCaller
-	Logger     *slog.Logger
+	Slug              string
+	Version           string
+	Transport         string
+	Endpoint          string
+	HostRPCEndpoint   string // Optional HTTP JSON-RPC endpoint for outbound host.* calls in streamable_http mode
+	SocketPath        string
+	Token             string
+	HeartbeatInterval time.Duration // 0 => DefaultHeartbeatInterval; < 0 disables heartbeats
+	MaxConcurrentRPCs int           // 0 => DefaultMaxConcurrentRPCs
+	Manifest          *extsdk.ManifestV2
+	Pool              *runner.Pool
+	Backcall          *backcall.Bridge
+	HostCaller        backcall.HostCaller
+	Logger            *slog.Logger
 }
 
 type triggerRecord struct {
@@ -56,6 +64,9 @@ type Bridge struct {
 
 	hostCallerMu sync.RWMutex
 	hostCaller   backcall.HostCaller
+	httpSem      chan struct{}
+	httpCancelMu sync.Mutex
+	httpInFlight map[uint64]context.CancelFunc
 	logger       *slog.Logger
 }
 
@@ -67,17 +78,38 @@ func NewBridge(cfg Config) *Bridge {
 	if strings.TrimSpace(cfg.Version) == "" {
 		cfg.Version = "0.1.0"
 	}
+	if cfg.HeartbeatInterval == 0 {
+		cfg.HeartbeatInterval = DefaultHeartbeatInterval
+	}
+	if cfg.MaxConcurrentRPCs <= 0 {
+		cfg.MaxConcurrentRPCs = DefaultMaxConcurrentRPCs
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
 	b := &Bridge{
-		cfg:        cfg,
-		packages:   make(map[string]*difypkg.Package),
-		tools:      make(map[string]difypkg.FDBaseToolSpec),
-		triggers:   make(map[string]difypkg.FDBaseTriggerSpec),
-		activeTr:   make(map[string]triggerRecord),
-		hostCaller: cfg.HostCaller,
-		logger:     cfg.Logger,
+		cfg:          cfg,
+		packages:     make(map[string]*difypkg.Package),
+		tools:        make(map[string]difypkg.FDBaseToolSpec),
+		triggers:     make(map[string]difypkg.FDBaseTriggerSpec),
+		activeTr:     make(map[string]triggerRecord),
+		hostCaller:   cfg.HostCaller,
+		httpSem:      make(chan struct{}, cfg.MaxConcurrentRPCs),
+		httpInFlight: make(map[uint64]context.CancelFunc),
+		logger:       cfg.Logger,
+	}
+	if b.hostCaller == nil && b.isHTTPTransport() {
+		hostURL := strings.TrimSpace(cfg.HostRPCEndpoint)
+		if hostURL == "" {
+			ep := strings.TrimSpace(cfg.Endpoint)
+			lower := strings.ToLower(ep)
+			if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+				hostURL = ep
+			}
+		}
+		if hostURL != "" {
+			b.hostCaller = NewHTTPHostCaller(hostURL, cfg.Token, nil)
+		}
 	}
 	return b
 }
@@ -95,6 +127,9 @@ func (b *Bridge) CallHost(ctx context.Context, method string, params any, result
 	c := b.hostCaller
 	b.hostCallerMu.RUnlock()
 	if c == nil {
+		if b.isHTTPTransport() {
+			return errors.New("wirebridge: streamable_http mode requires host_rpc_endpoint (FDBASE_HOST_RPC_ENDPOINT) for outbound host.* backcalls")
+		}
 		return errors.New("wirebridge: no active host wire connection")
 	}
 	return c.CallHost(ctx, method, params, result)
@@ -254,6 +289,9 @@ func (b *Bridge) Dispatch(ctx context.Context, method string, params json.RawMes
 	case MethodTriggerPoll:
 		return b.handleTriggerPoll(ctx, params)
 
+	case MethodRPCCancel:
+		return b.handleRPCCancel(params)
+
 	default:
 		return nil, &RPCError{
 			Code:    CodeMethodNotFound,
@@ -262,7 +300,54 @@ func (b *Bridge) Dispatch(ctx context.Context, method string, params json.RawMes
 	}
 }
 
-func (b *Bridge) handleHealth() (json.RawMessage, *RPCError) {
+func (b *Bridge) handleRPCCancel(raw json.RawMessage) (json.RawMessage, *RPCError) {
+	var in RPCCancelParams
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, &RPCError{Code: CodeInvalidParams, Message: fmt.Sprintf("invalid rpc.cancel params: %v", err)}
+		}
+	}
+	canceled := b.cancelHTTPRequest(in.TargetID())
+	return marshalResult(map[string]any{"canceled": canceled})
+}
+
+func (b *Bridge) registerHTTPRequest(id uint64, cancel context.CancelFunc) {
+	if id == 0 {
+		return
+	}
+	b.httpCancelMu.Lock()
+	b.httpInFlight[id] = cancel
+	b.httpCancelMu.Unlock()
+}
+
+func (b *Bridge) clearHTTPRequest(id uint64) {
+	if id == 0 {
+		return
+	}
+	b.httpCancelMu.Lock()
+	delete(b.httpInFlight, id)
+	b.httpCancelMu.Unlock()
+}
+
+func (b *Bridge) cancelHTTPRequest(id uint64) bool {
+	if id == 0 {
+		return false
+	}
+	b.httpCancelMu.Lock()
+	cancel, ok := b.httpInFlight[id]
+	if ok {
+		delete(b.httpInFlight, id)
+	}
+	b.httpCancelMu.Unlock()
+	if ok && cancel != nil {
+		cancel()
+	}
+	return ok
+}
+
+// HealthStatus returns the structured health payload used by /healthz,
+// inbound plugin.health requests, and outbound plugin.health heartbeats.
+func (b *Bridge) HealthStatus() extsdk.HealthStatus {
 	details := map[string]string{
 		"slug":    b.cfg.Slug,
 		"version": b.cfg.Version,
@@ -274,13 +359,17 @@ func (b *Bridge) handleHealth() (json.RawMessage, *RPCError) {
 		details["hibernated_total"] = fmt.Sprintf("%d", st.HibernatedTotal)
 		details["invocations_total"] = fmt.Sprintf("%d", st.InvocationsTotal)
 	}
-	return marshalResult(extsdk.HealthStatus{
+	return extsdk.HealthStatus{
 		Healthy:   true,
 		State:     "ready",
 		Message:   "dify plugin runtime ready",
 		CheckedAt: time.Now().UTC(),
 		Details:   details,
-	})
+	}
+}
+
+func (b *Bridge) handleHealth() (json.RawMessage, *RPCError) {
+	return marshalResult(b.HealthStatus())
 }
 
 func (b *Bridge) handleToolInvoke(ctx context.Context, raw json.RawMessage) (json.RawMessage, *RPCError) {
@@ -363,6 +452,9 @@ func (b *Bridge) handleToolInvoke(ctx context.Context, raw json.RawMessage) (jso
 	}
 
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return nil, &RPCError{Code: CodeCanceled, Message: "request canceled"}
+		}
 		return marshalResult(ToolInvokeResult{
 			Content: err.Error(),
 			IsError: true,
@@ -414,6 +506,9 @@ func (b *Bridge) handleToolOptions(ctx context.Context, raw json.RawMessage) (js
 		ExtraData:   extra,
 	})
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return nil, &RPCError{Code: CodeCanceled, Message: "request canceled"}
+		}
 		return nil, &RPCError{Code: CodeInternalError, Message: err.Error()}
 	}
 

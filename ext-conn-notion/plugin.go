@@ -16,6 +16,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/netsecutil"
 )
 
 //go:embed fdbase-extension.json
@@ -41,6 +42,10 @@ type Config struct {
 	SocketPath        string
 	Token             string
 	BaseURL           string
+	FDBaseInternalURL string
+	VFSUploadURL      string
+	VFSHTTPClient     *http.Client
+	MaxMediaSizeBytes int64
 	HeartbeatInterval time.Duration
 	HTTPClient        *http.Client
 	AllowCustomBase   bool
@@ -52,6 +57,7 @@ type Connector struct {
 	manifest   *extsdk.ManifestV2
 	client     *wireclient.Client
 	httpClient *http.Client
+	vfsClient  *netsecutil.VFSStreamClient
 }
 
 // NewConnector builds a configured Notion connector sidecar.
@@ -96,10 +102,20 @@ func NewConnector(cfg Config) (*Connector, error) {
 		mCopy.Runtime.Transport = extsdk.TransportReverseWS
 	}
 
+	vfsOrigin := strings.TrimSpace(cfg.FDBaseInternalURL)
+	if vfsOrigin == "" && strings.TrimSpace(cfg.VFSUploadURL) != "" {
+		vfsOrigin = netsecutil.DeriveOriginFromEndpoint(cfg.VFSUploadURL)
+	}
+	if vfsOrigin == "" && strings.TrimSpace(cfg.Endpoint) != "" {
+		vfsOrigin = netsecutil.DeriveOriginFromEndpoint(cfg.Endpoint)
+	}
+	vfsClient := netsecutil.NewVFSStreamClient(vfsOrigin, cfg.Token, 0, cfg.VFSHTTPClient)
+
 	c := &Connector{
 		cfg:        cfg,
 		manifest:   &mCopy,
 		httpClient: hc,
+		vfsClient:  vfsClient,
 	}
 
 	c.client = wireclient.New(wireclient.Config{
@@ -110,6 +126,7 @@ func NewConnector(cfg Config) (*Connector, error) {
 		SocketPath:        cfg.SocketPath,
 		Token:             cfg.Token,
 		HeartbeatInterval: cfg.HeartbeatInterval,
+		Reconnect:         true,
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			extsdk.CapabilityKBConnector,
@@ -967,17 +984,18 @@ func (c *Connector) renderBlockTree(
 				if alt == "" {
 					alt = "image"
 				}
-				if cleanAtt, ok := sanitizeAttachmentURL(fURL, baseURL, c.cfg.AllowCustomBase, c.manifest.Permissions.EgressDomains); ok {
+				if downloadURL, displayURL, ok := sanitizeAttachmentURLWithDisplay(fURL, baseURL, c.cfg.AllowCustomBase, c.manifest.Permissions.EgressDomains); ok {
 					fname := sanitizeAttachmentFilename(blk.Image.Name)
 					if fname == "" {
 						fname = sanitizePathSegment(blk.ID) + ".png"
 					}
-					*attachments = append(*attachments, extsdk.ConnectorAttachmentRef{
-						StreamURL: cleanAtt,
-						Filename:  fname,
-						MimeType:  "image/*",
-					})
-					fmt.Fprintf(md, "![%s](%s)\n\n", escapeNotionBracket(alt), cleanAtt)
+					attRef := c.resolveNotionAttachmentRef(ctx, state.spaceSlug, blk.ID, downloadURL, fname, "image/*", baseURL, token, secrets...)
+					*attachments = append(*attachments, attRef)
+					linkTarget := displayURL
+					if attRef.URI != "" {
+						linkTarget = attRef.URI
+					}
+					fmt.Fprintf(md, "![%s](%s)\n\n", escapeNotionBracket(alt), linkTarget)
 				} else if cleanExt := sanitizeExternalURL(fURL, "", baseURL, c.cfg.AllowCustomBase); cleanExt != "" {
 					fmt.Fprintf(md, "![%s](%s)\n\n", escapeNotionBracket(alt), cleanExt)
 				}
@@ -990,15 +1008,13 @@ func (c *Connector) renderBlockTree(
 			}
 			if payload != nil {
 				fURL := extractNotionFileURL(payload)
-				if cleanURL, ok := sanitizeAttachmentURL(fURL, baseURL, c.cfg.AllowCustomBase, c.manifest.Permissions.EgressDomains); ok {
+				if downloadURL, _, ok := sanitizeAttachmentURLWithDisplay(fURL, baseURL, c.cfg.AllowCustomBase, c.manifest.Permissions.EgressDomains); ok {
 					fname := sanitizeAttachmentFilename(payload.Name)
 					if fname == "" {
 						fname = sanitizeAttachmentFilename(joinPlainRichText(payload.Caption))
 					}
-					*attachments = append(*attachments, extsdk.ConnectorAttachmentRef{
-						StreamURL: cleanURL,
-						Filename:  fname,
-					})
+					attRef := c.resolveNotionAttachmentRef(ctx, state.spaceSlug, blk.ID, downloadURL, fname, "", baseURL, token, secrets...)
+					*attachments = append(*attachments, attRef)
 				}
 			}
 		}
@@ -1596,4 +1612,48 @@ func sanitizeNotionPath(title, fallback string) string {
 		clean = "page"
 	}
 	return clean + ".md"
+}
+
+// resolveNotionAttachmentRef transfers a Notion attachment into the pinned FDBase VFS/CAS endpoint
+// when configured, returning an fdb:// URI with SHA-256 and byte size. Otherwise it returns the
+// validated StreamURL with AWS S3 pre-signed auth parameters preserved so S3 downloads succeed.
+func (c *Connector) resolveNotionAttachmentRef(
+	ctx context.Context,
+	spaceSlug, blockID, downloadURL, filename, mimeType, baseURL, token string,
+	secrets ...string,
+) extsdk.ConnectorAttachmentRef {
+	if c.vfsClient != nil && c.vfsClient.PinnedOrigin() != "" {
+		authHeader := ""
+		// Only attach Notion Bearer token when downloading from the Notion API host itself;
+		// AWS S3 pre-signed URLs reject requests carrying a foreign Authorization header.
+		if baseU, err := url.Parse(baseURL); err == nil {
+			if targetU, err2 := url.Parse(downloadURL); err2 == nil && strings.EqualFold(baseU.Host, targetU.Host) && token != "" {
+				authHeader = "Bearer " + token
+			}
+		}
+		if ref, err := netsecutil.TransferAuthenticatedAttachment(
+			ctx,
+			c.httpClient,
+			c.vfsClient,
+			downloadURL,
+			authHeader,
+			nil,
+			netsecutil.AttachmentUploadMeta{
+				SpaceSlug: spaceSlug,
+				FileToken: blockID,
+				Filename:  filename,
+				MimeType:  mimeType,
+				UploadURL: c.cfg.VFSUploadURL,
+			},
+			c.cfg.MaxMediaSizeBytes,
+			secrets...,
+		); err == nil {
+			return *ref
+		}
+	}
+	return extsdk.ConnectorAttachmentRef{
+		StreamURL: downloadURL,
+		Filename:  filename,
+		MimeType:  mimeType,
+	}
 }

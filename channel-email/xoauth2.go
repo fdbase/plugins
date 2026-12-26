@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -115,6 +117,14 @@ type OAuth2TokenSource struct {
 	mu        sync.Mutex
 	cached    string
 	expiresAt time.Time
+	sf        singleflight.Group
+}
+
+// RefreshToken returns the current (possibly provider-rotated) OAuth2 refresh token.
+func (s *OAuth2TokenSource) RefreshToken() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.refreshToken
 }
 
 func newOAuth2TokenSource(cfg Config, egressDomains []string, hc *http.Client) (*OAuth2TokenSource, error) {
@@ -165,70 +175,102 @@ func newOAuth2TokenSource(cfg Config, egressDomains []string, hc *http.Client) (
 }
 
 // Token returns a valid OAuth2 access token, refreshing via refresh_token when expired.
+// Concurrent callers coalesce via singleflight and provider-rotated refresh_token values are preserved.
 func (s *OAuth2TokenSource) Token(ctx context.Context) (string, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	now := s.nowFn()
 	if s.cached != "" && now.Add(emailOAuthTokenRefreshMargin).Before(s.expiresAt) {
-		return s.cached, nil
+		tok := s.cached
+		s.mu.Unlock()
+		return tok, nil
 	}
 	if s.refreshToken == "" {
 		if s.cached != "" {
-			return s.cached, nil
+			tok := s.cached
+			s.mu.Unlock()
+			return tok, nil
 		}
+		s.mu.Unlock()
 		return "", fmt.Errorf("%w: refresh_token is empty", ErrXOAUTH2AuthFailed)
 	}
+	s.mu.Unlock()
 
-	form := url.Values{}
-	form.Set("grant_type", "refresh_token")
-	form.Set("client_id", s.clientID)
-	if s.clientSecret != "" {
-		form.Set("client_secret", s.clientSecret)
-	}
-	form.Set("refresh_token", s.refreshToken)
-	if len(s.scopes) > 0 {
-		form.Set("scope", strings.Join(s.scopes, " "))
-	}
+	val, err, _ := s.sf.Do("refresh", func() (any, error) {
+		s.mu.Lock()
+		now := s.nowFn()
+		if s.cached != "" && now.Add(emailOAuthTokenRefreshMargin).Before(s.expiresAt) {
+			tok := s.cached
+			s.mu.Unlock()
+			return tok, nil
+		}
+		curRefresh := s.refreshToken
+		curCached := s.cached
+		s.mu.Unlock()
 
-	secrets := []string{s.clientSecret, s.refreshToken, s.staticAccessToken, s.cached}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.tokenURL, strings.NewReader(form.Encode()))
+		form := url.Values{}
+		form.Set("grant_type", "refresh_token")
+		form.Set("client_id", s.clientID)
+		if s.clientSecret != "" {
+			form.Set("client_secret", s.clientSecret)
+		}
+		form.Set("refresh_token", curRefresh)
+		if len(s.scopes) > 0 {
+			form.Set("scope", strings.Join(s.scopes, " "))
+		}
+
+		secrets := []string{s.clientSecret, curRefresh, s.staticAccessToken, curCached}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.tokenURL, strings.NewReader(form.Encode()))
+		if err != nil {
+			return "", errors.New(scrubSecrets(err.Error(), secrets...))
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return "", fmt.Errorf("%w: refresh token request: %s", ErrXOAUTH2AuthFailed, scrubSecrets(err.Error(), secrets...))
+		}
+		defer resp.Body.Close()
+
+		raw, err := readBoundedBody(resp.Body, maxTokenRespBytes)
+		if err != nil {
+			return "", fmt.Errorf("%w: read token response: %s", ErrXOAUTH2AuthFailed, scrubSecrets(err.Error(), secrets...))
+		}
+		var out struct {
+			AccessToken      string `json:"access_token"`
+			RefreshToken     string `json:"refresh_token"`
+			ExpiresIn        int64  `json:"expires_in"`
+			TokenType        string `json:"token_type"`
+			Error            string `json:"error"`
+			ErrorDescription string `json:"error_description"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return "", fmt.Errorf("%w: decode token response: %s", ErrXOAUTH2AuthFailed, scrubSecrets(err.Error(), secrets...))
+		}
+		if out.RefreshToken != "" {
+			secrets = append(secrets, out.RefreshToken)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 || strings.TrimSpace(out.AccessToken) == "" {
+			return "", fmt.Errorf("%w: token endpoint HTTP %d (error=%s)", ErrXOAUTH2AuthFailed, resp.StatusCode, scrubSecrets(out.Error, secrets...))
+		}
+
+		ttl := time.Duration(out.ExpiresIn) * time.Second
+		if ttl <= 0 {
+			ttl = 3600 * time.Second
+		}
+		s.mu.Lock()
+		s.cached = out.AccessToken
+		s.expiresAt = now.Add(ttl)
+		if rotated := strings.TrimSpace(out.RefreshToken); rotated != "" {
+			s.refreshToken = rotated
+		}
+		tok := s.cached
+		s.mu.Unlock()
+		return tok, nil
+	})
 	if err != nil {
-		return "", errors.New(scrubSecrets(err.Error(), secrets...))
+		return "", err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("%w: refresh token request: %s", ErrXOAUTH2AuthFailed, scrubSecrets(err.Error(), secrets...))
-	}
-	defer resp.Body.Close()
-
-	raw, err := readBoundedBody(resp.Body, maxTokenRespBytes)
-	if err != nil {
-		return "", fmt.Errorf("%w: read token response: %s", ErrXOAUTH2AuthFailed, scrubSecrets(err.Error(), secrets...))
-	}
-	var out struct {
-		AccessToken      string `json:"access_token"`
-		ExpiresIn        int64  `json:"expires_in"`
-		TokenType        string `json:"token_type"`
-		Error            string `json:"error"`
-		ErrorDescription string `json:"error_description"`
-	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return "", fmt.Errorf("%w: decode token response: %s", ErrXOAUTH2AuthFailed, scrubSecrets(err.Error(), secrets...))
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 || strings.TrimSpace(out.AccessToken) == "" {
-		return "", fmt.Errorf("%w: token endpoint HTTP %d (error=%s)", ErrXOAUTH2AuthFailed, resp.StatusCode, scrubSecrets(out.Error, secrets...))
-	}
-
-	ttl := time.Duration(out.ExpiresIn) * time.Second
-	if ttl <= 0 {
-		ttl = 3600 * time.Second
-	}
-	s.cached = out.AccessToken
-	s.expiresAt = now.Add(ttl)
-	return s.cached, nil
+	return val.(string), nil
 }
 
 // Invalidate clears the cached access token.

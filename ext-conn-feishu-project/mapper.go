@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,13 +16,9 @@ import (
 const (
 	feishuProjectSourceSystem       = "feishu_project"
 	defaultFeishuProjectSourceTable = "feishu_project.work_items"
-	originTagPrefix                 = "[fdbase-origin:"
-	originTagSuffix                 = "]"
 )
 
 var (
-	reOriginTagMarker = regexp.MustCompile(`\[fdbase-origin:([A-Za-z0-9._:/-]+)\]`)
-
 	canonicalStatuses = map[string]bool{
 		"backlog":     true,
 		"todo":        true,
@@ -409,69 +404,83 @@ func extractFeishuStringSlice(raw any) []string {
 	}
 }
 
-func formatOriginTagMarker(tag string) string {
-	t := strings.TrimSpace(tag)
-	if t == "" {
-		return ""
+func computeFeishuWorkItemLoopHash(item feishuWorkItem) string {
+	stateKey := ""
+	stateName := ""
+	if item.WorkItemStatus != nil {
+		stateKey = strings.TrimSpace(item.WorkItemStatus.StateKey)
+		stateName = strings.TrimSpace(item.WorkItemStatus.StateName)
 	}
-	return originTagPrefix + t + originTagSuffix
-}
-
-func appendOriginTag(text, tag string) string {
-	marker := formatOriginTagMarker(tag)
-	if marker == "" {
-		return text
-	}
-	if strings.Contains(text, marker) {
-		return text
-	}
-	if strings.TrimSpace(text) == "" {
-		return marker
-	}
-	return strings.TrimRight(text, "\n") + "\n\n" + marker
-}
-
-func extractOriginTagFromString(s string) string {
-	if s == "" {
-		return ""
-	}
-	m := reOriginTagMarker.FindStringSubmatch(s)
-	if len(m) >= 2 {
-		return strings.TrimSpace(m[1])
-	}
-	return ""
-}
-
-func extractOriginTagFromFeishuWebhook(headers map[string]string, env *feishuWebhookEnvelope) string {
-	if hdr := headerValueCI(headers, "X-FDBase-Origin-Tag"); hdr != "" {
-		return hdr
-	}
-	if env == nil {
-		return ""
-	}
-	if tag := firstNonEmpty(env.OriginTag, env.InternalOriginTag); tag != "" {
-		return tag
-	}
-	if env.Event != nil {
-		if tag := firstNonEmpty(env.Event.OriginTag, env.Event.InternalOrigin); tag != "" {
-			return tag
+	nodeKeys := make([]string, 0, len(item.CurrentNodes))
+	for _, n := range item.CurrentNodes {
+		if k := firstNonEmpty(n.StateKey, n.ID, n.Name); k != "" {
+			nodeKeys = append(nodeKeys, k)
 		}
-		if env.Event.Comment != nil {
-			if tag := extractOriginTagFromString(env.Event.Comment.Content); tag != "" {
-				return tag
+	}
+	sort.Strings(nodeKeys)
+
+	priority := "P2"
+	description := ""
+	assigneeRaw := ""
+	dueDate := ""
+	labels := make([]string, 0)
+
+	for _, f := range item.Fields {
+		fk := strings.ToLower(strings.TrimSpace(f.FieldKey))
+		switch fk {
+		case "priority":
+			priority = mapFeishuPriorityToCanonical(f.FieldValue)
+		case "description":
+			description = extractFeishuScalar(f.FieldValue)
+		case "owner", "assignee", "current_status_operator":
+			if assigneeRaw == "" {
+				assigneeRaw = extractFeishuScalar(f.FieldValue)
 			}
-		}
-		if env.Event.WorkItem != nil {
-			for _, f := range env.Event.WorkItem.Fields {
-				if s := extractFeishuScalar(f.FieldValue); s != "" {
-					if tag := extractOriginTagFromString(s); tag != "" {
-						return tag
+		case "due_date", "schedule":
+			if dueDate == "" {
+				if m, ok := f.FieldValue.(map[string]any); ok {
+					if endMS, ok := m["estimate_end_date"].(float64); ok && endMS > 0 {
+						dueDate = time.UnixMilli(int64(endMS)).UTC().Format("2006-01-02")
 					}
+				} else {
+					dueDate = extractFeishuScalar(f.FieldValue)
+				}
+			}
+		case "tags", "labels":
+			for _, lb := range extractFeishuStringSlice(f.FieldValue) {
+				if t := strings.TrimSpace(lb); t != "" {
+					labels = append(labels, t)
 				}
 			}
 		}
 	}
-	return ""
+	if assigneeRaw == "" {
+		for _, n := range item.CurrentNodes {
+			if len(n.Owners) > 0 {
+				assigneeRaw = strings.TrimSpace(n.Owners[0])
+				break
+			}
+		}
+	}
+	sort.Strings(labels)
+
+	return computeRecordChecksum(map[string]any{
+		"name":          strings.TrimSpace(item.Name),
+		"state_key":     stateKey,
+		"state_name":    stateName,
+		"current_nodes": nodeKeys,
+		"priority":      priority,
+		"description":   strings.TrimSpace(description),
+		"owner":         strings.TrimSpace(assigneeRaw),
+		"due_date":      strings.TrimSpace(dueDate),
+		"labels":        labels,
+	}, false)
+}
+
+func computeFeishuCommentLoopHash(content string) string {
+	return computeRecordChecksum(map[string]any{
+		"content": strings.TrimSpace(content),
+	}, false)
 }
 
 func computeFeishuETag(item feishuWorkItem) string {

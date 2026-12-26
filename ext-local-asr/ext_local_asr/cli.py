@@ -20,8 +20,9 @@ def build_parser() -> argparse.ArgumentParser:
         prog="fdbase-ext-local-asr",
         description="FDBase ext/wire v2 local ASR & 192d CAM++ voiceprint sidecar/container plugin.",
     )
-    p.add_argument("--transport", choices=["reverse_ws", "streamable_http"], help="Wire v2 transport.")
+    p.add_argument("--transport", choices=["reverse_ws", "unix_socket", "streamable_http"], help="Wire v2 transport.")
     p.add_argument("--endpoint", help="FDBase wire v2 endpoint URL.")
+    p.add_argument("--socket", help="FDBase wire v2 Unix Domain Socket path (for unix_socket transport).")
     p.add_argument("--token", help="FDBase plugin token (defaults to FDBASE_PLUGIN_TOKEN).")
     p.add_argument("--allowed-origins", help="Comma-separated authorized FDBase host origins for ticket streaming.")
     p.add_argument("--mode", choices=["auto", "mac_sidecar", "linux_gpu_oci"], help="Deployment profile.")
@@ -54,6 +55,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg.transport = args.transport
     if args.endpoint:
         cfg.endpoint = args.endpoint
+    if args.socket:
+        cfg.socket_path = args.socket.strip()
     if args.token is not None:
         cfg.plugin_token = args.token.strip()
     if args.allowed_origins:

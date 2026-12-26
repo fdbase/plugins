@@ -4,6 +4,7 @@
 package wirebridge
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/binary"
@@ -21,19 +22,27 @@ import (
 	"github.com/coder/websocket"
 )
 
+type rpcWorkItem struct {
+	frame  Frame
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
 // PeerSession manages a single full-duplex JSON-RPC 2.0 connection over Reverse WS or UDS,
 // multiplexing inbound Host -> Plugin RPC requests and outbound Plugin -> Host CallHost calls.
 type PeerSession struct {
-	bridge    *Bridge
-	writeFn   func(ctx context.Context, raw []byte) error
-	readFn    func(ctx context.Context) ([]byte, error)
-	closeFn   func() error
-	writeMu   sync.Mutex
-	pendingMu sync.Mutex
-	pending   map[uint64]chan Frame
-	nextID    atomic.Uint64
-	doneCh    chan struct{}
-	doneOnce  sync.Once
+	bridge     *Bridge
+	writeFn    func(ctx context.Context, raw []byte) error
+	readFn     func(ctx context.Context) ([]byte, error)
+	closeFn    func() error
+	writeMu    sync.Mutex
+	pendingMu  sync.Mutex
+	pending    map[uint64]chan Frame
+	inFlightMu sync.Mutex
+	inFlight   map[uint64]context.CancelFunc
+	nextID     atomic.Uint64
+	doneCh     chan struct{}
+	doneOnce   sync.Once
 }
 
 func newPeerSession(
@@ -43,12 +52,101 @@ func newPeerSession(
 	closeFn func() error,
 ) *PeerSession {
 	return &PeerSession{
-		bridge:  bridge,
-		readFn:  readFn,
-		writeFn: writeFn,
-		closeFn: closeFn,
-		pending: make(map[uint64]chan Frame),
-		doneCh:  make(chan struct{}),
+		bridge:   bridge,
+		readFn:   readFn,
+		writeFn:  writeFn,
+		closeFn:  closeFn,
+		pending:  make(map[uint64]chan Frame),
+		inFlight: make(map[uint64]context.CancelFunc),
+		doneCh:   make(chan struct{}),
+	}
+}
+
+func (s *PeerSession) registerInFlight(id uint64, cancel context.CancelFunc) {
+	if id == 0 {
+		return
+	}
+	s.inFlightMu.Lock()
+	s.inFlight[id] = cancel
+	s.inFlightMu.Unlock()
+}
+
+func (s *PeerSession) clearInFlight(id uint64) {
+	if id == 0 {
+		return
+	}
+	s.inFlightMu.Lock()
+	delete(s.inFlight, id)
+	s.inFlightMu.Unlock()
+}
+
+func (s *PeerSession) cancelInFlight(id uint64) bool {
+	if id == 0 {
+		return false
+	}
+	s.inFlightMu.Lock()
+	cancel, ok := s.inFlight[id]
+	if ok {
+		delete(s.inFlight, id)
+	}
+	s.inFlightMu.Unlock()
+	if ok && cancel != nil {
+		cancel()
+	}
+	return ok
+}
+
+func (s *PeerSession) cancelAllInFlight() {
+	s.inFlightMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(s.inFlight))
+	for id, fn := range s.inFlight {
+		if fn != nil {
+			cancels = append(cancels, fn)
+		}
+		delete(s.inFlight, id)
+	}
+	s.inFlightMu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
+func (s *PeerSession) startHeartbeatLoop(ctx context.Context) func() {
+	interval := s.bridge.cfg.HeartbeatInterval
+	if interval <= 0 {
+		return func() {}
+	}
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.doneCh:
+				return
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				hbCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				err := s.CallHost(hbCtx, MethodPluginHealth, s.bridge.HealthStatus(), nil)
+				cancel()
+				if err != nil && ctx.Err() == nil {
+					s.bridge.logger.Debug("wirebridge plugin.health heartbeat failed", "error", err)
+				}
+			}
+		}
+	}()
+	var stopOnce sync.Once
+	return func() {
+		stopOnce.Do(func() {
+			close(stopCh)
+			wg.Wait()
+		})
 	}
 }
 
@@ -119,15 +217,64 @@ func (s *PeerSession) sendFrame(ctx context.Context, f Frame) error {
 }
 
 func (s *PeerSession) serveLoop(ctx context.Context) error {
+	maxWorkers := s.bridge.cfg.MaxConcurrentRPCs
+	if maxWorkers <= 0 {
+		maxWorkers = DefaultMaxConcurrentRPCs
+	}
+	queueCap := maxWorkers * 4
+	if queueCap < 64 {
+		queueCap = 64
+	}
+	workCh := make(chan rpcWorkItem, queueCap)
+
+	var wg sync.WaitGroup
+	for i := 0; i < maxWorkers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for item := range workCh {
+				func(it rpcWorkItem) {
+					defer func() {
+						s.clearInFlight(it.frame.ID)
+						it.cancel()
+					}()
+					var (
+						res    json.RawMessage
+						rpcErr *RPCError
+					)
+					if it.ctx.Err() != nil {
+						rpcErr = &RPCError{Code: CodeCanceled, Message: "request canceled"}
+					} else {
+						res, rpcErr = s.bridge.Dispatch(it.ctx, it.frame.Method, it.frame.Params)
+						if rpcErr == nil && errors.Is(it.ctx.Err(), context.Canceled) {
+							res = nil
+							rpcErr = &RPCError{Code: CodeCanceled, Message: "request canceled"}
+						}
+					}
+					if it.frame.ID == 0 {
+						return
+					}
+					respFrame := Frame{
+						JSONRPC: JSONRPCVersion,
+						ID:      it.frame.ID,
+						Result:  res,
+						Error:   rpcErr,
+					}
+					_ = s.sendFrame(ctx, respFrame)
+				}(item)
+			}
+		}()
+	}
+
 	defer func() {
+		s.cancelAllInFlight()
+		close(workCh)
+		wg.Wait()
 		s.doneOnce.Do(func() { close(s.doneCh) })
 		if s.closeFn != nil {
 			_ = s.closeFn()
 		}
 	}()
-
-	var wg sync.WaitGroup
-	defer wg.Wait()
 
 	for {
 		raw, err := s.readFn(ctx)
@@ -156,23 +303,42 @@ func (s *PeerSession) serveLoop(ctx context.Context) error {
 			continue
 		}
 
-		// Inbound Host -> Plugin request.
-		if frame.Method != "" {
-			wg.Add(1)
-			go func(req Frame) {
-				defer wg.Done()
-				res, rpcErr := s.bridge.Dispatch(ctx, req.Method, req.Params)
-				if req.ID == 0 {
-					return
-				}
-				respFrame := Frame{
+		// Handle rpc.cancel immediately on the read loop so it can never be blocked
+		// behind saturated RPC worker slots.
+		if frame.Method == MethodRPCCancel {
+			var cancelParams RPCCancelParams
+			if len(frame.Params) > 0 {
+				_ = json.Unmarshal(frame.Params, &cancelParams)
+			}
+			canceled := s.cancelInFlight(cancelParams.TargetID())
+			if frame.ID != 0 {
+				res, _ := json.Marshal(map[string]any{"canceled": canceled})
+				_ = s.sendFrame(ctx, Frame{
 					JSONRPC: JSONRPCVersion,
-					ID:      req.ID,
+					ID:      frame.ID,
 					Result:  res,
-					Error:   rpcErr,
+				})
+			}
+			continue
+		}
+
+		// Inbound Host -> Plugin request dispatched to bounded worker pool.
+		if frame.Method != "" {
+			reqCtx, reqCancel := context.WithCancel(ctx)
+			s.registerInFlight(frame.ID, reqCancel)
+			select {
+			case workCh <- rpcWorkItem{frame: frame, ctx: reqCtx, cancel: reqCancel}:
+			default:
+				s.clearInFlight(frame.ID)
+				reqCancel()
+				if frame.ID != 0 {
+					_ = s.sendFrame(ctx, Frame{
+						JSONRPC: JSONRPCVersion,
+						ID:      frame.ID,
+						Error:   &RPCError{Code: CodeServerBusy, Message: "wirebridge: max concurrent RPC queue exceeded"},
+					})
 				}
-				_ = s.sendFrame(ctx, respFrame)
-			}(frame)
+			}
 		}
 	}
 }
@@ -221,6 +387,9 @@ func (b *Bridge) RunReverseWS(ctx context.Context, endpoint, token string) error
 		return fmt.Errorf("wirebridge: plugin.register failed: %w", err)
 	}
 
+	stopHB := sess.startHeartbeatLoop(ctx)
+	defer stopHB()
+
 	select {
 	case err := <-loopErrCh:
 		return err
@@ -252,6 +421,7 @@ func (b *Bridge) ServeUDSConn(ctx context.Context, conn net.Conn, initiateHandsh
 		loopErrCh <- sess.serveLoop(ctx)
 	}()
 
+	var stopHB func()
 	if initiateHandshake {
 		var regRes RegisterResult
 		regCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -262,6 +432,8 @@ func (b *Bridge) ServeUDSConn(ctx context.Context, conn net.Conn, initiateHandsh
 			<-loopErrCh
 			return fmt.Errorf("wirebridge: uds plugin.register failed: %w", err)
 		}
+		stopHB = sess.startHeartbeatLoop(ctx)
+		defer stopHB()
 	}
 
 	select {
@@ -342,7 +514,34 @@ func (b *Bridge) HTTPHandler() http.Handler {
 				})
 				return
 			}
-			res, rpcErr := b.Dispatch(r.Context(), req.Method, req.Params)
+			if req.Method == MethodRPCCancel {
+				res, rpcErr := b.handleRPCCancel(req.Params)
+				writeHTTPJSONFrame(w, Frame{
+					JSONRPC: JSONRPCVersion,
+					ID:      req.ID,
+					Result:  res,
+					Error:   rpcErr,
+				})
+				return
+			}
+			select {
+			case b.httpSem <- struct{}{}:
+				defer func() { <-b.httpSem }()
+			case <-r.Context().Done():
+				writeHTTPJSONFrame(w, Frame{
+					JSONRPC: JSONRPCVersion,
+					ID:      req.ID,
+					Error:   &RPCError{Code: CodeCanceled, Message: "request canceled"},
+				})
+				return
+			}
+			reqCtx, reqCancel := context.WithCancel(r.Context())
+			b.registerHTTPRequest(req.ID, reqCancel)
+			defer func() {
+				b.clearHTTPRequest(req.ID)
+				reqCancel()
+			}()
+			res, rpcErr := b.Dispatch(reqCtx, req.Method, req.Params)
 			writeHTTPJSONFrame(w, Frame{
 				JSONRPC: JSONRPCVersion,
 				ID:      req.ID,
@@ -352,6 +551,92 @@ func (b *Bridge) HTTPHandler() http.Handler {
 		})
 	}
 	return mux
+}
+
+// HTTPHostCaller implements backcall.HostCaller over HTTP JSON-RPC 2.0 for streamable_http mode.
+type HTTPHostCaller struct {
+	endpoint string
+	token    string
+	client   *http.Client
+	nextID   atomic.Uint64
+}
+
+// NewHTTPHostCaller creates an authenticated HTTP JSON-RPC caller targeting the FDBase host.
+func NewHTTPHostCaller(endpoint, token string, client *http.Client) *HTTPHostCaller {
+	if client == nil {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.Proxy = nil // Never leak X-FDBase-Plugin-Token to ambient HTTP_PROXY
+		client = &http.Client{
+			Timeout:   30 * time.Second,
+			Transport: tr,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	return &HTTPHostCaller{
+		endpoint: strings.TrimSpace(endpoint),
+		token:    strings.TrimSpace(token),
+		client:   client,
+	}
+}
+
+// CallHost posts a JSON-RPC 2.0 request to the configured FDBase host endpoint.
+func (c *HTTPHostCaller) CallHost(ctx context.Context, method string, params any, result any) error {
+	rawParams, err := json.Marshal(params)
+	if err != nil {
+		return fmt.Errorf("wirebridge: marshal %s params: %w", method, err)
+	}
+	reqFrame := Frame{
+		JSONRPC: JSONRPCVersion,
+		ID:      c.nextID.Add(1),
+		Method:  method,
+		Params:  rawParams,
+	}
+	body, err := json.Marshal(reqFrame)
+	if err != nil {
+		return err
+	}
+	if len(body) > DefaultMaxFrameSize {
+		return fmt.Errorf("wirebridge: outbound HTTP frame size %d exceeds %d bytes", len(body), DefaultMaxFrameSize)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("wirebridge: build host rpc request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if c.token != "" {
+		httpReq.Header.Set(HeaderPluginToken, c.token)
+		httpReq.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.client.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("wirebridge: host rpc %s failed: %w", method, err)
+	}
+	defer resp.Body.Close()
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, DefaultMaxFrameSize+1))
+	if err != nil {
+		return fmt.Errorf("wirebridge: read host rpc %s response: %w", method, err)
+	}
+	if len(rawResp) > DefaultMaxFrameSize {
+		return fmt.Errorf("wirebridge: host rpc %s response exceeds %d bytes", method, DefaultMaxFrameSize)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("wirebridge: host rpc %s HTTP %d", method, resp.StatusCode)
+	}
+	var respFrame Frame
+	if err := json.Unmarshal(rawResp, &respFrame); err != nil {
+		return fmt.Errorf("wirebridge: decode host rpc %s frame: %w", method, err)
+	}
+	if respFrame.Error != nil {
+		return respFrame.Error
+	}
+	if result != nil && len(respFrame.Result) > 0 {
+		if err := json.Unmarshal(respFrame.Result, result); err != nil {
+			return fmt.Errorf("wirebridge: decode host rpc %s result: %w", method, err)
+		}
+	}
+	return nil
 }
 
 func writeHTTPJSONFrame(w http.ResponseWriter, f Frame) {

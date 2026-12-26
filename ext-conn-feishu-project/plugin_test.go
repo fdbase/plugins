@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -342,14 +343,15 @@ func TestFeishuProjectWebhookSignatureReplayAndOriginTag(t *testing.T) {
 		t.Fatalf("replayed timestamp outside ±300s must be rejected, got %+v", replayResp)
 	}
 
-	// 4. Origin Tag loop prevention (comment echo carrying [fdbase-origin:...]).
+	// 4. TTL anti-loop guard suppresses recent FDBase writeback comment echo (no permanent origin tag).
+	conn.recordFeishuCommentWriteback("c-99", 900010, "已审批通过")
 	echoPayload := []byte(`{
 		"header": {"event_id": "evt-echo", "event_type": "work_item.comment.created", "token": "feishu_verify_tok_secret_88"},
 		"event": {
 			"project_key": "proj_alpha",
 			"work_item_type_key": "story",
 			"work_item_id": 900010,
-			"comment": {"id": "c-99", "content": "已审批通过\n\n[fdbase-origin:fdb-wb-fp-7788]"}
+			"comment": {"id": "c-99", "content": "已审批通过"}
 		}
 	}`)
 	echoResp := mustDispatch[extsdk.IngestWebhookResponse](t, conn, wireclient.MethodConnectorIngestWebhook, wireclient.ConnectorIngestWebhookParams{
@@ -369,8 +371,8 @@ func TestFeishuProjectWebhookSignatureReplayAndOriginTag(t *testing.T) {
 			},
 		},
 	})
-	if !echoResp.Verified || !echoResp.Ignored || echoResp.OriginTag != "fdb-wb-fp-7788" || len(echoResp.Records) != 0 {
-		t.Fatalf("expected Origin Tag echo suppressed, got %+v", echoResp)
+	if !echoResp.Verified || !echoResp.Ignored || len(echoResp.Records) != 0 {
+		t.Fatalf("expected recent writeback comment echo suppressed, got %+v", echoResp)
 	}
 }
 
@@ -441,8 +443,8 @@ func TestFeishuProjectWritebackNodeTransitionGuardAndComment(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/open_api/proj_alpha/work_item/story/900001/comment/create":
 			var reqBody map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&reqBody)
-			if !strings.Contains(reqBody["content"].(string), "[fdbase-origin:fdb-wb-fp-c1]") {
-				t.Errorf("expected origin tag in comment content")
+			if strings.Contains(reqBody["content"].(string), "fdbase-origin") {
+				t.Errorf("comment content must not be polluted with permanent origin tag: %q", reqBody["content"])
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"err_code": 0, "data": "cmt-fp-77"})
 
@@ -470,6 +472,7 @@ func TestFeishuProjectWritebackNodeTransitionGuardAndComment(t *testing.T) {
 	illegalResp := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
 		Request: extsdk.WritebackRequest{
 			RequestID:   "wb-fp-illegal",
+			ApprovalID:  "appr-fp-illegal",
 			ConnectorID: "conn-fp-1",
 			SpaceSlug:   "eng",
 			Operation:   "transition_node",
@@ -492,6 +495,7 @@ func TestFeishuProjectWritebackNodeTransitionGuardAndComment(t *testing.T) {
 	legalResp := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
 		Request: extsdk.WritebackRequest{
 			RequestID:   "wb-fp-legal",
+			ApprovalID:  "appr-fp-legal",
 			ConnectorID: "conn-fp-1",
 			SpaceSlug:   "eng",
 			Operation:   "transition_node",
@@ -511,10 +515,11 @@ func TestFeishuProjectWritebackNodeTransitionGuardAndComment(t *testing.T) {
 		t.Fatalf("expected 1 state_change call, got %d", stateChangeCalls.Load())
 	}
 
-	// 3. Add comment with Origin Tag.
+	// 3. Add comment cleanly without permanent origin tag pollution.
 	cmtResp := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
 		Request: extsdk.WritebackRequest{
 			RequestID:   "wb-fp-cmt",
+			ApprovalID:  "appr-fp-cmt",
 			ConnectorID: "conn-fp-1",
 			SpaceSlug:   "eng",
 			Operation:   "add_comment",
@@ -535,6 +540,7 @@ func TestFeishuProjectWritebackNodeTransitionGuardAndComment(t *testing.T) {
 	createResp := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
 		Request: extsdk.WritebackRequest{
 			RequestID:   "wb-fp-create",
+			ApprovalID:  "appr-fp-create",
 			ConnectorID: "conn-fp-1",
 			SpaceSlug:   "eng",
 			Operation:   "create_work_item",
@@ -550,6 +556,7 @@ func TestFeishuProjectWritebackNodeTransitionGuardAndComment(t *testing.T) {
 	staleUpd := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
 		Request: extsdk.WritebackRequest{
 			RequestID:   "wb-fp-stale",
+			ApprovalID:  "appr-fp-stale",
 			ConnectorID: "conn-fp-1",
 			SpaceSlug:   "eng",
 			Operation:   "update_work_item",
@@ -565,6 +572,7 @@ func TestFeishuProjectWritebackNodeTransitionGuardAndComment(t *testing.T) {
 	okUpd := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
 		Request: extsdk.WritebackRequest{
 			RequestID:   "wb-fp-upd",
+			ApprovalID:  "appr-fp-upd",
 			ConnectorID: "conn-fp-1",
 			SpaceSlug:   "eng",
 			Operation:   "update_work_item",
@@ -642,5 +650,371 @@ func TestFeishuProjectSSRFAndZeroSecretLeakage(t *testing.T) {
 	}
 	if strings.Contains(rpcErr.Message, secretVal) {
 		t.Fatalf("plugin_secret leaked into RPC error message: %s", rpcErr.Message)
+	}
+}
+
+func TestFeishuProjectProxyAwareNoDeadlock(t *testing.T) {
+	var proxied atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"err_code":0,"data":[]}`)
+	}))
+	defer proxySrv.Close()
+
+	t.Setenv("HTTP_PROXY", proxySrv.URL)
+	t.Setenv("HTTPS_PROXY", proxySrv.URL)
+	t.Setenv("NO_PROXY", "")
+
+	hc := newHardenedHTTPClient(false, []string{"project.feishu.cn"}, nil)
+	req, _ := http.NewRequest(http.MethodGet, "http://project.feishu.cn/open_api/proj/work_item/filter", nil)
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatalf("expected outbound request via loopback proxy to succeed without deadlock, got: %v", err)
+	}
+	_ = resp.Body.Close()
+	if proxied.Load() != 1 {
+		t.Fatalf("expected 1 proxied request, got %d", proxied.Load())
+	}
+
+	badReq, _ := http.NewRequest(http.MethodGet, "http://169.254.169.254/latest/meta-data/", nil)
+	if badResp, err := hc.Do(badReq); err == nil {
+		_ = badResp.Body.Close()
+		t.Fatalf("expected cloud metadata SSRF target to be blocked")
+	}
+	if proxied.Load() != 1 {
+		t.Fatalf("forbidden SSRF target must never hit proxy")
+	}
+}
+
+func TestFeishuProjectSyncBatch_LookbackAndPinnedMultiPageCursor(t *testing.T) {
+	var seenStarts []int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/open_api/authen/plugin_token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{"code": 0},
+				"data":  map[string]any{"token": "p-tok-lb", "expire_time": 3600},
+			})
+		case "/open_api/proj_alpha/work_item/filter":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if ua, ok := body["updated_at"].(map[string]any); ok {
+				if st, ok := ua["start"].(float64); ok {
+					seenStarts = append(seenStarts, int64(st))
+				}
+			}
+			pageNum := int(body["page_num"].(float64))
+			if pageNum == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"err_code":   0,
+					"data":       []map[string]any{{"id": 1, "name": "Newer", "work_item_type_key": "story", "project_key": "proj_alpha", "updated_at": int64(1798176000000)}},
+					"pagination": map[string]any{"page_num": 1, "page_size": 1, "total": 2},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"err_code":   0,
+				"data":       []map[string]any{{"id": 2, "name": "Older", "work_item_type_key": "story", "project_key": "proj_alpha", "updated_at": int64(1798175500000)}},
+				"pagination": map[string]any{"page_num": 2, "page_size": 1, "total": 2},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	conn, err := NewConnector(Config{BaseURL: srv.URL, PluginID: "MII_1", ProjectKey: "proj_alpha", AllowCustomBase: true})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	baseTS := time.Date(2026, 12, 25, 5, 0, 0, 0, time.UTC)
+	expectedLookbackMS := baseTS.UnixMilli() - 5000
+
+	r1 := mustDispatch[extsdk.SyncBatchResponse](t, conn, wireclient.MethodConnectorSyncBatch, wireclient.ConnectorSyncBatchParams{
+		Request: extsdk.SyncBatchRequest{
+			ConnectorID: "conn-fp-lb",
+			SpaceSlug:   "eng",
+			SourceTable: "feishu_project.work_items",
+			SyncMode:    extsdk.SyncModeIncrementalCursor,
+			Cursor:      &extsdk.SyncCursor{Column: "updated_at", Value: baseTS.Format(time.RFC3339)},
+			BatchSize:   1,
+			Secrets:     map[string]string{"plugin_secret": "sec"},
+		},
+	})
+	if !r1.HasMore || r1.NextCursor.Value != baseTS.Format(time.RFC3339) {
+		t.Fatalf("expected page 1 pinned cursor value, got %+v", r1.NextCursor)
+	}
+
+	r2 := mustDispatch[extsdk.SyncBatchResponse](t, conn, wireclient.MethodConnectorSyncBatch, wireclient.ConnectorSyncBatchParams{
+		Request: extsdk.SyncBatchRequest{
+			ConnectorID: "conn-fp-lb",
+			SpaceSlug:   "eng",
+			SourceTable: "feishu_project.work_items",
+			SyncMode:    extsdk.SyncModeIncrementalCursor,
+			Cursor:      r1.NextCursor,
+			BatchSize:   1,
+			Secrets:     map[string]string{"plugin_secret": "sec"},
+		},
+	})
+	if r2.HasMore || r2.NextCursor.OpaqueToken != "" {
+		t.Fatalf("expected final page with empty OpaqueToken, got %+v", r2.NextCursor)
+	}
+	// Max across page 1 (1798176000000) and page 2 (1798175500000) MUST be page 1's max!
+	wantMax := time.UnixMilli(1798176000000).UTC().Format(time.RFC3339)
+	if r2.NextCursor.Value != wantMax {
+		t.Fatalf("expected global max cursor %q, got %q", wantMax, r2.NextCursor.Value)
+	}
+	if len(seenStarts) != 2 || seenStarts[0] != expectedLookbackMS || seenStarts[1] != expectedLookbackMS {
+		t.Fatalf("expected 5s lookback %d pinned on both pages, got %v", expectedLookbackMS, seenStarts)
+	}
+}
+
+func TestFeishuProjectAntiLoopGuard_BodyFieldOnlyHumanEditAndTTL(t *testing.T) {
+	var clockMu sync.Mutex
+	curNow := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+
+	var curStateKey atomic.Value
+	curStateKey.Store("state_dev")
+	var curStateName atomic.Value
+	curStateName.Store("开发中")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/open_api/authen/plugin_token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{"code": 0},
+				"data":  map[string]any{"token": "p-tok-loop", "expire_time": 3600},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/open_api/proj_alpha/work_item/create":
+			_ = json.NewEncoder(w).Encode(map[string]any{"err_code": 0, "data": 910001})
+		case r.Method == http.MethodPost && r.URL.Path == "/open_api/proj_alpha/work_item/story/query":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"err_code": 0,
+				"data": []map[string]any{
+					{
+						"id":                 910001,
+						"name":               "双向回环测试需求",
+						"work_item_type_key": "story",
+						"project_key":        "proj_alpha",
+						"work_item_status":   map[string]any{"state_key": curStateKey.Load().(string), "state_name": curStateName.Load().(string)},
+						"fields": []map[string]any{
+							{"field_key": "description", "field_value": "干净正文"},
+							{"field_key": "priority", "field_value": map[string]any{"label": "P1"}},
+						},
+						"updated_at": int64(1798178000000),
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/open_api/proj_alpha/work_item/story/910001/workflow/query":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"err_code": 0,
+				"data": map[string]any{
+					"workflow_nodes": []map[string]any{
+						{"id": "n_dev", "state_key": "state_dev", "name": "开发中", "status": 2},
+						{"id": "n_qa", "state_key": "state_qa", "name": "测试中", "status": 1},
+					},
+					"connections": []map[string]any{
+						{"source_state_key": "state_dev", "target_state_key": "state_qa", "transition_id": 601},
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/open_api/proj_alpha/workflow/story/910001/node/state_change":
+			curStateKey.Store("state_qa")
+			curStateName.Store("测试中")
+			_ = json.NewEncoder(w).Encode(map[string]any{"err_code": 0})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	conn, err := NewConnector(Config{
+		BaseURL:         srv.URL,
+		PluginID:        "MII_LOOP",
+		ProjectKey:      "proj_alpha",
+		AllowCustomBase: true,
+		NowFunc:         getNow,
+		AntiLoopTTL:     30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	encryptKey := "feishu_loop_key"
+	sendWebhook := func(stateKey, stateName, desc string) extsdk.IngestWebhookResponse {
+		t.Helper()
+		ts := strconv.FormatInt(getNow().Unix(), 10)
+		nonce := "n-1"
+		rawBody, _ := json.Marshal(map[string]any{
+			"header": map[string]any{"event_id": "evt-loop", "event_type": "work_item.updated"},
+			"event": map[string]any{
+				"project_key":        "proj_alpha",
+				"work_item_type_key": "story",
+				"work_item": map[string]any{
+					"id":                 910001,
+					"name":               "双向回环测试需求",
+					"work_item_type_key": "story",
+					"project_key":        "proj_alpha",
+					"work_item_status":   map[string]any{"state_key": stateKey, "state_name": stateName},
+					"fields": []map[string]any{
+						{"field_key": "description", "field_value": desc},
+						{"field_key": "priority", "field_value": "P1"},
+					},
+					"updated_at": int64(1798178001000),
+				},
+			},
+		})
+		return mustDispatch[extsdk.IngestWebhookResponse](t, conn, wireclient.MethodConnectorIngestWebhook, wireclient.ConnectorIngestWebhookParams{
+			Request: extsdk.IngestWebhookRequest{
+				ConnectorID: "conn-fp-1",
+				SpaceSlug:   "eng",
+				SourceTable: "feishu_project.work_items",
+				Headers: map[string]string{
+					"X-Lark-Request-Timestamp": ts,
+					"X-Lark-Request-Nonce":     nonce,
+					"X-Lark-Signature":         signFeishuWebhook(ts, nonce, encryptKey, rawBody),
+				},
+				RawBody: rawBody,
+				Secrets: map[string]string{"webhook_encrypt_key": encryptKey},
+			},
+		})
+	}
+
+	// 1. Writeback create_work_item -> matching echo suppressed within TTL.
+	_ = mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "wb-fp-loop-1",
+			ApprovalID:  "appr-fp-loop-1",
+			ConnectorID: "conn-fp-1",
+			SpaceSlug:   "eng",
+			Operation:   "create_work_item",
+			Payload:     map[string]any{"work_item_type_key": "story", "title": "双向回环测试需求", "description": "干净正文", "priority": "P1"},
+			Secrets:     map[string]string{"plugin_secret": "sec"},
+		},
+	})
+
+	echo1 := sendWebhook("state_dev", "开发中", "干净正文")
+	if !echo1.Verified || !echo1.Ignored || len(echo1.Records) != 0 {
+		t.Fatalf("expected create_work_item echo suppressed, got %+v", echo1)
+	}
+
+	// 2. Subsequent human edit on the SAME work item MUST NOT be blackholed!
+	humanEdit := sendWebhook("state_dev", "开发中", "人类修改了正文")
+	if !humanEdit.Verified || humanEdit.Ignored || len(humanEdit.Records) != 1 {
+		t.Fatalf("human edit on FDBase-created work item must NOT be blackholed, got %+v", humanEdit)
+	}
+
+	// 3. Field-only writeback (transition_node, no body change) -> field-only echo MUST be suppressed!
+	_ = mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "wb-fp-loop-2",
+			ApprovalID:  "appr-fp-loop-2",
+			ConnectorID: "conn-fp-1",
+			SpaceSlug:   "eng",
+			Operation:   "transition_node",
+			Payload:     map[string]any{"source_pk": "910001", "work_item_type_key": "story", "target_status_category": "in_review"},
+			Secrets:     map[string]string{"plugin_secret": "sec"},
+		},
+	})
+
+	fieldEcho := sendWebhook("state_qa", "测试中", "干净正文")
+	if !fieldEcho.Verified || !fieldEcho.Ignored || len(fieldEcho.Records) != 0 {
+		t.Fatalf("expected field-only transition echo suppressed, got %+v", fieldEcho)
+	}
+
+	// 4. Advance clock past 30s TTL -> webhook is no longer suppressed.
+	clockMu.Lock()
+	curNow = curNow.Add(35 * time.Second)
+	clockMu.Unlock()
+
+	afterTTL := sendWebhook("state_qa", "测试中", "干净正文")
+	if !afterTTL.Verified || afterTTL.Ignored || len(afterTTL.Records) != 1 {
+		t.Fatalf("expected webhook after TTL expiry to be ingested, got %+v", afterTTL)
+	}
+}
+
+func TestFeishuProjectWriteback_ApprovalIDAndIdempotency(t *testing.T) {
+	var createCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/open_api/authen/plugin_token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{"code": 0},
+				"data":  map[string]any{"token": "p-tok-idem", "expire_time": 3600},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/open_api/proj_alpha/work_item/create":
+			createCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"err_code": 0, "data": 920001})
+		case r.Method == http.MethodPost && r.URL.Path == "/open_api/proj_alpha/work_item/story/query":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"err_code": 0,
+				"data":     []map[string]any{{"id": 920001, "name": "Idem FP", "work_item_type_key": "story", "project_key": "proj_alpha", "updated_at": int64(1798179000000)}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	conn, err := NewConnector(Config{BaseURL: srv.URL, PluginID: "MII_IDEM", ProjectKey: "proj_alpha", AllowCustomBase: true})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	// 1. Missing ApprovalID rejected with 0 upstream calls.
+	noAppr := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "wb-fp-no-appr",
+			ConnectorID: "conn-fp-1",
+			SpaceSlug:   "eng",
+			Operation:   "create_work_item",
+			Payload:     map[string]any{"work_item_type_key": "story", "title": "Blocked"},
+			Secrets:     map[string]string{"plugin_secret": "sec"},
+		},
+	})
+	if noAppr.Status != extsdk.WritebackStatusFailed || noAppr.ErrorCode != "APPROVAL_REQUIRED" || createCalls.Load() != 0 {
+		t.Fatalf("expected APPROVAL_REQUIRED with 0 calls, got %+v calls=%d", noAppr, createCalls.Load())
+	}
+
+	// 2. Duplicate idempotency key returns cached result without calling upstream twice.
+	r1 := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "wb-fp-idem-1",
+			ApprovalID:  "appr-fp-idem-1",
+			ConnectorID: "conn-fp-1",
+			SpaceSlug:   "eng",
+			Operation:   "create_work_item",
+			Payload:     map[string]any{"work_item_type_key": "story", "title": "Idem FP", "idempotency_key": "idem-fp-1"},
+			Secrets:     map[string]string{"plugin_secret": "sec"},
+		},
+	})
+	if r1.Status != extsdk.WritebackStatusSucceeded || createCalls.Load() != 1 {
+		t.Fatalf("expected first call succeeded with 1 POST, got %+v calls=%d", r1, createCalls.Load())
+	}
+
+	r2 := mustDispatch[extsdk.WritebackResponse](t, conn, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "wb-fp-idem-1-retry",
+			ApprovalID:  "appr-fp-idem-1",
+			ConnectorID: "conn-fp-1",
+			SpaceSlug:   "eng",
+			Operation:   "create_work_item",
+			Payload:     map[string]any{"work_item_type_key": "story", "title": "Idem FP", "idempotency_key": "idem-fp-1"},
+			Secrets:     map[string]string{"plugin_secret": "sec"},
+		},
+	})
+	if r2.Status != extsdk.WritebackStatusSucceeded || r2.ExternalRef != r1.ExternalRef || createCalls.Load() != 1 {
+		t.Fatalf("expected cached response with 1 total POST, got %+v calls=%d", r2, createCalls.Load())
 	}
 }

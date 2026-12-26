@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -125,8 +126,9 @@ func TestGitHubConnector_SyncBatch_Pagination_PRFilter_And_Lineage(t *testing.T)
 			})
 			return
 		}
-		if r.URL.Query().Get("since") != "2026-12-20T00:00:00Z" {
-			t.Errorf("expected since cursor query param, got %q", r.URL.RawQuery)
+		// Page 1 must apply 5s lookback window to 2026-12-20T00:00:00Z -> 2026-12-19T23:59:55Z.
+		if r.URL.Query().Get("since") != "2026-12-19T23:59:55Z" {
+			t.Errorf("expected since cursor query param with 5s lookback, got %q", r.URL.RawQuery)
 		}
 		w.Header().Set("Link", fmt.Sprintf(`<%s/repos/acme/core/issues?page=2&state=all>; rel="next", <%s/repos/acme/core/issues?page=2>; rel="last"`, mockURL, mockURL))
 		_ = json.NewEncoder(w).Encode([]map[string]any{
@@ -197,6 +199,9 @@ func TestGitHubConnector_SyncBatch_Pagination_PRFilter_And_Lineage(t *testing.T)
 	if len(resp1.Records) != 1 || !resp1.HasMore || resp1.NextCursor == nil || resp1.NextCursor.OpaqueToken == "" {
 		t.Fatalf("unexpected page 1 response: %+v", resp1)
 	}
+	if resp1.NextCursor.Value != "2026-12-20T00:00:00Z" {
+		t.Fatalf("expected page 1 NextCursor.Value to stay pinned while HasMore=true, got %q", resp1.NextCursor.Value)
+	}
 	rec := resp1.Records[0]
 	if err := rec.Validate(); err != nil {
 		t.Fatalf("ProjectedRecord.Validate failed: %v", err)
@@ -231,6 +236,9 @@ func TestGitHubConnector_SyncBatch_Pagination_PRFilter_And_Lineage(t *testing.T)
 	}
 	if resp2.Records[0].Data["status_category"] != "done" || resp2.Records[0].Data["assignee_id"] != "ext:github:bob" {
 		t.Fatalf("unexpected page 2 mapping: %+v", resp2.Records[0].Data)
+	}
+	if resp2.NextCursor == nil || resp2.NextCursor.Value != "2026-12-21T12:00:00Z" || resp2.NextCursor.OpaqueToken != "" {
+		t.Fatalf("expected page 2 NextCursor committed to max updated_at with empty OpaqueToken, got %+v", resp2.NextCursor)
 	}
 
 	// Explicitly include PRs and verify is_pull_request flag.
@@ -339,7 +347,8 @@ func TestGitHubConnector_IngestWebhook_Signature_Events_And_LoopPrevention(t *te
 		t.Fatalf("expected forged signature to be rejected, got %+v", forgedResp)
 	}
 
-	// 3. FDBase Origin Tag in issue_comment prevents sync loop.
+	// 3. Anti-loop guard suppresses recent FDBase writeback comment echo within TTL (no permanent origin tag).
+	conn.recordGitHubCommentWriteback(githubComment{ID: 501, NodeID: "IC_kwDO_501", Body: "Synced from FDBase"}, "acme", "core", 77)
 	echoCommentBody, _ := json.Marshal(map[string]any{
 		"action": "created",
 		"repository": map[string]any{
@@ -350,7 +359,7 @@ func TestGitHubConnector_IngestWebhook_Signature_Events_And_LoopPrevention(t *te
 		"comment": map[string]any{
 			"id":         501,
 			"node_id":    "IC_kwDO_501",
-			"body":       "Synced from FDBase\n\n<!-- fdbase-origin:wb-req-123 -->",
+			"body":       "Synced from FDBase",
 			"updated_at": "2026-12-25T06:01:00Z",
 		},
 	})
@@ -374,8 +383,8 @@ func TestGitHubConnector_IngestWebhook_Signature_Events_And_LoopPrevention(t *te
 	}
 	var echoResp extsdk.IngestWebhookResponse
 	_ = json.Unmarshal(rawEcho, &echoResp)
-	if !echoResp.Verified || !echoResp.Ignored || echoResp.OriginTag != "wb-req-123" || len(echoResp.Records) != 0 {
-		t.Fatalf("expected origin-tagged comment to be ignored, got %+v", echoResp)
+	if !echoResp.Verified || !echoResp.Ignored || len(echoResp.Records) != 0 {
+		t.Fatalf("expected recent writeback comment echo to be ignored, got %+v", echoResp)
 	}
 
 	// 4. Non-origin issue_comment produces projected comment record.
@@ -537,6 +546,7 @@ func TestGitHubConnector_Writeback_AllOperations_And_OptimisticLock(t *testing.T
 	// 1. create_issue
 	resCreate := dispatchWB(extsdk.WritebackRequest{
 		RequestID:   "req-gh-create",
+		ApprovalID:  "appr-gh-create",
 		ConnectorID: "conn_gh_1",
 		SpaceSlug:   "eng",
 		Operation:   "create_issue",
@@ -556,13 +566,14 @@ func TestGitHubConnector_Writeback_AllOperations_And_OptimisticLock(t *testing.T
 	if resCreate.Status != extsdk.WritebackStatusSucceeded || resCreate.ExternalRef != "acme/core#88" || resCreate.NewETag != `W/"gh-etag-new"` {
 		t.Fatalf("create_issue failed: %+v", resCreate)
 	}
-	if !strings.Contains(capturedBodies["create_issue"]["body"].(string), "<!-- fdbase-origin:fdb:req-gh-create -->") {
-		t.Fatalf("create_issue body missing origin tag: %v", capturedBodies["create_issue"]["body"])
+	if capturedBodies["create_issue"]["body"].(string) != "Implement feature X" {
+		t.Fatalf("create_issue body must not be polluted with origin tag: %v", capturedBodies["create_issue"]["body"])
 	}
 
 	// 2. update_issue with stale ETag rejected with CONFLICT_STALE_ETAG.
 	resStale := dispatchWB(extsdk.WritebackRequest{
 		RequestID:   "req-gh-stale",
+		ApprovalID:  "appr-gh-stale",
 		ConnectorID: "conn_gh_1",
 		SpaceSlug:   "eng",
 		Operation:   "update_issue",
@@ -582,6 +593,7 @@ func TestGitHubConnector_Writeback_AllOperations_And_OptimisticLock(t *testing.T
 	// 3. update_issue with matching ETag succeeds.
 	resUpdate := dispatchWB(extsdk.WritebackRequest{
 		RequestID:   "req-gh-update",
+		ApprovalID:  "appr-gh-update",
 		ConnectorID: "conn_gh_1",
 		SpaceSlug:   "eng",
 		Operation:   "update_issue",
@@ -605,9 +617,10 @@ func TestGitHubConnector_Writeback_AllOperations_And_OptimisticLock(t *testing.T
 		t.Fatalf("unexpected update_issue patch: %+v", capturedBodies["update_issue"])
 	}
 
-	// 4. add_comment appends origin tag.
+	// 4. add_comment succeeds cleanly without injecting permanent origin tag.
 	resComm := dispatchWB(extsdk.WritebackRequest{
 		RequestID:   "req-gh-comm",
+		ApprovalID:  "appr-gh-comm",
 		ConnectorID: "conn_gh_1",
 		SpaceSlug:   "eng",
 		Operation:   "add_comment",
@@ -623,13 +636,14 @@ func TestGitHubConnector_Writeback_AllOperations_And_OptimisticLock(t *testing.T
 	if resComm.Status != extsdk.WritebackStatusSucceeded || resComm.NewETag != `W/"gh-comm-v1"` {
 		t.Fatalf("add_comment failed: %+v", resComm)
 	}
-	if !strings.Contains(capturedBodies["add_comment"]["body"].(string), "<!-- fdbase-origin:fdb:req-gh-comm -->") {
-		t.Fatalf("add_comment missing origin tag: %v", capturedBodies["add_comment"]["body"])
+	if capturedBodies["add_comment"]["body"].(string) != "Approved in FDBase" {
+		t.Fatalf("add_comment body must not be polluted with origin tag: %v", capturedBodies["add_comment"]["body"])
 	}
 
 	// 5. set_project_field via GraphQL.
 	resProj := dispatchWB(extsdk.WritebackRequest{
 		RequestID:   "req-gh-proj",
+		ApprovalID:  "appr-gh-proj",
 		ConnectorID: "conn_gh_1",
 		SpaceSlug:   "eng",
 		Operation:   "set_project_field",
@@ -740,5 +754,337 @@ func TestGitHubConnector_SSRF_Redirect_And_ZeroSecretLeak(t *testing.T) {
 	}
 	if _, err := readBoundedBody(bytes.NewReader(make([]byte, 129)), 128); err == nil {
 		t.Fatalf("expected readBoundedBody to reject oversized response")
+	}
+}
+
+func TestGitHubConnector_ProxyAwareNoDeadlock(t *testing.T) {
+	var proxied atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `[]`)
+	}))
+	defer proxySrv.Close()
+
+	t.Setenv("HTTP_PROXY", proxySrv.URL)
+	t.Setenv("HTTPS_PROXY", proxySrv.URL)
+	t.Setenv("NO_PROXY", "")
+
+	hc := newHardenedHTTPClient(false, []string{"api.github.com"}, nil)
+	req, _ := http.NewRequest(http.MethodGet, "http://api.github.com/repos/acme/core/issues", nil)
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatalf("expected outbound request via loopback proxy to succeed without deadlock, got: %v", err)
+	}
+	_ = resp.Body.Close()
+	if proxied.Load() != 1 {
+		t.Fatalf("expected 1 proxied request, got %d", proxied.Load())
+	}
+
+	badReq, _ := http.NewRequest(http.MethodGet, "http://169.254.169.254/latest/meta-data/", nil)
+	if badResp, err := hc.Do(badReq); err == nil {
+		_ = badResp.Body.Close()
+		t.Fatalf("expected cloud metadata SSRF target to be blocked")
+	}
+	if proxied.Load() != 1 {
+		t.Fatalf("forbidden SSRF target must never hit proxy")
+	}
+}
+
+func TestGitHubConnector_NoSyntheticIfMatchHeader(t *testing.T) {
+	var seenPatchIfMatch []string
+	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/core/issues/55":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         550,
+				"node_id":    "I_kwDO_550",
+				"number":     55,
+				"title":      "Synthetic ETag test",
+				"state":      "open",
+				"updated_at": "2026-12-25T06:00:00Z",
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/repos/acme/core/issues/55":
+			seenPatchIfMatch = append(seenPatchIfMatch, r.Header.Get("If-Match"))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         550,
+				"node_id":    "I_kwDO_550",
+				"number":     55,
+				"title":      "Synthetic ETag test",
+				"state":      "closed",
+				"updated_at": "2026-12-25T06:05:00Z",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockAPI.Close()
+
+	conn, err := NewConnector(Config{BaseURL: mockAPI.URL, AllowCustomBase: true})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	// Supply synthetic ETag produced by sync_batch (`W/"github:I_kwDO_550:2026-12-25T06:00:00Z"`).
+	params, _ := json.Marshal(wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "req-synth-etag",
+			ApprovalID:  "appr-synth-etag",
+			ConnectorID: "conn_gh_1",
+			SpaceSlug:   "eng",
+			Operation:   "update_issue",
+			IfMatchETag: `W/"github:I_kwDO_550:2026-12-25T06:00:00Z"`,
+			Payload: map[string]any{
+				"owner":           "acme",
+				"repo":            "core",
+				"issue_number":    55,
+				"status_category": "done",
+			},
+			Secrets: map[string]string{"github_token": "gh_tok"},
+		},
+	})
+	rawResp, rpcErr := conn.Dispatch(context.Background(), wireclient.MethodConnectorWriteback, params)
+	if rpcErr != nil {
+		t.Fatalf("rpcErr: %v", rpcErr)
+	}
+	var resp extsdk.WritebackResponse
+	_ = json.Unmarshal(rawResp, &resp)
+	if resp.Status != extsdk.WritebackStatusSucceeded {
+		t.Fatalf("expected update with matching synthetic ETag to succeed, got %+v", resp)
+	}
+	if len(seenPatchIfMatch) != 1 || seenPatchIfMatch[0] != "" {
+		t.Fatalf("PATCH must NOT send synthetic If-Match header to GitHub, got %q", seenPatchIfMatch)
+	}
+}
+
+func TestGitHubConnector_AntiLoopGuard_BodyFieldOnlyHumanEditAndTTL(t *testing.T) {
+	var clockMu sync.Mutex
+	curNow := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+
+	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/core/issues":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         801,
+				"node_id":    "I_kwDO_801",
+				"number":     801,
+				"title":      body["title"],
+				"body":       body["body"],
+				"state":      "open",
+				"labels":     []map[string]any{{"name": "status:todo"}},
+				"updated_at": "2026-12-25T10:00:00Z",
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/repos/acme/core/issues/801":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":           801,
+				"node_id":      "I_kwDO_801",
+				"number":       801,
+				"title":        "Anti-loop issue",
+				"body":         "Clean markdown body",
+				"state":        "closed",
+				"state_reason": "completed",
+				"labels":       []map[string]any{{"name": "priority:P0"}},
+				"assignees":    []map[string]any{{"login": "bob"}},
+				"updated_at":   "2026-12-25T10:00:05Z",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockAPI.Close()
+
+	conn, err := NewConnector(Config{
+		BaseURL:         mockAPI.URL,
+		AllowCustomBase: true,
+		Now:             getNow,
+		AntiLoopTTL:     30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	secret := "whsec_gh_loop"
+	sendIssueWebhook := func(issueObj map[string]any) extsdk.IngestWebhookResponse {
+		t.Helper()
+		rawBody, _ := json.Marshal(map[string]any{
+			"action":     "edited",
+			"repository": map[string]any{"name": "core", "owner": map[string]any{"login": "acme"}},
+			"issue":      issueObj,
+		})
+		params, _ := json.Marshal(wireclient.ConnectorIngestWebhookParams{
+			Request: extsdk.IngestWebhookRequest{
+				ConnectorID: "conn_gh_1",
+				SpaceSlug:   "eng",
+				SourceTable: "github.issues",
+				Headers: map[string]string{
+					"X-Hub-Signature-256": signGitHubPayload(secret, rawBody),
+					"X-GitHub-Event":      "issues",
+				},
+				RawBody: rawBody,
+				Secrets: map[string]string{"webhook_secret": secret},
+			},
+		})
+		out, rpcErr := conn.Dispatch(context.Background(), wireclient.MethodConnectorIngestWebhook, params)
+		if rpcErr != nil {
+			t.Fatalf("webhook rpcErr: %v", rpcErr)
+		}
+		var resp extsdk.IngestWebhookResponse
+		_ = json.Unmarshal(out, &resp)
+		return resp
+	}
+
+	// 1. Writeback create_issue -> matching echo suppressed within TTL.
+	wbCreate, _ := json.Marshal(wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "wb-gh-loop-1",
+			ApprovalID:  "appr-gh-loop-1",
+			ConnectorID: "conn_gh_1",
+			SpaceSlug:   "eng",
+			Operation:   "create_issue",
+			Payload:     map[string]any{"owner": "acme", "repo": "core", "title": "Anti-loop issue", "body": "Clean markdown body"},
+			Secrets:     map[string]string{"github_token": "gh_tok"},
+		},
+	})
+	if _, rpcErr := conn.Dispatch(context.Background(), wireclient.MethodConnectorWriteback, wbCreate); rpcErr != nil {
+		t.Fatalf("create_issue rpcErr: %v", rpcErr)
+	}
+
+	echoCreate := sendIssueWebhook(map[string]any{
+		"id": 801, "node_id": "I_kwDO_801", "number": 801, "title": "Anti-loop issue", "body": "Clean markdown body",
+		"state": "open", "labels": []map[string]any{{"name": "status:todo"}}, "updated_at": "2026-12-25T10:00:01Z",
+	})
+	if !echoCreate.Verified || !echoCreate.Ignored || len(echoCreate.Records) != 0 {
+		t.Fatalf("expected create_issue echo suppressed, got %+v", echoCreate)
+	}
+
+	// 2. Subsequent human edit on same issue (label/status change) MUST NOT be blackholed!
+	humanEdit := sendIssueWebhook(map[string]any{
+		"id": 801, "node_id": "I_kwDO_801", "number": 801, "title": "Anti-loop issue", "body": "Clean markdown body",
+		"state": "open", "labels": []map[string]any{{"name": "status:in_progress"}}, "updated_at": "2026-12-25T10:00:02Z",
+	})
+	if !humanEdit.Verified || humanEdit.Ignored || len(humanEdit.Records) != 1 {
+		t.Fatalf("human edit on FDBase-created issue must NOT be blackholed, got %+v", humanEdit)
+	}
+
+	// 3. Field-only writeback (status + priority + assignee, no body change) -> echo MUST be suppressed!
+	wbFieldOnly, _ := json.Marshal(wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "wb-gh-loop-2",
+			ApprovalID:  "appr-gh-loop-2",
+			ConnectorID: "conn_gh_1",
+			SpaceSlug:   "eng",
+			Operation:   "update_issue",
+			Payload:     map[string]any{"owner": "acme", "repo": "core", "issue_number": 801, "status_category": "done", "priority": "P0", "assignees": []string{"bob"}},
+			Secrets:     map[string]string{"github_token": "gh_tok"},
+		},
+	})
+	if _, rpcErr := conn.Dispatch(context.Background(), wireclient.MethodConnectorWriteback, wbFieldOnly); rpcErr != nil {
+		t.Fatalf("update_issue rpcErr: %v", rpcErr)
+	}
+
+	fieldEcho := sendIssueWebhook(map[string]any{
+		"id": 801, "node_id": "I_kwDO_801", "number": 801, "title": "Anti-loop issue", "body": "Clean markdown body",
+		"state": "closed", "state_reason": "completed", "labels": []map[string]any{{"name": "priority:P0"}},
+		"assignees": []map[string]any{{"login": "bob"}}, "updated_at": "2026-12-25T10:00:06Z",
+	})
+	if !fieldEcho.Verified || !fieldEcho.Ignored || len(fieldEcho.Records) != 0 {
+		t.Fatalf("expected field-only echo suppressed, got %+v", fieldEcho)
+	}
+
+	// 4. After TTL expiry, webhook is no longer suppressed.
+	clockMu.Lock()
+	curNow = curNow.Add(35 * time.Second)
+	clockMu.Unlock()
+
+	afterTTL := sendIssueWebhook(map[string]any{
+		"id": 801, "node_id": "I_kwDO_801", "number": 801, "title": "Anti-loop issue", "body": "Clean markdown body",
+		"state": "closed", "state_reason": "completed", "labels": []map[string]any{{"name": "priority:P0"}},
+		"assignees": []map[string]any{{"login": "bob"}}, "updated_at": "2026-12-25T10:00:36Z",
+	})
+	if !afterTTL.Verified || afterTTL.Ignored || len(afterTTL.Records) != 1 {
+		t.Fatalf("expected webhook after TTL expiry to be ingested, got %+v", afterTTL)
+	}
+}
+
+func TestGitHubConnector_Writeback_ApprovalIDAndIdempotency(t *testing.T) {
+	var apiCalls atomic.Int32
+	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls.Add(1)
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": 901, "node_id": "I_kwDO_901", "number": 901, "title": "Idem", "state": "open", "updated_at": "2026-12-25T10:00:00Z",
+		})
+	}))
+	defer mockAPI.Close()
+
+	conn, err := NewConnector(Config{BaseURL: mockAPI.URL, AllowCustomBase: true})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	defer conn.Close()
+
+	// 1. Missing ApprovalID rejected with 0 upstream calls.
+	noAppr, _ := json.Marshal(wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "req-gh-no-appr",
+			ConnectorID: "conn_gh_1",
+			SpaceSlug:   "eng",
+			Operation:   "create_issue",
+			Payload:     map[string]any{"owner": "acme", "repo": "core", "title": "Blocked"},
+			Secrets:     map[string]string{"github_token": "gh_tok"},
+		},
+	})
+	rawNoAppr, _ := conn.Dispatch(context.Background(), wireclient.MethodConnectorWriteback, noAppr)
+	var respNoAppr extsdk.WritebackResponse
+	_ = json.Unmarshal(rawNoAppr, &respNoAppr)
+	if respNoAppr.Status != extsdk.WritebackStatusFailed || respNoAppr.ErrorCode != "APPROVAL_REQUIRED" || apiCalls.Load() != 0 {
+		t.Fatalf("expected APPROVAL_REQUIRED with 0 calls, got %+v calls=%d", respNoAppr, apiCalls.Load())
+	}
+
+	// 2. Duplicate idempotency key returns cached response without calling upstream twice.
+	first, _ := json.Marshal(wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "req-gh-idem-1",
+			ApprovalID:  "appr-gh-idem-1",
+			ConnectorID: "conn_gh_1",
+			SpaceSlug:   "eng",
+			Operation:   "create_issue",
+			Payload:     map[string]any{"owner": "acme", "repo": "core", "title": "Idem", "idempotency_key": "idem-gh-1"},
+			Secrets:     map[string]string{"github_token": "gh_tok"},
+		},
+	})
+	raw1, _ := conn.Dispatch(context.Background(), wireclient.MethodConnectorWriteback, first)
+	var r1 extsdk.WritebackResponse
+	_ = json.Unmarshal(raw1, &r1)
+	if r1.Status != extsdk.WritebackStatusSucceeded || apiCalls.Load() != 1 {
+		t.Fatalf("expected first writeback succeeded with 1 call, got %+v calls=%d", r1, apiCalls.Load())
+	}
+
+	retry, _ := json.Marshal(wireclient.ConnectorWritebackParams{
+		Request: extsdk.WritebackRequest{
+			RequestID:   "req-gh-idem-1-retry",
+			ApprovalID:  "appr-gh-idem-1",
+			ConnectorID: "conn_gh_1",
+			SpaceSlug:   "eng",
+			Operation:   "create_issue",
+			Payload:     map[string]any{"owner": "acme", "repo": "core", "title": "Idem", "idempotency_key": "idem-gh-1"},
+			Secrets:     map[string]string{"github_token": "gh_tok"},
+		},
+	})
+	raw2, _ := conn.Dispatch(context.Background(), wireclient.MethodConnectorWriteback, retry)
+	var r2 extsdk.WritebackResponse
+	_ = json.Unmarshal(raw2, &r2)
+	if r2.Status != extsdk.WritebackStatusSucceeded || r2.ExternalRef != r1.ExternalRef || apiCalls.Load() != 1 {
+		t.Fatalf("expected cached response with 1 total API call, got %+v calls=%d", r2, apiCalls.Load())
 	}
 }

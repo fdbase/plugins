@@ -22,6 +22,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/netsecutil"
 )
 
 //go:embed fdbase-extension.json
@@ -51,6 +52,10 @@ type Config struct {
 	SocketPath        string
 	Token             string
 	BaseURL           string
+	FDBaseInternalURL string
+	VFSUploadURL      string
+	VFSHTTPClient     *http.Client
+	MaxMediaSizeBytes int64
 	HeartbeatInterval time.Duration
 	HTTPClient        *http.Client
 	AllowCustomBase   bool // test seam for httptest loopback servers
@@ -63,6 +68,7 @@ type Connector struct {
 	manifest   *extsdk.ManifestV2
 	client     *wireclient.Client
 	httpClient *http.Client
+	vfsClient  *netsecutil.VFSStreamClient
 
 	tokenMu    sync.Mutex
 	tokenCache map[string]cachedFeishuToken
@@ -112,7 +118,16 @@ func NewConnector(cfg Config) (*Connector, error) {
 		mCopy.Runtime.Transport = extsdk.TransportReverseWS
 	}
 
-	c := &Connector{cfg: cfg, manifest: &mCopy, httpClient: hc}
+	vfsOrigin := strings.TrimSpace(cfg.FDBaseInternalURL)
+	if vfsOrigin == "" && strings.TrimSpace(cfg.VFSUploadURL) != "" {
+		vfsOrigin = netsecutil.DeriveOriginFromEndpoint(cfg.VFSUploadURL)
+	}
+	if vfsOrigin == "" && strings.TrimSpace(cfg.Endpoint) != "" {
+		vfsOrigin = netsecutil.DeriveOriginFromEndpoint(cfg.Endpoint)
+	}
+	vfsClient := netsecutil.NewVFSStreamClient(vfsOrigin, cfg.Token, 0, cfg.VFSHTTPClient)
+
+	c := &Connector{cfg: cfg, manifest: &mCopy, httpClient: hc, vfsClient: vfsClient}
 	c.client = wireclient.New(wireclient.Config{
 		Slug:              cfg.Slug,
 		Version:           cfg.Version,
@@ -121,6 +136,7 @@ func NewConnector(cfg Config) (*Connector, error) {
 		SocketPath:        cfg.SocketPath,
 		Token:             cfg.Token,
 		HeartbeatInterval: cfg.HeartbeatInterval,
+		Reconnect:         true,
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			extsdk.CapabilityKBConnector,
@@ -682,11 +698,39 @@ fetchLoop:
 				}
 				rawStream := fmt.Sprintf("%s/open-apis/drive/v1/files/%s/download", baseURL, url.PathEscape(f.Token))
 				if clean, ok := sanitizeAttachmentURL(rawStream, baseURL, c.cfg.AllowCustomBase, c.manifest.Permissions.EgressDomains); ok {
-					attachments = append(attachments, extsdk.ConnectorAttachmentRef{
-						StreamURL: clean,
-						Filename:  name,
-						MimeType:  mimeType,
-					})
+					if c.vfsClient != nil && c.vfsClient.PinnedOrigin() != "" {
+						if ref, tErr := netsecutil.TransferAuthenticatedAttachment(
+							fetchCtx,
+							c.httpClient,
+							c.vfsClient,
+							rawStream,
+							"Bearer "+token,
+							nil,
+							netsecutil.AttachmentUploadMeta{
+								SpaceSlug: in.SpaceSlug,
+								FileToken: f.Token,
+								Filename:  name,
+								MimeType:  mimeType,
+								UploadURL: c.cfg.VFSUploadURL,
+							},
+							c.cfg.MaxMediaSizeBytes,
+							secretVals...,
+						); tErr == nil {
+							attachments = append(attachments, *ref)
+						} else {
+							attachments = append(attachments, extsdk.ConnectorAttachmentRef{
+								StreamURL: clean,
+								Filename:  name,
+								MimeType:  mimeType,
+							})
+						}
+					} else {
+						attachments = append(attachments, extsdk.ConnectorAttachmentRef{
+							StreamURL: clean,
+							Filename:  name,
+							MimeType:  mimeType,
+						})
+					}
 				}
 			case "docx":
 				mimeType = "text/markdown"

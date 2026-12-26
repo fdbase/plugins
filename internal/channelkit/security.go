@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fdbase/plugins/internal/netsecutil"
 )
 
 const (
@@ -38,17 +40,19 @@ func RejectOutboundRedirect(_ *http.Request, _ []*http.Request) error {
 	return ErrOutboundRedirectBlocked
 }
 
-// NewDefaultHTTPClient builds a hardened HTTP client for outbound IM API calls.
+// NewDefaultHTTPClient builds a hardened HTTP client for outbound IM API calls
+// with CONNECT-proxy-aware SSRF/private-IP/IMDS/DNS-rebinding protection.
 func NewDefaultHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
 	return &http.Client{
 		Timeout:       DefaultOutboundHTTPTimeout,
 		CheckRedirect: RejectOutboundRedirect,
 		Transport: &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-			DialContext: (&net.Dialer{
-				Timeout:   5 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
+			Proxy:                 netsecutil.ProxyFunc(false),
+			DialContext:           netsecutil.SafeDialContext(dialer, false),
 			ForceAttemptHTTP2:     true,
 			MaxIdleConns:          64,
 			MaxIdleConnsPerHost:   16,

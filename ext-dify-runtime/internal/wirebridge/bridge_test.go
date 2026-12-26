@@ -648,3 +648,262 @@ func TestHTTPHandlerTransportGatingAndAuth(t *testing.T) {
 		t.Fatalf("valid bearer /rpc status = %d, want 200", rBearer.StatusCode)
 	}
 }
+
+func TestWireBridgeHeartbeatBoundedConcurrencyAndRPCCancel(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+
+	slowPlugin := `import json, sys, threading, time
+write_lock = threading.Lock()
+def emit(obj):
+    with write_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+emit({"session_id": "", "event": "heartbeat", "data": {}})
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("event") == "request":
+        sid = msg.get("session_id", "")
+        data = msg.get("data") or {}
+        tool = data.get("tool", "")
+        def handle(s, tl):
+            if tl == "slow":
+                time.sleep(0.08)
+                emit({"session_id": s, "event": "session", "data": {"type": "stream", "data": {"type": "text", "message": {"text": "slow-done"}}}})
+                emit({"session_id": s, "event": "session", "data": {"type": "end", "data": {}}})
+            elif tl == "hang":
+                time.sleep(30)
+        threading.Thread(target=handle, args=(sid, tool), daemon=True).start()
+`
+	dir := t.TempDir()
+	mustWrite := func(rel, content string) {
+		full := filepath.Join(dir, rel)
+		_ = os.MkdirAll(filepath.Dir(full), 0o750)
+		if err := os.WriteFile(full, []byte(content), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("main.py", slowPlugin)
+	mustWrite("manifest.yaml", `author: acme
+name: conc
+version: 0.1.0
+type: plugin
+meta:
+  version: 0.0.1
+  runner:
+    language: python
+    version: "3.12"
+    entrypoint: main
+plugins:
+  tools:
+    - provider/conc.yaml
+`)
+	mustWrite("provider/conc.yaml", `identity:
+  name: conc
+  label: { en_US: Conc }
+tools:
+  - tools/slow.yaml
+  - tools/hang.yaml
+`)
+	mustWrite("tools/slow.yaml", `identity: { name: slow, label: { en_US: Slow } }
+description: { llm: Slow tool }
+parameters: []
+`)
+	mustWrite("tools/hang.yaml", `identity: { name: hang, label: { en_US: Hang } }
+description: { llm: Hang tool }
+parameters: []
+`)
+	pkg, err := difypkg.ParseDir(dir)
+	if err != nil {
+		t.Fatalf("ParseDir: %v", err)
+	}
+
+	pool := runner.NewPool(runner.PoolConfig{MaxWarmPlugins: 2, IdleTTL: 5 * time.Second})
+	defer pool.Close()
+	_ = pool.RegisterPlugin(runner.PluginRuntimeSpec{
+		PluginID:     pkg.Manifest.PluginID(),
+		WorkDir:      dir,
+		PythonBinary: py,
+		ScriptArgs:   []string{"main.py"},
+		CancelGrace:  50 * time.Millisecond,
+	})
+
+	bridge := NewBridge(Config{
+		Slug:              "ext-dify-runtime",
+		Version:           "0.1.0",
+		Transport:         "reverse_ws",
+		HeartbeatInterval: 40 * time.Millisecond,
+		MaxConcurrentRPCs: 2,
+		Pool:              pool,
+	})
+	bridge.RegisterPackage(pkg)
+
+	var (
+		heartbeats   atomic.Int32
+		registeredCh = make(chan struct{})
+		regOnce      sync.Once
+		srvConnCh    = make(chan *websocket.Conn, 1)
+	)
+	hostWS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		srvConnCh <- conn
+		<-r.Context().Done()
+	}))
+	defer hostWS.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- bridge.RunReverseWS(ctx, "ws"+strings.TrimPrefix(hostWS.URL, "http"), "tok")
+	}()
+
+	srvConn := <-srvConnCh
+	var srvWriteMu, srvPendingMu sync.Mutex
+	srvPending := map[uint64]chan Frame{}
+
+	sendFrame := func(f Frame) {
+		raw, _ := json.Marshal(f)
+		srvWriteMu.Lock()
+		_ = srvConn.Write(ctx, websocket.MessageText, raw)
+		srvWriteMu.Unlock()
+	}
+
+	go func() {
+		for {
+			_, raw, err := srvConn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var f Frame
+			if json.Unmarshal(raw, &f) != nil {
+				continue
+			}
+			if f.Method == "" && f.ID != 0 {
+				srvPendingMu.Lock()
+				ch, ok := srvPending[f.ID]
+				delete(srvPending, f.ID)
+				srvPendingMu.Unlock()
+				if ok {
+					ch <- f
+				}
+				continue
+			}
+			var resObj any = map[string]any{"ok": true}
+			switch f.Method {
+			case MethodPluginRegister:
+				resObj = RegisterResult{Accepted: true, PluginSlug: "ext-dify-runtime", ProtocolVersion: WireProtocolVersion}
+				regOnce.Do(func() { close(registeredCh) })
+			case MethodPluginHealth:
+				heartbeats.Add(1)
+			}
+			resBytes, _ := json.Marshal(resObj)
+			sendFrame(Frame{JSONRPC: JSONRPCVersion, ID: f.ID, Result: resBytes})
+		}
+	}()
+
+	select {
+	case <-registeredCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("register timeout")
+	}
+
+	// 1. Verify periodic plugin.health heartbeats arrive.
+	hbDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(hbDeadline) && heartbeats.Load() < 2 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if heartbeats.Load() < 2 {
+		t.Fatalf("expected >= 2 periodic plugin.health heartbeats, got %d", heartbeats.Load())
+	}
+
+	// 2. Verify bounded concurrent RPCs: 6 slow requests with MaxConcurrentRPCs=2 all complete.
+	var wg sync.WaitGroup
+	for i := uint64(10); i < 16; i++ {
+		ch := make(chan Frame, 1)
+		srvPendingMu.Lock()
+		srvPending[i] = ch
+		srvPendingMu.Unlock()
+		pBytes, _ := json.Marshal(ToolInvokeParams{ToolName: "dify__conc__slow"})
+		sendFrame(Frame{JSONRPC: JSONRPCVersion, ID: i, Method: MethodToolInvoke, Params: pBytes})
+		wg.Add(1)
+		go func(id uint64, c chan Frame) {
+			defer wg.Done()
+			select {
+			case resp := <-c:
+				if resp.Error != nil {
+					t.Errorf("rpc %d failed: %v", id, resp.Error)
+				}
+			case <-time.After(10 * time.Second):
+				t.Errorf("rpc %d timed out", id)
+			}
+		}(i, ch)
+	}
+	wg.Wait()
+
+	// 3. Verify rpc.cancel aborts a hanging tool invocation promptly and returns CodeCanceled.
+	hangCh := make(chan Frame, 1)
+	srvPendingMu.Lock()
+	srvPending[777] = hangCh
+	srvPendingMu.Unlock()
+	hangParams, _ := json.Marshal(ToolInvokeParams{ToolName: "dify__conc__hang"})
+	sendFrame(Frame{JSONRPC: JSONRPCVersion, ID: 777, Method: MethodToolInvoke, Params: hangParams})
+
+	time.Sleep(100 * time.Millisecond)
+	cancelParams, _ := json.Marshal(RPCCancelParams{ID: 777})
+	sendFrame(Frame{JSONRPC: JSONRPCVersion, Method: MethodRPCCancel, Params: cancelParams})
+
+	select {
+	case resp := <-hangCh:
+		if resp.Error == nil || resp.Error.Code != CodeCanceled {
+			t.Fatalf("expected CodeCanceled (-32800) after rpc.cancel, got resp=%+v", resp)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("hanging RPC was not canceled promptly by rpc.cancel")
+	}
+
+	cancel()
+	<-runDone
+}
+
+func TestWireBridgeStreamableHTTPHostCaller(t *testing.T) {
+	var gotMethod string
+	var gotToken string
+	hostRPC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotToken = r.Header.Get(HeaderPluginToken)
+		var f Frame
+		_ = json.NewDecoder(r.Body).Decode(&f)
+		gotMethod = f.Method
+		resBytes, _ := json.Marshal(map[string]any{"accepted": true, "event_id": "ev-1"})
+		writeHTTPJSONFrame(w, Frame{JSONRPC: JSONRPCVersion, ID: f.ID, Result: resBytes})
+	}))
+	defer hostRPC.Close()
+
+	b := NewBridge(Config{
+		Slug:            "ext-dify-runtime",
+		Transport:       "streamable_http",
+		HostRPCEndpoint: hostRPC.URL,
+		Token:           "http-wire-tok",
+	})
+	var ack EventEmitResult
+	if err := b.CallHost(context.Background(), MethodEventEmit, EventEmitParams{EventType: "ext.ext-dify-runtime.ping"}, &ack); err != nil {
+		t.Fatalf("streamable_http CallHost failed: %v", err)
+	}
+	if !ack.Accepted || gotMethod != MethodEventEmit || gotToken != "http-wire-tok" {
+		t.Fatalf("unexpected streamable_http host call result: ack=%+v method=%q tok=%q", ack, gotMethod, gotToken)
+	}
+
+	// Without HostRPCEndpoint, CallHost returns a clear actionable error.
+	bUnwired := NewBridge(Config{Slug: "ext-dify-runtime", Transport: "streamable_http", Token: "tok"})
+	if err := bUnwired.CallHost(context.Background(), MethodEventEmit, map[string]any{}, nil); err == nil || !strings.Contains(err.Error(), "streamable_http") {
+		t.Fatalf("expected clear streamable_http hostCaller error, got %v", err)
+	}
+}

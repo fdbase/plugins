@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fdbase/plugins/internal/netsecutil"
 )
 
 const (
@@ -468,12 +470,15 @@ func NewSSRFSafeHTTPClient(policy SSRFPolicy, timeout time.Duration) *http.Clien
 	_, trustedOrigin, trustedHost, trustedErr := normalizeOrigin(policy.TrustedControlPlane)
 
 	transport := &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
+		Proxy:               netsecutil.ProxyFunc(policy.AllowTestLoopback || trustedErr == nil && trustedOrigin != ""),
 		MaxIdleConns:        16,
 		IdleConnTimeout:     60 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second,
 		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			if netsecutil.IsConfiguredProxyAddress(address) {
+				return dialer.DialContext(ctx, network, address)
+			}
 			host, port, err := net.SplitHostPort(address)
 			if err != nil {
 				return nil, fmt.Errorf("%w: invalid dial address", ErrSSRFBlocked)

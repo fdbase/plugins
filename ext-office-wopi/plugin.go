@@ -7,13 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"path"
 	"strings"
 	"time"
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/netsecutil"
 )
 
 //go:embed fdbase-extension.json
@@ -166,9 +166,18 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		return nil, err
 	}
 
+	if strings.TrimSpace(cfg.FDBaseInternalURL) == "" && strings.TrimSpace(cfg.Endpoint) != "" {
+		cfg.FDBaseInternalURL = netsecutil.DeriveOriginFromEndpoint(cfg.Endpoint)
+	}
+
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: 30 * time.Second}
+		hc = &http.Client{
+			Timeout: 30 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return netsecutil.ErrVFSRedirectBlocked
+			},
+		}
 	}
 
 	mCopy := *m
@@ -227,6 +236,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		SocketPath:        cfg.SocketPath,
 		Token:             cfg.Token,
 		HeartbeatInterval: cfg.HeartbeatInterval,
+		Reconnect:         true,
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			"cap.office.wopi/v1",
@@ -414,9 +424,9 @@ func (p *Plugin) CreateSession(ctx context.Context, in WOPISessionInput) (*WOPIS
 		return nil, errors.New("vfs_stream_url or vfs_ticket is required")
 	}
 	if in.VFSStreamURL != "" {
-		u, err := url.Parse(in.VFSStreamURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return nil, errors.New("vfs_stream_url must be a valid http/https URL")
+		u, err := p.wopiHost.vfsClient.ValidateURL(in.VFSStreamURL)
+		if err != nil {
+			return nil, fmt.Errorf("vfs_stream_url rejected: %w", err)
 		}
 		if in.VFSTicket == "" {
 			in.VFSTicket = path.Base(strings.TrimRight(u.Path, "/"))

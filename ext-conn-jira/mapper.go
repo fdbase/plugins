@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -16,13 +15,9 @@ import (
 const (
 	jiraSourceSystem       = "jira"
 	defaultJiraSourceTable = "jira.issues"
-	originTagPrefix        = "[fdbase-origin:"
-	originTagSuffix        = "]"
 )
 
 var (
-	reOriginTagMarker = regexp.MustCompile(`\[fdbase-origin:([A-Za-z0-9._:/-]+)\]`)
-
 	canonicalStatuses = map[string]bool{
 		"backlog":     true,
 		"todo":        true,
@@ -463,80 +458,47 @@ func buildJiraDocBody(text string, cloud bool) any {
 	}
 }
 
-func formatOriginTagMarker(tag string) string {
-	t := strings.TrimSpace(tag)
-	if t == "" {
-		return ""
+func computeJiraIssueLoopHash(issue jiraIssue) string {
+	statusName := ""
+	if issue.Fields.Status != nil {
+		statusName = strings.ToLower(strings.TrimSpace(issue.Fields.Status.Name))
 	}
-	return originTagPrefix + t + originTagSuffix
+	priorityName := ""
+	if issue.Fields.Priority != nil {
+		priorityName = strings.ToLower(strings.TrimSpace(issue.Fields.Priority.Name))
+	}
+	assigneeRef := ""
+	if issue.Fields.Assignee != nil {
+		assigneeRef = firstNonEmpty(issue.Fields.Assignee.AccountID, issue.Fields.Assignee.Key, strings.ToLower(strings.TrimSpace(issue.Fields.Assignee.EmailAddress)))
+	}
+	resolutionName := ""
+	if issue.Fields.Resolution != nil {
+		resolutionName = strings.ToLower(strings.TrimSpace(issue.Fields.Resolution.Name))
+	}
+	labels := make([]string, 0, len(issue.Fields.Labels))
+	for _, lb := range issue.Fields.Labels {
+		if t := strings.TrimSpace(lb); t != "" {
+			labels = append(labels, t)
+		}
+	}
+	sort.Strings(labels)
+
+	return computeRecordChecksum(map[string]any{
+		"summary":     strings.TrimSpace(issue.Fields.Summary),
+		"description": strings.TrimSpace(extractJiraText(issue.Fields.Description)),
+		"status":      statusName,
+		"priority":    priorityName,
+		"assignee":    assigneeRef,
+		"due_date":    strings.TrimSpace(issue.Fields.DueDate),
+		"labels":      labels,
+		"resolution":  resolutionName,
+	}, false)
 }
 
-func appendOriginTag(text, tag string) string {
-	marker := formatOriginTagMarker(tag)
-	if marker == "" {
-		return text
-	}
-	if strings.Contains(text, marker) {
-		return text
-	}
-	if strings.TrimSpace(text) == "" {
-		return marker
-	}
-	return strings.TrimRight(text, "\n") + "\n\n" + marker
-}
-
-func extractOriginTagFromString(s string) string {
-	if s == "" {
-		return ""
-	}
-	m := reOriginTagMarker.FindStringSubmatch(s)
-	if len(m) >= 2 {
-		return strings.TrimSpace(m[1])
-	}
-	return ""
-}
-
-func extractOriginTagFromJiraWebhook(headers map[string]string, payload *jiraWebhookPayload) string {
-	if hdr := headerValueCI(headers, "X-FDBase-Origin-Tag"); hdr != "" {
-		return hdr
-	}
-	if payload == nil {
-		return ""
-	}
-	if tag := strings.TrimSpace(payload.OriginTag); tag != "" {
-		return tag
-	}
-	if tag := strings.TrimSpace(payload.InternalOriginTag); tag != "" {
-		return tag
-	}
-	if payload.Properties != nil {
-		if v, ok := payload.Properties["fdbase_origin_tag"].(string); ok && strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v)
-		}
-	}
-	if payload.Issue != nil {
-		if payload.Issue.Properties != nil {
-			if v, ok := payload.Issue.Properties["fdbase_origin_tag"].(string); ok && strings.TrimSpace(v) != "" {
-				return strings.TrimSpace(v)
-			}
-		}
-		if tag := extractOriginTagFromString(extractJiraText(payload.Issue.Fields.Description)); tag != "" {
-			return tag
-		}
-	}
-	if payload.Comment != nil {
-		if tag := extractOriginTagFromString(extractJiraText(payload.Comment.Body)); tag != "" {
-			return tag
-		}
-	}
-	if payload.Changelog != nil {
-		for _, item := range payload.Changelog.Items {
-			if tag := extractOriginTagFromString(item.ToString); tag != "" {
-				return tag
-			}
-		}
-	}
-	return ""
+func computeJiraCommentLoopHash(body string) string {
+	return computeRecordChecksum(map[string]any{
+		"body": strings.TrimSpace(body),
+	}, false)
 }
 
 func computeJiraETag(issue jiraIssue) string {

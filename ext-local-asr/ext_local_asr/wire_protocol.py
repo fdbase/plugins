@@ -14,7 +14,13 @@ from typing import Any
 
 from .backends import resolve_deployment_mode
 from .config import PluginConfig
-from .security import SSRFBlockedError, TicketFetchError, scrub_secrets, stream_ticket_to_temp_file
+from .security import (
+    RequestCanceledError,
+    SSRFBlockedError,
+    TicketFetchError,
+    scrub_secrets,
+    stream_ticket_to_temp_file,
+)
 
 JSONRPC_VERSION = "2.0"
 WIRE_PROTOCOL_VERSION = "fdbase.wire/v2"
@@ -232,6 +238,7 @@ class ExtLocalASRDispatcher:
         self._tool_specs = build_tool_specs(cfg.slug)
         self._canceled_ids: set[int] = set()
         self._cancel_lock = threading.Lock()
+        self._download_sem = threading.Semaphore(max(1, int(getattr(cfg, "max_concurrent_downloads", 2))))
 
     def build_health_report(self) -> dict[str, Any]:
         details = self.service.health_details() if hasattr(self.service, "health_details") else {}
@@ -249,7 +256,15 @@ class ExtLocalASRDispatcher:
         with self._cancel_lock:
             self._canceled_ids.add(int(req_id))
 
-    def is_canceled(self, req_id: int | None) -> bool:
+    def clear_canceled(self, req_id: int | None) -> None:
+        if req_id is None:
+            return
+        with self._cancel_lock:
+            self._canceled_ids.discard(int(req_id))
+
+    def is_canceled(self, req_id: int | None, cancel_event: threading.Event | None = None) -> bool:
+        if cancel_event is not None and cancel_event.is_set():
+            return True
         if req_id is None:
             return False
         with self._cancel_lock:
@@ -261,12 +276,15 @@ class ExtLocalASRDispatcher:
         params: Any,
         *,
         request_id: int | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[Any, dict[str, Any] | None]:
         """Dispatch a single wire v2 RPC method. Returns `(result, rpc_error)`."""
         if method == METHOD_RPC_CANCEL:
-            if isinstance(params, dict) and "id" in params:
-                self.mark_canceled(int(params["id"]))
-            return None, None
+            if isinstance(params, dict):
+                raw_target = params.get("id", params.get("request_id"))
+                if raw_target is not None:
+                    self.mark_canceled(int(raw_target))
+            return {"canceled": True}, None
 
         if method == METHOD_PLUGIN_HEALTH:
             return self.build_health_report(), None
@@ -275,7 +293,7 @@ class ExtLocalASRDispatcher:
             return self._tool_specs, None
 
         if method in (METHOD_TOOL_INVOKE, METHOD_TOOL_CALL):
-            return self._dispatch_tool_invoke(params, request_id=request_id)
+            return self._dispatch_tool_invoke(params, request_id=request_id, cancel_event=cancel_event)
 
         return None, _rpc_error(CODE_METHOD_NOT_FOUND, f"unhandled wire method {method!r}")
 
@@ -284,6 +302,7 @@ class ExtLocalASRDispatcher:
         params: Any,
         *,
         request_id: int | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[Any, dict[str, Any] | None]:
         if not isinstance(params, dict):
             return None, _rpc_error(CODE_INVALID_PARAMS, "tool.invoke params must be a JSON object")
@@ -300,17 +319,20 @@ class ExtLocalASRDispatcher:
         else:
             return None, _rpc_error(CODE_INVALID_PARAMS, "arguments must be a JSON object")
 
-        if self.is_canceled(request_id):
+        if self.is_canceled(request_id, cancel_event):
             return None, _rpc_error(CODE_CANCELED, "request canceled")
 
-        if tool_name == TOOL_ASR_TRANSCRIBE:
-            return self._handle_transcribe(args), None
-        if tool_name == TOOL_ASR_REPROCESS:
-            return self._handle_reprocess(args), None
-        if tool_name == TOOL_ASR_EXTRACT_VOICEPRINT:
-            return self._handle_extract_voiceprint(args), None
-        if tool_name == TOOL_ASR_EVOLVE_DIFF:
-            return self._handle_evolve_diff(args), None
+        try:
+            if tool_name == TOOL_ASR_TRANSCRIBE:
+                return self._handle_transcribe(args, request_id=request_id, cancel_event=cancel_event), None
+            if tool_name == TOOL_ASR_REPROCESS:
+                return self._handle_reprocess(args), None
+            if tool_name == TOOL_ASR_EXTRACT_VOICEPRINT:
+                return self._handle_extract_voiceprint(args, request_id=request_id, cancel_event=cancel_event), None
+            if tool_name == TOOL_ASR_EVOLVE_DIFF:
+                return self._handle_evolve_diff(args), None
+        except RequestCanceledError:
+            return None, _rpc_error(CODE_CANCELED, "request canceled")
 
         return None, _rpc_error(CODE_METHOD_NOT_FOUND, f"unknown ASR tool {tool_name!r}")
 
@@ -318,7 +340,13 @@ class ExtLocalASRDispatcher:
         tok = str(override or "").strip()
         return tok if tok else self.cfg.plugin_token
 
-    def _handle_transcribe(self, args: dict[str, Any]) -> dict[str, Any]:
+    def _handle_transcribe(
+        self,
+        args: dict[str, Any],
+        *,
+        request_id: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
         ticket_url = str(args.get("audio_ticket_url") or args.get("vfs_stream_url") or "").strip()
         token = self._resolve_token(args.get("plugin_token"))
         if not ticket_url:
@@ -341,7 +369,11 @@ class ExtLocalASRDispatcher:
                 filename_hint=args.get("filename"),
                 mime_type=args.get("mime_type"),
                 temp_base_dir=self.cfg.temp_base_dir,
+                download_semaphore=self._download_sem,
+                cancel_event=cancel_event,
             ) as audio_path:
+                if self.is_canceled(request_id, cancel_event):
+                    raise RequestCanceledError("request canceled before transcription")
                 data = self.service.transcribe(
                     audio_path,
                     hotwords=list(args.get("hotwords") or []),
@@ -353,6 +385,8 @@ class ExtLocalASRDispatcher:
                     language=args.get("language"),
                     local_user_name=args.get("local_user_name"),
                 )
+        except RequestCanceledError:
+            raise
         except (SSRFBlockedError, TicketFetchError, Exception) as exc:
             return _tool_error_result(str(exc), token)
 
@@ -394,7 +428,13 @@ class ExtLocalASRDispatcher:
             "is_error": False,
         }
 
-    def _handle_extract_voiceprint(self, args: dict[str, Any]) -> dict[str, Any]:
+    def _handle_extract_voiceprint(
+        self,
+        args: dict[str, Any],
+        *,
+        request_id: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
         ticket_url = str(args.get("audio_ticket_url") or args.get("vfs_stream_url") or "").strip()
         token = self._resolve_token(args.get("plugin_token"))
         if not ticket_url:
@@ -410,12 +450,18 @@ class ExtLocalASRDispatcher:
                 filename_hint=args.get("filename"),
                 mime_type=args.get("mime_type"),
                 temp_base_dir=self.cfg.temp_base_dir,
+                download_semaphore=self._download_sem,
+                cancel_event=cancel_event,
             ) as audio_path:
+                if self.is_canceled(request_id, cancel_event):
+                    raise RequestCanceledError("request canceled before voiceprint extraction")
                 data = self.service.extract_voiceprint(
                     audio_path,
                     start_sec=args.get("start_sec"),
                     end_sec=args.get("end_sec"),
                 )
+        except RequestCanceledError:
+            raise
         except (SSRFBlockedError, TicketFetchError, Exception) as exc:
             return _tool_error_result(str(exc), token)
 

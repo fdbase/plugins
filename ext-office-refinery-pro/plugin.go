@@ -166,6 +166,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		SocketPath:        cfg.SocketPath,
 		Token:             cfg.Token,
 		HeartbeatInterval: cfg.HeartbeatInterval,
+		Reconnect:         true,
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			"cap.office.refinery_pro/v1",

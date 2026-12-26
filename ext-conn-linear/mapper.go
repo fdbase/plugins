@@ -433,3 +433,65 @@ func mapLinearCommentToProjectedRecord(
 		},
 	}
 }
+
+func linearIssueCanonicalFields(issue linearIssue, useStatusCategory bool) map[string]any {
+	stateVal := strings.TrimSpace(issue.StateID)
+	if issue.State != nil && strings.TrimSpace(issue.State.ID) != "" {
+		stateVal = strings.TrimSpace(issue.State.ID)
+	}
+	if useStatusCategory || stateVal == "" {
+		if issue.State != nil {
+			cat, _ := linearStateToCanonical(issue.State)
+			stateVal = "cat:" + cat
+		}
+	}
+
+	assigneeVal := strings.TrimSpace(issue.AssigneeID)
+	if issue.Assignee != nil && strings.TrimSpace(issue.Assignee.ID) != "" {
+		assigneeVal = strings.TrimSpace(issue.Assignee.ID)
+	}
+
+	cycleVal := strings.TrimSpace(issue.CycleID)
+	if issue.Cycle != nil && strings.TrimSpace(issue.Cycle.ID) != "" {
+		cycleVal = strings.TrimSpace(issue.Cycle.ID)
+	}
+
+	labels := make([]string, 0)
+	if issue.Labels != nil {
+		for _, lb := range issue.Labels.Nodes {
+			if name := strings.TrimSpace(lb.Name); name != "" {
+				labels = append(labels, name)
+			}
+		}
+		sort.Strings(labels)
+	}
+
+	return map[string]any{
+		"title":       strings.TrimSpace(issue.Title),
+		"description": strings.TrimSpace(issue.Description),
+		"priority":    issue.Priority,
+		"due_date":    normalizeDateOnly(issue.DueDate),
+		"state":       stateVal,
+		"assignee":    assigneeVal,
+		"cycle_id":    cycleVal,
+		"labels":      labels,
+	}
+}
+
+func computeLinearIssueLoopHashes(issue linearIssue) []string {
+	hPrimary := computeRecordChecksum(linearIssueCanonicalFields(issue, false))
+	out := []string{hPrimary}
+	if issue.State != nil {
+		hCat := computeRecordChecksum(linearIssueCanonicalFields(issue, true))
+		if hCat != "" && hCat != hPrimary {
+			out = append(out, hCat)
+		}
+	}
+	return out
+}
+
+func computeLinearCommentLoopHash(body string) string {
+	return computeRecordChecksum(map[string]any{
+		"body": strings.TrimSpace(body),
+	})
+}

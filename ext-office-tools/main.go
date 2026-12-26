@@ -19,8 +19,9 @@ var Version = "0.10.0"
 func main() {
 	wireFlags := wireenv.RegisterFlags(flag.CommandLine, wireenv.TransportReverseWS)
 	var (
-		token            = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
-		heartbeat        = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
+		token             = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
+		fdbaseInternalURL = flag.String("fdbase-internal-url", os.Getenv("FDBASE_INTERNAL_URL"), "Pinned internal FDBase origin for vfs-stream calls")
+		heartbeat         = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
 		maxArchiveBytes  = flag.Int64("max-archive-bytes", defaultMaxArchiveBytes, "max compressed OOXML archive bytes")
 		maxUncompressed  = flag.Int64("max-uncompressed-bytes", defaultMaxUncompressedBytes, "max total uncompressed OOXML bytes")
 		maxZipEntries    = flag.Int("max-zip-entries", defaultMaxZipEntries, "max ZIP entries per OOXML archive")
@@ -44,6 +45,7 @@ func main() {
 		Transport:         wireCfg.Transport,
 		Endpoint:          wireCfg.Endpoint,
 		SocketPath:        wireCfg.SocketPath,
+		FDBaseInternalURL: *fdbaseInternalURL,
 		Token:             *token,
 		HeartbeatInterval: *heartbeat,
 		ZipLimits:         limits,

@@ -62,6 +62,7 @@ type Pool struct {
 	warm     map[string]*warmEntry
 	lru      *list.List // front = most recently used, back = least recently used
 	starting map[string]chan struct{}
+	slotCh   chan struct{}
 	sem      chan struct{}
 	stopCh   chan struct{}
 	stopOnce sync.Once
@@ -107,6 +108,7 @@ func NewPool(cfg PoolConfig) *Pool {
 		warm:     make(map[string]*warmEntry),
 		lru:      list.New(),
 		starting: make(map[string]chan struct{}),
+		slotCh:   make(chan struct{}),
 		sem:      make(chan struct{}, cfg.MaxConcurrency),
 		stopCh:   make(chan struct{}),
 	}
@@ -126,6 +128,9 @@ func (p *Pool) RegisterPlugin(spec PluginRuntimeSpec) error {
 	}
 	if spec.Proxy == (ProxyConfig{}) {
 		spec.Proxy = p.cfg.Proxy
+	}
+	if err := ValidateProxyConfig(spec.Proxy); err != nil {
+		return err
 	}
 	if spec.Backcall == nil {
 		spec.Backcall = p.cfg.Backcall
@@ -165,6 +170,10 @@ func (p *Pool) Invoke(ctx context.Context, pluginID string, req InvocationReques
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		proc.release()
+		p.notifySlotWaiters()
+	}()
 
 	if req.SessionID == "" {
 		seq := p.sessionSeq.Add(1)
@@ -215,6 +224,9 @@ func (p *Pool) ReapIdle(now time.Time) int {
 			toClose = append(toClose, entry.proc)
 		}
 	}
+	if len(toClose) > 0 {
+		p.notifySlotWaitersLocked()
+	}
 	p.mu.Unlock()
 
 	for _, proc := range toClose {
@@ -237,6 +249,7 @@ func (p *Pool) Close() error {
 		delete(p.warm, id)
 	}
 	p.lru.Init()
+	p.notifySlotWaitersLocked()
 	p.mu.Unlock()
 
 	var wg sync.WaitGroup
@@ -264,7 +277,7 @@ func (p *Pool) acquireProcess(ctx context.Context, pluginID string) (*Process, e
 			return nil, fmt.Errorf("%w: %q", ErrPluginNotRegistered, pluginID)
 		}
 		if entry, exists := p.warm[pluginID]; exists {
-			if entry.proc.Alive() {
+			if entry.proc.reserve() {
 				p.lru.MoveToFront(entry.elem)
 				proc := entry.proc
 				p.mu.Unlock()
@@ -272,6 +285,7 @@ func (p *Pool) acquireProcess(ctx context.Context, pluginID string) (*Process, e
 			}
 			p.lru.Remove(entry.elem)
 			delete(p.warm, pluginID)
+			p.notifySlotWaitersLocked()
 		}
 		if waitCh, inProg := p.starting[pluginID]; inProg {
 			p.mu.Unlock()
@@ -283,10 +297,22 @@ func (p *Pool) acquireProcess(ctx context.Context, pluginID string) (*Process, e
 			}
 		}
 
-		// Evict least-recently-used idle process if at capacity.
+		// Strictly enforce len(warm) + len(starting) <= MaxWarmPlugins ceiling.
+		// If at capacity, evict an LRU idle process; if all warm processes are busy or
+		// slots are occupied by concurrent startups, wait until a slot becomes available.
 		var evicted *Process
-		if len(p.warm) >= p.cfg.MaxWarmPlugins {
+		if len(p.warm)+len(p.starting) >= p.cfg.MaxWarmPlugins {
 			evicted = p.evictLRUIdleLocked()
+			if evicted == nil {
+				waitSlot := p.slotCh
+				p.mu.Unlock()
+				select {
+				case <-waitSlot:
+					continue
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
 		}
 
 		waitCh := make(chan struct{})
@@ -302,20 +328,31 @@ func (p *Pool) acquireProcess(ctx context.Context, pluginID string) (*Process, e
 
 		p.mu.Lock()
 		delete(p.starting, pluginID)
+		reserved := false
 		if err == nil && !p.closed.Load() {
-			entry := &warmEntry{pluginID: pluginID, proc: proc}
-			entry.elem = p.lru.PushFront(entry)
-			p.warm[pluginID] = entry
+			if proc.reserve() {
+				reserved = true
+				entry := &warmEntry{pluginID: pluginID, proc: proc}
+				entry.elem = p.lru.PushFront(entry)
+				p.warm[pluginID] = entry
+			}
 		}
 		close(waitCh)
+		p.notifySlotWaitersLocked()
 		p.mu.Unlock()
 
 		if err != nil {
 			return nil, err
 		}
 		if p.closed.Load() {
+			if reserved {
+				proc.release()
+			}
 			_ = proc.Close()
 			return nil, ErrPoolClosed
+		}
+		if !reserved {
+			return nil, ErrProcessClosed
 		}
 		return proc, nil
 	}
@@ -347,7 +384,19 @@ func (p *Pool) removeDeadProcess(pluginID string, proc *Process) {
 		p.lru.Remove(entry.elem)
 		delete(p.warm, pluginID)
 	}
+	p.notifySlotWaitersLocked()
 	p.mu.Unlock()
+}
+
+func (p *Pool) notifySlotWaiters() {
+	p.mu.Lock()
+	p.notifySlotWaitersLocked()
+	p.mu.Unlock()
+}
+
+func (p *Pool) notifySlotWaitersLocked() {
+	close(p.slotCh)
+	p.slotCh = make(chan struct{})
 }
 
 func (p *Pool) reapLoop() {
