@@ -6,13 +6,15 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/fdbase/open-office-kit/go/docir"
 )
 
 const (
 	// DocIRSchemaV2 aligns .fdbslides.json with FDBase Document IR v2 DeckPayload.
-	DocIRSchemaV2 = "fdb.docir/v2"
+	DocIRSchemaV2 = docir.SchemaVersion
 	// DocIRModalityDeck identifies the presentation modality in fdb.docir/v2.
-	DocIRModalityDeck = "deck"
+	DocIRModalityDeck = string(docir.ModalityDeck)
 
 	// MaxDeckCards caps slides per presentation to prevent memory/CPU abuse.
 	MaxDeckCards = 100
@@ -298,65 +300,78 @@ func CardAnchorURI(space, relPath, cardID string) string {
 	return fmt.Sprintf("fdb://%s/vfs/file/%s#card:%s", sp, rp, strings.TrimSpace(cardID))
 }
 
-// ToDocIREnvelope projects DeckPayload into a canonical fdb.docir/v2 Envelope
-// interoperable with github.com/fdbase/open-office-kit/go/docir.
-func (d *DeckPayload) ToDocIREnvelope() map[string]any {
+// ToCanonicalDocIR projects DeckPayload into a typed open-office-kit/go/docir.Envelope.
+func (d *DeckPayload) ToCanonicalDocIR() *docir.Envelope {
 	c, err := d.Clone()
 	if err != nil {
 		c = d
 	}
 	c.Normalize()
-	slides := make([]map[string]any, 0, len(c.Slides))
+	slides := make([]docir.Slide, 0, len(c.Slides))
 	for _, s := range c.Slides {
-		slots := make(map[string]any)
+		slots := make(map[string][]docir.Block)
 		if s.Slots.Body != "" {
-			slots["body"] = []map[string]any{{
-				"id":      s.ID + "_body",
-				"type":    "paragraph",
-				"inlines": []map[string]any{{"kind": "text", "text": s.Slots.Body}},
+			slots["body"] = []docir.Block{{
+				ID:      s.ID + "_body",
+				Type:    docir.BlockParagraph,
+				Inlines: []docir.Inline{{Kind: docir.InlineText, Text: s.Slots.Body}},
 			}}
 		}
 		if len(s.Slots.Bullets) > 0 {
-			items := make([]map[string]any, 0, len(s.Slots.Bullets))
+			items := make([]docir.Block, 0, len(s.Slots.Bullets))
 			for i, b := range s.Slots.Bullets {
-				items = append(items, map[string]any{
-					"id":      fmt.Sprintf("%s_li_%d", s.ID, i+1),
-					"type":    "list_item",
-					"inlines": []map[string]any{{"kind": "text", "text": b}},
+				items = append(items, docir.Block{
+					ID:      fmt.Sprintf("%s_li_%d", s.ID, i+1),
+					Type:    docir.BlockListItem,
+					Inlines: []docir.Inline{{Kind: docir.InlineText, Text: b}},
 				})
 			}
-			slots["bullets"] = []map[string]any{{
-				"id":       s.ID + "_list",
-				"type":     "list",
-				"children": items,
+			slots["bullets"] = []docir.Block{{
+				ID:       s.ID + "_list",
+				Type:     docir.BlockList,
+				Children: items,
 			}}
 		}
-		slideObj := map[string]any{
-			"id":          s.ID,
-			"layout_hint": string(s.Layout),
-			"title":       s.Title,
+		slideObj := docir.Slide{
+			ID:         s.ID,
+			LayoutHint: string(s.Layout),
+			Title:      s.Title,
+			Notes:      s.SpeakerNotes,
 		}
 		if len(slots) > 0 {
-			slideObj["slots"] = slots
-		}
-		if s.SpeakerNotes != "" {
-			slideObj["notes"] = s.SpeakerNotes
+			slideObj.Slots = slots
 		}
 		slides = append(slides, slideObj)
 	}
-	return map[string]any{
-		"schema":   DocIRSchemaV2,
-		"modality": DocIRModalityDeck,
-		"doc_meta": map[string]any{
-			"doc_id": c.ID,
-			"title":  c.Title,
+	return &docir.Envelope{
+		Schema:   docir.SchemaVersion,
+		Modality: docir.ModalityDeck,
+		DocMeta: docir.DocMeta{
+			DocID: c.ID,
+			Title: c.Title,
 		},
-		"deck": map[string]any{
-			"aspect_ratio": c.AspectRatio,
-			"theme":        c.Theme.Preset,
-			"slides":       slides,
+		Deck: &docir.DeckPayload{
+			AspectRatio: c.AspectRatio,
+			Theme:       c.Theme.Preset,
+			Slides:      slides,
 		},
 	}
+}
+
+// ToDocIREnvelope projects DeckPayload into a canonical fdb.docir/v2 Envelope
+// interoperable with github.com/fdbase/open-office-kit/go/docir.
+func (d *DeckPayload) ToDocIREnvelope() map[string]any {
+	env := d.ToCanonicalDocIR()
+	raw, err := json.Marshal(env)
+	if err != nil {
+		return map[string]any{
+			"schema":   DocIRSchemaV2,
+			"modality": DocIRModalityDeck,
+		}
+	}
+	var out map[string]any
+	_ = json.Unmarshal(raw, &out)
+	return out
 }
 
 // PatchCard applies a validated add, update, delete, or reorder operation to a copy of deck.

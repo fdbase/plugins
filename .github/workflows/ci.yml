@@ -15,6 +15,10 @@ permissions:
   contents: read
 
 jobs:
+  hygiene:
+    name: Org Reusable Hygiene
+    uses: fdbase/.github/.github/workflows/reusable-hygiene.yml@main
+
   verify:
     name: Go, Node, Python, Manifest, Signing & Packaging Gate
     runs-on: ubuntu-latest
@@ -146,6 +150,7 @@ jobs:
           import pathlib, re, yaml
           uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*['\"]?([^'\"#\s]+)['\"]?(?:\s+#.*)?$")
           sha_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}$")
+          org_reusable_re = re.compile(r"^fdbase/\.github/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml@(?:main|[0-9a-f]{40})$")
           for path in sorted(pathlib.Path(".github/workflows").glob("*.yml")):
               text = path.read_text(encoding="utf-8")
               data = yaml.safe_load(text)
@@ -157,7 +162,7 @@ jobs:
                       continue
                   m = uses_re.match(line)
                   if m and not m.group(1).startswith(("./", "docker://")):
-                      assert sha_re.match(m.group(1)), f"{path}:{lineno}: action not SHA-pinned: {m.group(1)}"
+                      assert sha_re.match(m.group(1)) or org_reusable_re.match(m.group(1)), f"{path}:{lineno}: action not SHA-pinned: {m.group(1)}"
               print(f"YAML+SHA OK: {path}")
           PY
           python3 scripts/validate_manifests.py
@@ -283,3 +288,24 @@ jobs:
           print(f"VERIFIED {len(pkgs)} signed Tier 2 .fdbpkg archives.")
           PY
           rm -rf dist-run1 dist-run2
+
+  ci-gate:
+    name: CI Gate
+    needs: [hygiene, verify]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Enforce all required CI jobs succeeded
+        env:
+          HYGIENE_RESULT: ${{ needs.hygiene.result }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+        run: |
+          set -euo pipefail
+          echo "hygiene=${HYGIENE_RESULT} verify=${VERIFY_RESULT}"
+          for r in "${HYGIENE_RESULT}" "${VERIFY_RESULT}"; do
+            if [[ "${r}" != "success" && "${r}" != "skipped" ]]; then
+              echo "ERROR: CI Gate failed (hygiene=${HYGIENE_RESULT}, verify=${VERIFY_RESULT})" >&2
+              exit 1
+            fi
+          done

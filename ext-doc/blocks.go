@@ -23,106 +23,87 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/fdbase/open-office-kit/go/docir"
 )
 
 const (
-	DocIRSchemaV2         = "fdb.docir/v2"
-	DocIRModalityDocument = "document"
+	DocIRSchemaV2         = docir.SchemaVersion
+	DocIRModalityDocument = string(docir.ModalityDocument)
 	RootBlockID           = "root"
 	MaxDocPayloadBytes    = 4 * 1024 * 1024
 	MaxBlockNestingDepth  = 16
 	MaxBlocksPerDocument  = 10000
-	maxFdbURILength       = 2048
 )
 
-// BlockType enumerates canonical fdb.docir/v2 document block types.
-type BlockType string
+// Canonical fdb.docir/v2 document types aliased directly from github.com/fdbase/open-office-kit/go/docir.
+type (
+	BlockType       = docir.BlockType
+	InlineKind      = docir.InlineKind
+	MarkType        = docir.MarkType
+	Mark            = docir.Mark
+	Inline          = docir.Inline
+	TableRow        = docir.TableRow
+	TableCell       = docir.TableCell
+	BlockAnchor     = docir.BlockAnchor
+	DocMeta         = docir.DocMeta
+	OriginMeta      = docir.OriginMeta
+	DocumentPayload = docir.DocumentPayload
+	DocIRBlock      = docir.Block
+	AnchorKind      = docir.AnchorKind
+	FdbURI          = docir.FdbURI
+)
 
 const (
-	BlockHeading        BlockType = "heading"
-	BlockParagraph      BlockType = "paragraph"
-	BlockBlockquote     BlockType = "blockquote"
-	BlockList           BlockType = "list"
-	BlockListItem       BlockType = "list_item"
-	BlockDivider        BlockType = "divider"
-	BlockCallout        BlockType = "callout"
-	BlockToggle         BlockType = "toggle"
-	BlockColumns        BlockType = "columns"
-	BlockColumn         BlockType = "column"
-	BlockCode           BlockType = "code"
-	BlockMathBlock      BlockType = "math_block"
-	BlockDiagram        BlockType = "diagram"
-	BlockImage          BlockType = "image"
-	BlockFileAttachment BlockType = "file_attachment"
-	BlockTable          BlockType = "table"
-	BlockResourceEmbed  BlockType = "resource_embed"
-	BlockOpaqueFragment BlockType = "opaque_fragment"
+	BlockHeading        = docir.BlockHeading
+	BlockParagraph      = docir.BlockParagraph
+	BlockBlockquote     = docir.BlockBlockquote
+	BlockList           = docir.BlockList
+	BlockListItem       = docir.BlockListItem
+	BlockDivider        = docir.BlockDivider
+	BlockCallout        = docir.BlockCallout
+	BlockToggle         = docir.BlockToggle
+	BlockColumns        = docir.BlockColumns
+	BlockColumn         = docir.BlockColumn
+	BlockCode           = docir.BlockCode
+	BlockMathBlock      = docir.BlockMathBlock
+	BlockDiagram        = docir.BlockDiagram
+	BlockImage          = docir.BlockImage
+	BlockFileAttachment = docir.BlockFileAttachment
+	BlockTable          = docir.BlockTable
+	BlockResourceEmbed  = docir.BlockResourceEmbed
+	BlockOpaqueFragment = docir.BlockOpaqueFragment
 )
-
-// InlineKind enumerates canonical fdb.docir/v2 inline span kinds.
-type InlineKind string
 
 const (
-	InlineText        InlineKind = "text"
-	InlineMath        InlineKind = "inline_math"
-	InlineMention     InlineKind = "mention"
-	InlineFootnoteRef InlineKind = "footnote_ref"
+	InlineText        = docir.InlineText
+	InlineMath        = docir.InlineMath
+	InlineMention     = docir.InlineMention
+	InlineFootnoteRef = docir.InlineFootnoteRef
 )
-
-// MarkType enumerates canonical fdb.docir/v2 inline formatting marks.
-type MarkType string
 
 const (
-	MarkBold       MarkType = "bold"
-	MarkItalic     MarkType = "italic"
-	MarkUnderline  MarkType = "underline"
-	MarkStrike     MarkType = "strike"
-	MarkCode       MarkType = "code"
-	MarkLink       MarkType = "link"
-	MarkColor      MarkType = "color"
-	MarkBgColor    MarkType = "bg_color"
-	MarkSup        MarkType = "sup"
-	MarkSub        MarkType = "sub"
-	MarkCommentRef MarkType = "comment_ref"
+	MarkBold       = docir.MarkBold
+	MarkItalic     = docir.MarkItalic
+	MarkUnderline  = docir.MarkUnderline
+	MarkStrike     = docir.MarkStrike
+	MarkCode       = docir.MarkCode
+	MarkLink       = docir.MarkLink
+	MarkColor      = docir.MarkColor
+	MarkBgColor    = docir.MarkBgColor
+	MarkSup        = docir.MarkSup
+	MarkSub        = docir.MarkSub
+	MarkCommentRef = docir.MarkCommentRef
 )
 
-// Mark annotates an Inline run.
-type Mark struct {
-	Type      MarkType `json:"type"`
-	Href      string   `json:"href,omitempty"`
-	Token     string   `json:"token,omitempty"`
-	CommentID string   `json:"comment_id,omitempty"`
-}
-
-// Inline is a single leaf inline span inside a text-bearing block.
-type Inline struct {
-	Kind   InlineKind `json:"kind"`
-	Text   string     `json:"text,omitempty"`
-	Marks  []Mark     `json:"marks,omitempty"`
-	URI    string     `json:"uri,omitempty"`
-	Target string     `json:"target,omitempty"`
-}
-
-// TableRow represents one row inside a table block.
-type TableRow struct {
-	Cells []TableCell `json:"cells"`
-}
-
-// TableCell represents one cell inside a table row.
-type TableCell struct {
-	Colspan  int          `json:"colspan,omitempty"`
-	Rowspan  int          `json:"rowspan,omitempty"`
-	Align    string       `json:"align,omitempty"`
-	Inlines  []Inline     `json:"inlines,omitempty"`
-	Children []DocIRBlock `json:"children,omitempty"`
-}
-
-// BlockAnchor records optional source page/coordinate provenance.
-type BlockAnchor struct {
-	Page          int       `json:"page,omitempty"`
-	SourceBlockID string    `json:"source_block_id,omitempty"`
-	BBox          []float64 `json:"bbox,omitempty"`
-}
+const (
+	AnchorNone   = docir.AnchorNone
+	AnchorBlock  = docir.AnchorBlock
+	AnchorSheet  = docir.AnchorSheet
+	AnchorCard   = docir.AnchorCard
+	AnchorFrame  = docir.AnchorFrame
+	AnchorCustom = docir.AnchorCustom
+)
 
 // DocBlock is a flat Block Map entry with ParentID, Base62 Fractional SortKey, and block-level Version.
 type DocBlock struct {
@@ -163,68 +144,7 @@ type DocIREnvelope struct {
 	Passthrough map[string]any   `json:"passthrough,omitempty"`
 }
 
-// DocMeta matches fdb.docir/v2 DocMeta.
-type DocMeta struct {
-	DocID    string      `json:"doc_id,omitempty"`
-	Title    string      `json:"title"`
-	Language string      `json:"language,omitempty"`
-	Origin   *OriginMeta `json:"origin,omitempty"`
-}
 
-// OriginMeta records source provenance in fdb.docir/v2.
-type OriginMeta struct {
-	RelPath      string `json:"rel_path,omitempty"`
-	MimeType     string `json:"mime_type,omitempty"`
-	SHA256       string `json:"sha256,omitempty"`
-	SourceSystem string `json:"source_system,omitempty"`
-	Tier         string `json:"tier,omitempty"`
-	Engine       string `json:"engine,omitempty"`
-}
-
-// DocumentPayload holds the hierarchical block tree in fdb.docir/v2.
-type DocumentPayload struct {
-	Blocks []DocIRBlock `json:"blocks"`
-}
-
-// DocIRBlock is the hierarchical block tree node in fdb.docir/v2.
-type DocIRBlock struct {
-	ID          string         `json:"id,omitempty"`
-	ParentID    string         `json:"parent_id,omitempty"`
-	SortKey     string         `json:"sort_key,omitempty"`
-	Type        BlockType      `json:"type"`
-	Props       map[string]any `json:"props,omitempty"`
-	Inlines     []Inline       `json:"inlines,omitempty"`
-	Children    []DocIRBlock   `json:"children,omitempty"`
-	Rows        []TableRow     `json:"rows,omitempty"`
-	Anchor      *BlockAnchor   `json:"anchor,omitempty"`
-	Passthrough map[string]any `json:"passthrough,omitempty"`
-}
-
-// AnchorKind classifies the structured fragment of an fdb:// URI.
-type AnchorKind string
-
-const (
-	AnchorNone   AnchorKind = ""
-	AnchorBlock  AnchorKind = "block"
-	AnchorSheet  AnchorKind = "sheet"
-	AnchorCard   AnchorKind = "card"
-	AnchorFrame  AnchorKind = "frame"
-	AnchorCustom AnchorKind = "custom"
-)
-
-// FdbURI is a parsed canonical fdb:// URI.
-type FdbURI struct {
-	Raw          string     `json:"raw"`
-	Space        string     `json:"space"`
-	Provider     string     `json:"provider"`
-	Kind         string     `json:"kind"`
-	ResourceID   string     `json:"resource_id"`
-	AnchorRaw    string     `json:"anchor_raw,omitempty"`
-	AnchorKind   AnchorKind `json:"anchor_kind,omitempty"`
-	AnchorTarget string     `json:"anchor_target,omitempty"`
-	SheetName    string     `json:"sheet_name,omitempty"`
-	SheetRange   string     `json:"sheet_range,omitempty"`
-}
 
 // OutlineItem describes a heading entry in the document Table of Contents.
 type OutlineItem struct {
@@ -264,14 +184,8 @@ var (
 	attrPairRe               = regexp.MustCompile(`([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]*)"`)
 	orderedItemRe            = regexp.MustCompile(`^\d+\.\s+(.*)$`)
 	tableSepCellRe           = regexp.MustCompile(`^:?-+:?$`)
-	fdbURIEncodedForbiddenRe = regexp.MustCompile(`(?i)%(?:2e|2f|5c|00|0a|0d)`)
-	fdbURIDisallowedCharRe   = regexp.MustCompile(`[\\<>"';` + "`" + `?]`)
 	fdbSpaceSegRe            = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
-	fdbBuiltinProviderRe     = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
-	fdbExtProviderRe         = regexp.MustCompile(`^ext:(?:[a-z][a-z0-9-]{0,46}[a-z0-9]|[a-z])$`)
-	fdbKindSegRe             = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 	anchorIdentRe            = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
-	sheetRangeRe             = regexp.MustCompile(`^[A-Za-z]{1,3}[1-9][0-9]*(?::[A-Za-z]{1,3}[1-9][0-9]*)?$`)
 
 	validBlockTypes = map[BlockType]bool{
 		BlockHeading:        true,
@@ -293,472 +207,39 @@ var (
 		BlockResourceEmbed:  true,
 		BlockOpaqueFragment: true,
 	}
-	validInlineKinds = map[InlineKind]bool{
-		InlineText:        true,
-		InlineMath:        true,
-		InlineMention:     true,
-		InlineFootnoteRef: true,
-	}
-	validMarkTypes = map[MarkType]bool{
-		MarkBold:       true,
-		MarkItalic:     true,
-		MarkUnderline:  true,
-		MarkStrike:     true,
-		MarkCode:       true,
-		MarkLink:       true,
-		MarkColor:      true,
-		MarkBgColor:    true,
-		MarkSup:        true,
-		MarkSub:        true,
-		MarkCommentRef: true,
-	}
+
 )
 
-// --- Base62 Fractional Indexing (100% parity with open-office-kit/go/docir/fracidx.go) ---
-
-const fracDigits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-
-var fracMinIntSentinel = "A" + strings.Repeat("0", 26)
-
-func fracDigitIndex(b byte) int {
-	switch {
-	case b >= '0' && b <= '9':
-		return int(b - '0')
-	case b >= 'A' && b <= 'Z':
-		return 10 + int(b-'A')
-	case b >= 'a' && b <= 'z':
-		return 36 + int(b-'a')
-	default:
-		return -1
-	}
-}
-
-func fracIntLength(head byte) (int, error) {
-	if head >= 'a' && head <= 'z' {
-		return int(head-'a') + 2, nil
-	}
-	if head >= 'A' && head <= 'Z' {
-		return int('Z'-head) + 2, nil
-	}
-	return 0, fmt.Errorf("fracidx: invalid integer prefix %q", head)
-}
+// --- Base62 Fractional Indexing & Safe fdb:// URI (delegated to github.com/fdbase/open-office-kit/go/docir) ---
 
 // ValidateFracKey validates a canonical Base62 fractional indexing key.
 func ValidateFracKey(key string) error {
-	if len(key) < 2 {
-		return fmt.Errorf("fracidx: key %q is too short", key)
-	}
-	intLen, err := fracIntLength(key[0])
-	if err != nil {
-		return err
-	}
-	if len(key) < intLen {
-		return fmt.Errorf("fracidx: key %q shorter than integer prefix length %d", key, intLen)
-	}
-	for i := 1; i < len(key); i++ {
-		if fracDigitIndex(key[i]) < 0 {
-			return fmt.Errorf("fracidx: invalid Base62 digit %q at index %d", key[i], i)
-		}
-	}
-	if key == fracMinIntSentinel {
-		return errors.New("fracidx: minimum sentinel key is reserved")
-	}
-	frac := key[intLen:]
-	if len(frac) > 0 && frac[len(frac)-1] == '0' {
-		return fmt.Errorf("fracidx: key %q has non-canonical trailing '0'", key)
-	}
-	return nil
-}
-
-func splitFracKey(key string) (intPart, fracPart string, err error) {
-	if err := ValidateFracKey(key); err != nil {
-		return "", "", err
-	}
-	intLen, err := fracIntLength(key[0])
-	if err != nil {
-		return "", "", err
-	}
-	return key[:intLen], key[intLen:], nil
-}
-
-func incrementFracInt(intPart string) (string, bool) {
-	head := intPart[0]
-	digits := []byte(intPart[1:])
-	carry := true
-	for i := len(digits) - 1; i >= 0 && carry; i-- {
-		idx := fracDigitIndex(digits[i]) + 1
-		if idx == len(fracDigits) {
-			digits[i] = '0'
-		} else {
-			digits[i] = fracDigits[idx]
-			carry = false
-		}
-	}
-	if !carry {
-		return string(head) + string(digits), true
-	}
-	if head == 'Z' {
-		return "a0", true
-	}
-	if head == 'z' {
-		return "", false
-	}
-	nextHead := head + 1
-	if nextHead > 'Z' {
-		return string(nextHead) + strings.Repeat("0", len(digits)+1), true
-	}
-	return string(nextHead) + strings.Repeat("0", len(digits)-1), true
-}
-
-func decrementFracInt(intPart string) (string, bool) {
-	head := intPart[0]
-	digits := []byte(intPart[1:])
-	borrow := true
-	for i := len(digits) - 1; i >= 0 && borrow; i-- {
-		idx := fracDigitIndex(digits[i]) - 1
-		if idx < 0 {
-			digits[i] = 'z'
-		} else {
-			digits[i] = fracDigits[idx]
-			borrow = false
-		}
-	}
-	if !borrow {
-		res := string(head) + string(digits)
-		if res == fracMinIntSentinel {
-			return "", false
-		}
-		return res, true
-	}
-	if head == 'a' {
-		return "Zz", true
-	}
-	if head == 'A' {
-		return "", false
-	}
-	prevHead := head - 1
-	if prevHead < 'a' {
-		return string(prevHead) + strings.Repeat("z", len(digits)+1), true
-	}
-	return string(prevHead) + strings.Repeat("z", len(digits)-1), true
-}
-
-func fracMidpoint(a, b string) string {
-	var prefix strings.Builder
-	i := 0
-	for {
-		dA := 0
-		if i < len(a) {
-			dA = fracDigitIndex(a[i])
-		}
-		dB := len(fracDigits)
-		if b != "" && i < len(b) {
-			dB = fracDigitIndex(b[i])
-		}
-		if dA == dB {
-			prefix.WriteByte(fracDigits[dA])
-			i++
-			continue
-		}
-		if dB-dA > 1 {
-			mid := (dA + dB) / 2
-			prefix.WriteByte(fracDigits[mid])
-			return prefix.String()
-		}
-		prefix.WriteByte(fracDigits[dA])
-		var tailA string
-		if i+1 < len(a) {
-			tailA = a[i+1:]
-		}
-		prefix.WriteString(fracMidpoint(tailA, ""))
-		return prefix.String()
-	}
+	return docir.ValidateFracKey(key)
 }
 
 // GenerateKeyBetween returns a canonical Base62 fractional key strictly between a and b.
 func GenerateKeyBetween(a, b string) (string, error) {
-	var ia, fa, ib, fb string
-	var err error
-	if a != "" {
-		ia, fa, err = splitFracKey(a)
-		if err != nil {
-			return "", err
-		}
-	}
-	if b != "" {
-		ib, fb, err = splitFracKey(b)
-		if err != nil {
-			return "", err
-		}
-	}
-	if a != "" && b != "" && a >= b {
-		return "", fmt.Errorf("fracidx: lower bound %q must be strictly less than upper bound %q", a, b)
-	}
-	if a == "" && b == "" {
-		return "a0", nil
-	}
-	if a == "" {
-		if ib == fracMinIntSentinel {
-			return ib + fracMidpoint("", fb), nil
-		}
-		if fb != "" {
-			return ib, nil
-		}
-		if prev, ok := decrementFracInt(ib); ok {
-			return prev, nil
-		}
-		return fracMinIntSentinel + fracMidpoint("", fb), nil
-	}
-	if b == "" {
-		if next, ok := incrementFracInt(ia); ok {
-			return next, nil
-		}
-		return ia + fracMidpoint(fa, ""), nil
-	}
-	if ia == ib {
-		return ia + fracMidpoint(fa, fb), nil
-	}
-	if next, ok := incrementFracInt(ia); ok && next < ib {
-		return next, nil
-	}
-	return ia + fracMidpoint(fa, ""), nil
+	return docir.GenerateKeyBetween(a, b)
 }
 
 // GenerateNKeysBetween returns n strictly increasing Base62 fractional keys between a and b.
 func GenerateNKeysBetween(a, b string, n int) ([]string, error) {
-	if n < 0 {
-		return nil, fmt.Errorf("fracidx: n must be non-negative (got %d)", n)
-	}
-	if n == 0 {
-		return []string{}, nil
-	}
-	if n == 1 {
-		k, err := GenerateKeyBetween(a, b)
-		if err != nil {
-			return nil, err
-		}
-		return []string{k}, nil
-	}
-	if b == "" {
-		out := make([]string, 0, n)
-		cur := a
-		for i := 0; i < n; i++ {
-			k, err := GenerateKeyBetween(cur, "")
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, k)
-			cur = k
-		}
-		return out, nil
-	}
-	if a == "" {
-		out := make([]string, n)
-		cur := b
-		for i := n - 1; i >= 0; i-- {
-			k, err := GenerateKeyBetween("", cur)
-			if err != nil {
-				return nil, err
-			}
-			out[i] = k
-			cur = k
-		}
-		return out, nil
-	}
-	midIdx := n / 2
-	mid, err := GenerateKeyBetween(a, b)
-	if err != nil {
-		return nil, err
-	}
-	left, err := GenerateNKeysBetween(a, mid, midIdx)
-	if err != nil {
-		return nil, err
-	}
-	right, err := GenerateNKeysBetween(mid, b, n-midIdx-1)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]string, 0, n)
-	out = append(out, left...)
-	out = append(out, mid)
-	out = append(out, right...)
-	return out, nil
-}
-
-// --- Safe fdb:// URI & BlockAnchorURI ---
-
-func hasControlOrSpaceChar(s string) bool {
-	for _, r := range s {
-		if r <= 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
-			return true
-		}
-	}
-	return false
+	return docir.GenerateNKeysBetween(a, b, n)
 }
 
 // ValidateRelPath rejects absolute paths, backslashes, control chars, encoded traversal, and "."/"..".
 func ValidateRelPath(relPath string) error {
-	if relPath == "" {
-		return errors.New("rel_path: must not be empty")
-	}
-	if len(relPath) > maxFdbURILength {
-		return errors.New("rel_path: exceeds max length")
-	}
-	if strings.HasPrefix(relPath, "/") || strings.HasSuffix(relPath, "/") {
-		return fmt.Errorf("rel_path: must be a normalized relative path (got %q)", relPath)
-	}
-	if strings.Contains(relPath, "\\") {
-		return fmt.Errorf("rel_path: backslash is forbidden (got %q)", relPath)
-	}
-	if fdbURIEncodedForbiddenRe.MatchString(relPath) {
-		return fmt.Errorf("rel_path: encoded traversal or control sequence forbidden (got %q)", relPath)
-	}
-	for _, r := range relPath {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
-			return fmt.Errorf("rel_path: control character forbidden (got %q)", relPath)
-		}
-	}
-	for _, seg := range strings.Split(relPath, "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return fmt.Errorf("rel_path: invalid path segment %q in %q", seg, relPath)
-		}
-	}
-	return nil
+	return docir.ValidateRelPath(relPath)
 }
 
 // ParseFdbURI strictly validates and parses an fdb:// URI and structured anchor.
 func ParseFdbURI(raw string) (*FdbURI, error) {
-	if raw == "" || len(raw) > maxFdbURILength {
-		return nil, errors.New("uri: empty or exceeds max length")
-	}
-	if hasControlOrSpaceChar(raw) {
-		return nil, fmt.Errorf("uri: contains control or whitespace character: %q", raw)
-	}
-	if fdbURIDisallowedCharRe.MatchString(raw) {
-		return nil, fmt.Errorf("uri: contains disallowed character: %q", raw)
-	}
-	if fdbURIEncodedForbiddenRe.MatchString(raw) {
-		return nil, fmt.Errorf("uri: contains forbidden percent-encoded sequence: %q", raw)
-	}
-	if !strings.HasPrefix(raw, "fdb://") {
-		return nil, fmt.Errorf("uri: must start with fdb:// (got %q)", raw)
-	}
-
-	rest := raw[len("fdb://"):]
-	var anchorRaw string
-	if hashIdx := strings.IndexByte(rest, '#'); hashIdx >= 0 {
-		anchorRaw = rest[hashIdx+1:]
-		rest = rest[:hashIdx]
-		if anchorRaw == "" || strings.ContainsRune(anchorRaw, '#') {
-			return nil, fmt.Errorf("uri: malformed fragment anchor in %q", raw)
-		}
-	}
-
-	parts := strings.Split(rest, "/")
-	if len(parts) < 4 {
-		return nil, fmt.Errorf("uri: expected fdb://<space>/<provider>/<kind>/<resource-id> (got %q)", raw)
-	}
-	space, provider, kind := parts[0], parts[1], parts[2]
-	resParts := parts[3:]
-
-	if !fdbSpaceSegRe.MatchString(space) {
-		return nil, fmt.Errorf("uri: invalid space segment %q", space)
-	}
-	if strings.Contains(provider, "--") || (!fdbBuiltinProviderRe.MatchString(provider) && !fdbExtProviderRe.MatchString(provider)) {
-		return nil, fmt.Errorf("uri: invalid provider segment %q", provider)
-	}
-	if !fdbKindSegRe.MatchString(kind) {
-		return nil, fmt.Errorf("uri: invalid kind segment %q", kind)
-	}
-
-	resourceID := strings.Join(resParts, "/")
-	if resourceID == "" || strings.HasPrefix(resourceID, "/") || strings.HasSuffix(resourceID, "/") {
-		return nil, fmt.Errorf("uri: invalid resource_id %q", resourceID)
-	}
-	for _, seg := range resParts {
-		if seg == "" || seg == "." || seg == ".." {
-			return nil, fmt.Errorf("uri: path traversal or empty segment %q in %q", seg, raw)
-		}
-		if strings.ContainsRune(seg, ':') {
-			for _, sub := range strings.Split(seg, ":") {
-				if sub == "." || sub == ".." {
-					return nil, fmt.Errorf("uri: colon-delimited traversal in segment %q", seg)
-				}
-			}
-		}
-	}
-
-	parsed := &FdbURI{
-		Raw:        raw,
-		Space:      space,
-		Provider:   provider,
-		Kind:       kind,
-		ResourceID: resourceID,
-		AnchorRaw:  anchorRaw,
-	}
-	if anchorRaw != "" {
-		if err := parseFdbAnchor(parsed, anchorRaw); err != nil {
-			return nil, err
-		}
-	}
-	return parsed, nil
+	return docir.ParseFdbURI(raw)
 }
 
 // ValidateFdbURI returns an error if raw is not a valid canonical fdb:// URI.
 func ValidateFdbURI(raw string) error {
-	_, err := ParseFdbURI(raw)
-	return err
-}
-
-func parseFdbAnchor(out *FdbURI, anchor string) error {
-	switch {
-	case strings.HasPrefix(anchor, "block:"):
-		id := anchor[len("block:"):]
-		if !anchorIdentRe.MatchString(id) {
-			return fmt.Errorf("uri: invalid block anchor %q", anchor)
-		}
-		out.AnchorKind = AnchorBlock
-		out.AnchorTarget = id
-	case strings.HasPrefix(anchor, "card:"):
-		id := anchor[len("card:"):]
-		if !anchorIdentRe.MatchString(id) {
-			return fmt.Errorf("uri: invalid card anchor %q", anchor)
-		}
-		out.AnchorKind = AnchorCard
-		out.AnchorTarget = id
-	case strings.HasPrefix(anchor, "frame:"):
-		id := anchor[len("frame:"):]
-		if !anchorIdentRe.MatchString(id) {
-			return fmt.Errorf("uri: invalid frame anchor %q", anchor)
-		}
-		out.AnchorKind = AnchorFrame
-		out.AnchorTarget = id
-	case strings.HasPrefix(anchor, "sheet:"):
-		body := anchor[len("sheet:"):]
-		if body == "" {
-			return fmt.Errorf("uri: empty sheet anchor %q", anchor)
-		}
-		sheetName := body
-		sheetRange := ""
-		if bang := strings.IndexByte(body, '!'); bang >= 0 {
-			sheetName = body[:bang]
-			sheetRange = body[bang+1:]
-			if sheetRange == "" || !sheetRangeRe.MatchString(sheetRange) {
-				return fmt.Errorf("uri: invalid sheet range %q in anchor %q", sheetRange, anchor)
-			}
-		}
-		if sheetName == "" || strings.Contains(sheetName, "..") {
-			return fmt.Errorf("uri: invalid sheet name %q in anchor %q", sheetName, anchor)
-		}
-		out.AnchorKind = AnchorSheet
-		out.AnchorTarget = body
-		out.SheetName = sheetName
-		out.SheetRange = sheetRange
-	default:
-		out.AnchorKind = AnchorCustom
-		out.AnchorTarget = anchor
-	}
-	return nil
+	return docir.ValidateFdbURI(raw)
 }
 
 // BlockAnchorURI builds and strictly validates a canonical mod-collab block URI:
@@ -1125,7 +606,7 @@ func flattenTreeIntoDoc(doc *DocDocument, parentID string, nodes []DocIRBlock, s
 	return nil
 }
 
-// ValidateDocIREnvelope validates a document fdb.docir/v2 Envelope strictly.
+// ValidateDocIREnvelope validates a document fdb.docir/v2 Envelope strictly via open-office-kit/go/docir.
 func ValidateDocIREnvelope(env *DocIREnvelope) error {
 	if env == nil {
 		return errors.New("envelope: must not be nil")
@@ -1136,137 +617,13 @@ func ValidateDocIREnvelope(env *DocIREnvelope) error {
 	if env.Modality != DocIRModalityDocument {
 		return fmt.Errorf("modality: expected %q, got %q", DocIRModalityDocument, env.Modality)
 	}
-	if env.DocMeta.Origin != nil && env.DocMeta.Origin.RelPath != "" {
-		if err := ValidateRelPath(env.DocMeta.Origin.RelPath); err != nil {
-			return fmt.Errorf("doc_meta.origin.%w", err)
-		}
-	}
-	if env.Body == nil {
-		return errors.New("body: document modality requires body payload")
-	}
-	seen := make(map[string]bool)
-	return validateIRBlocks(env.Body.Blocks, seen, 0)
-}
-
-func validateIRBlocks(blocks []DocIRBlock, seen map[string]bool, depth int) error {
-	if depth > MaxBlockNestingDepth {
-		return fmt.Errorf("blocks: maximum nesting depth (%d) exceeded", MaxBlockNestingDepth)
-	}
-	for i, blk := range blocks {
-		if !validBlockTypes[blk.Type] {
-			return fmt.Errorf("blocks[%d]: unsupported block type %q", i, blk.Type)
-		}
-		if blk.ID != "" {
-			if seen[blk.ID] {
-				return fmt.Errorf("blocks[%d]: duplicate block id %q", i, blk.ID)
-			}
-			seen[blk.ID] = true
-		}
-		if blk.SortKey != "" {
-			if err := ValidateFracKey(blk.SortKey); err != nil {
-				return fmt.Errorf("blocks[%d].sort_key: %w", i, err)
-			}
-		}
-		if err := validateInlines(blk.Inlines); err != nil {
-			return fmt.Errorf("blocks[%d](%s): %w", i, blk.Type, err)
-		}
-
-		switch blk.Type {
-		case BlockHeading:
-			lvl, ok := propInt(blk.Props, "level")
-			if !ok || lvl < 1 || lvl > 6 {
-				return fmt.Errorf("blocks[%d]: heading requires props.level in 1..6", i)
-			}
-		case BlockColumns:
-			if len(blk.Children) == 0 {
-				return fmt.Errorf("blocks[%d]: columns block requires at least one column child", i)
-			}
-			for j, ch := range blk.Children {
-				if ch.Type != BlockColumn {
-					return fmt.Errorf("blocks[%d].children[%d]: columns child must be type \"column\" (got %q)", i, j, ch.Type)
-				}
-			}
-			if rawRatios, exists := blk.Props["ratios"]; exists {
-				ratios, ok := toFloatSlice(rawRatios)
-				if !ok || len(ratios) != len(blk.Children) {
-					return fmt.Errorf("blocks[%d]: columns props.ratios length must match children count (%d)", i, len(blk.Children))
-				}
-				sum := 0.0
-				for _, r := range ratios {
-					if r <= 0 || math.IsNaN(r) || math.IsInf(r, 0) {
-						return fmt.Errorf("blocks[%d]: columns ratios must be positive finite numbers", i)
-					}
-					sum += r
-				}
-				if sum <= 0 {
-					return fmt.Errorf("blocks[%d]: columns ratios sum must be > 0", i)
-				}
-			}
-		case BlockTable:
-			if len(blk.Rows) == 0 {
-				return fmt.Errorf("blocks[%d]: table requires at least one row", i)
-			}
-			for rIdx, row := range blk.Rows {
-				if len(row.Cells) == 0 {
-					return fmt.Errorf("blocks[%d].rows[%d]: table row requires at least one cell", i, rIdx)
-				}
-				for cIdx, cell := range row.Cells {
-					if cell.Colspan < 0 || cell.Rowspan < 0 {
-						return fmt.Errorf("blocks[%d].rows[%d].cells[%d]: colspan/rowspan must be non-negative", i, rIdx, cIdx)
-					}
-					if err := validateInlines(cell.Inlines); err != nil {
-						return fmt.Errorf("blocks[%d].rows[%d].cells[%d]: %w", i, rIdx, cIdx, err)
-					}
-					if len(cell.Children) > 0 {
-						if err := validateIRBlocks(cell.Children, seen, depth+1); err != nil {
-							return err
-						}
-					}
-				}
-			}
-		case BlockResourceEmbed:
-			uri, _ := blk.Props["uri"].(string)
-			if err := ValidateFdbURI(uri); err != nil {
-				return fmt.Errorf("blocks[%d]: resource_embed invalid props.uri: %w", i, err)
-			}
-		}
-
-		if len(blk.Children) > 0 {
-			if err := validateIRBlocks(blk.Children, seen, depth+1); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func validateInlines(inlines []Inline) error {
-	for i, in := range inlines {
-		if !validInlineKinds[in.Kind] {
-			return fmt.Errorf("inlines[%d]: unsupported inline kind %q", i, in.Kind)
-		}
-		if in.URI != "" && strings.HasPrefix(in.URI, "fdb://") {
-			if err := ValidateFdbURI(in.URI); err != nil {
-				return fmt.Errorf("inlines[%d].uri: %w", i, err)
-			}
-		}
-		for mIdx, mk := range in.Marks {
-			if !validMarkTypes[mk.Type] {
-				return fmt.Errorf("inlines[%d].marks[%d]: unsupported mark type %q", i, mIdx, mk.Type)
-			}
-			if mk.Type == MarkLink {
-				if mk.Href == "" {
-					return fmt.Errorf("inlines[%d].marks[%d]: link mark requires href", i, mIdx)
-				}
-				if strings.HasPrefix(mk.Href, "fdb://") {
-					if err := ValidateFdbURI(mk.Href); err != nil {
-						return fmt.Errorf("inlines[%d].marks[%d].href: %w", i, mIdx, err)
-					}
-				}
-			}
-		}
-	}
-	return nil
+	return docir.ValidateEnvelope(&docir.Envelope{
+		Schema:      env.Schema,
+		Modality:    docir.Modality(env.Modality),
+		DocMeta:     env.DocMeta,
+		Body:        env.Body,
+		Passthrough: env.Passthrough,
+	})
 }
 
 // --- Bidirectional Lossless .fdbdoc.md Codec ---

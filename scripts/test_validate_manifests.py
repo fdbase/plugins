@@ -144,6 +144,58 @@ class ValidateManifestsHardeningTest(unittest.TestCase):
         release_yml = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         self.assertIn("find .prebuilt-oci -type f -name fdbase-plugin -exec chmod 0755 {} +", release_yml)
 
+    def test_06_reserved_event_subscriptions_are_permanently_forbidden(self) -> None:
+        forbidden = [
+            "approval.created",
+            "approval.decided",
+            "approval.escalated",
+            "core.host.shutdown",
+            "system.audit.log",
+        ]
+        for ev in forbidden:
+            with tempfile.TemporaryDirectory() as tmp:
+                m = _base_manifest("ext-reserved-ev")
+                m["events"] = {"subscribes": [ev, "conv.message.created"]}
+                root, mpath = _write_manifest(tmp, "ext-reserved-ev", m)
+                errs = vm.validate_manifest(mpath, repo_root=root)
+                self.assertTrue(
+                    any("forbidden host-reserved event" in e and ev in e for e in errs),
+                    f"expected reserved event {ev!r} to be rejected, got: {errs}",
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            m = _base_manifest("ext-valid-ev")
+            m["events"] = {
+                "subscribes": [
+                    "conv.message.created",
+                    "vfs.file.deleted",
+                    "ext.ext-mail-archive.approval_command.detected",
+                ]
+            }
+            root, mpath = _write_manifest(tmp, "ext-valid-ev", m)
+            errs = vm.validate_manifest(mpath, repo_root=root)
+            self.assertEqual(errs, [], f"expected valid event subscriptions to pass, got: {errs}")
+
+    def test_07_plugin_subdirectory_must_contain_apache2_license(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            pdir = root / "ext-no-license"
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / "README.md").write_text("# Sample\n", encoding="utf-8")
+            (pdir / "README.zh-CN.md").write_text("# 示例\n", encoding="utf-8")
+            (pdir / "icon.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"></svg>\n', encoding="utf-8")
+
+            errs_missing = vm.validate_extension_docs_and_icon(pdir, repo_root=root)
+            self.assertTrue(any("missing required LICENSE" in e for e in errs_missing), f"got: {errs_missing}")
+
+            (pdir / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            errs_wrong = vm.validate_extension_docs_and_icon(pdir, repo_root=root)
+            self.assertTrue(any("Apache License Version 2.0" in e for e in errs_wrong), f"got: {errs_wrong}")
+
+            (pdir / "LICENSE").write_text("Apache License\nVersion 2.0, January 2004\n", encoding="utf-8")
+            errs_ok = vm.validate_extension_docs_and_icon(pdir, repo_root=root)
+            self.assertEqual(errs_ok, [], f"expected valid LICENSE to pass, got: {errs_ok}")
+
 
 if __name__ == "__main__":
     unittest.main()

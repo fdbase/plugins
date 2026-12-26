@@ -100,8 +100,6 @@
   },
   "events": {
     "subscribes": [
-      "approval.created",
-      "approval.decided",
       "conv.message.created"
     ],
     "emits": [

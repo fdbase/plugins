@@ -8,15 +8,17 @@ import (
 	"io"
 	"math"
 	"sort"
-	"strconv"
 	"strings"
+
+	"github.com/fdbase/open-office-kit/go/converter"
+	"github.com/fdbase/open-office-kit/go/docir"
 )
 
 const (
 	// RouteWashAndLive recommends washing the document into FDBase living docs/tables/slides.
-	RouteWashAndLive = "wash_and_live"
+	RouteWashAndLive = converter.RouteWashAndLive
 	// RouteWOPIFallback recommends preserving the binary original and opening via ext-office-wopi.
-	RouteWOPIFallback = "wopi_fallback"
+	RouteWOPIFallback = converter.RouteWOPIFallback
 )
 
 // FidelityWarning describes a single structural or compatibility finding from the triage probe.
@@ -670,63 +672,26 @@ func relsHasExternalTemplate(data []byte) bool {
 	}
 }
 
-// countCellsInA1Range computes the number of cells covered by an A1 range like "A1:C3".
+// countCellsInA1Range computes the number of cells covered by an A1 range like "A1:C3" via open-office-kit/go/docir.
 func countCellsInA1Range(ref string) int {
-	parts := strings.Split(strings.TrimSpace(ref), ":")
-	if len(parts) == 1 {
-		if _, _, ok := parseA1CellRef(parts[0]); ok {
-			return 1
-		}
+	mr, err := docir.ParseA1Range(ref)
+	if err != nil {
 		return 0
 	}
-	if len(parts) != 2 {
-		return 0
-	}
-	c1, r1, ok1 := parseA1CellRef(parts[0])
-	c2, r2, ok2 := parseA1CellRef(parts[1])
-	if !ok1 || !ok2 {
-		return 0
-	}
-	if c2 < c1 {
-		c1, c2 = c2, c1
-	}
-	if r2 < r1 {
-		r1, r2 = r2, r1
-	}
-	area := (c2 - c1 + 1) * (r2 - r1 + 1)
+	area := (mr.C2 - mr.C1 + 1) * (mr.R2 - mr.R1 + 1)
 	if area < 0 {
 		return 0
 	}
 	return area
 }
 
-// parseA1CellRef parses "B12" or "$B$12" into 0-based (col, row, ok).
+// parseA1CellRef parses "B12" or "$B$12" into 0-based (col, row, ok) via open-office-kit/go/docir.
 func parseA1CellRef(ref string) (int, int, bool) {
-	s := strings.ReplaceAll(strings.TrimSpace(ref), "$", "")
-	if s == "" {
+	row, col, err := docir.ParseA1Cell(ref)
+	if err != nil {
 		return 0, 0, false
 	}
-	i := 0
-	col := 0
-	for i < len(s) {
-		ch := s[i]
-		if ch >= 'a' && ch <= 'z' {
-			ch -= 'a' - 'A'
-		}
-		if ch < 'A' || ch > 'Z' {
-			break
-		}
-		col = col*26 + int(ch-'A'+1)
-		i++
-	}
-	if i == 0 || i >= len(s) {
-		return 0, 0, false
-	}
-	row, err := strconv.Atoi(s[i:])
-	if err != nil || row <= 0 {
-		return 0, 0, false
-	}
-	return col - 1, row - 1, true
+	return col, row, true
 }
 
 func roundFloat4(v float64) float64 {

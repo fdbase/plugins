@@ -14,13 +14,15 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/fdbase/open-office-kit/go/docir"
 )
 
 const (
 	// DocIRSchemaV2 is the canonical FDBase Document IR v2 schema identifier.
-	DocIRSchemaV2 = "fdb.docir/v2"
+	DocIRSchemaV2 = docir.SchemaVersion
 	// DocIRModalityWorkbook is the canonical workbook modality identifier in fdb.docir/v2.
-	DocIRModalityWorkbook = "workbook"
+	DocIRModalityWorkbook = string(docir.ModalityWorkbook)
 	// UniverAppVersion marks compatibility with Univer Core (Apache-2.0) IWorkbookData.
 	UniverAppVersion = "0.6.0-fdbase"
 
@@ -633,123 +635,65 @@ func inferCellValueType(v any) int {
 	}
 }
 
-// --- Canonical A1 Coordinate & fdb:// Anchor Helpers ---
+// --- Canonical A1 Coordinate & fdb:// Anchor Helpers (delegated to open-office-kit/go/docir) ---
 
 // ColIndexToName converts 0-based column index (0 -> "A", 25 -> "Z", 26 -> "AA").
 func ColIndexToName(col int) string {
-	if col < 0 {
+	name, err := docir.FormatA1Col(col)
+	if err != nil {
 		return ""
 	}
-	n := col + 1
-	var buf [8]byte
-	pos := len(buf)
-	for n > 0 {
-		n--
-		pos--
-		buf[pos] = byte('A' + (n % 26))
-		n /= 26
-	}
-	return string(buf[pos:])
+	return name
 }
 
 // ColNameToIndex converts Excel column letters ("A" -> 0, "AA" -> 26).
 func ColNameToIndex(name string) (int, error) {
-	s := strings.ToUpper(strings.TrimSpace(name))
-	if s == "" || len(s) > 4 {
-		return -1, fmt.Errorf("invalid column name %q", name)
-	}
-	val := 0
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if ch < 'A' || ch > 'Z' {
-			return -1, fmt.Errorf("invalid column name %q", name)
-		}
-		val = val*26 + int(ch-'A'+1)
-	}
-	return val - 1, nil
+	return docir.ParseA1Col(name)
 }
 
 // FormatA1Ref formats 0-based (row, col) into A1 notation (e.g. (0, 0) -> "A1").
 func FormatA1Ref(row, col int) string {
-	if row < 0 || col < 0 {
+	ref, err := docir.FormatA1Cell(row, col)
+	if err != nil {
 		return ""
 	}
-	return fmt.Sprintf("%s%d", ColIndexToName(col), row+1)
+	return ref
 }
 
 // FormatA1Range formats 0-based inclusive bounds into "A1:C5" (or "A1" if single cell).
 func FormatA1Range(r1, c1, r2, c2 int) string {
-	start := FormatA1Ref(r1, c1)
-	end := FormatA1Ref(r2, c2)
-	if start == "" || end == "" {
+	ref, err := docir.FormatA1Range(docir.MergeRange{R1: r1, C1: c1, R2: r2, C2: c2})
+	if err != nil {
 		return ""
 	}
-	if r1 == r2 && c1 == c2 {
-		return start
-	}
-	return start + ":" + end
+	return ref
 }
 
 // ParseA1Ref parses an A1 cell coordinate (optionally with $ absolute markers) into 0-based (row, col).
 func ParseA1Ref(ref string) (row int, col int, err error) {
-	s := strings.ToUpper(strings.TrimSpace(ref))
-	s = strings.ReplaceAll(s, "$", "")
-	if s == "" {
-		return -1, -1, errors.New("empty cell reference")
-	}
-	i := 0
-	for i < len(s) && s[i] >= 'A' && s[i] <= 'Z' {
-		i++
-	}
-	if i == 0 || i == len(s) {
-		return -1, -1, fmt.Errorf("invalid A1 reference %q", ref)
-	}
-	colIdx, err := ColNameToIndex(s[:i])
+	r, c, err := docir.ParseA1Cell(ref)
 	if err != nil {
 		return -1, -1, err
 	}
-	rowNum, err := strconv.Atoi(s[i:])
-	if err != nil || rowNum <= 0 || rowNum > MaxSheetRows {
+	if r >= MaxSheetRows {
 		return -1, -1, fmt.Errorf("invalid A1 row in %q", ref)
 	}
-	if colIdx >= MaxSheetCols {
+	if c >= MaxSheetCols {
 		return -1, -1, fmt.Errorf("column out of range in %q", ref)
 	}
-	return rowNum - 1, colIdx, nil
+	return r, c, nil
 }
 
 // ParseA1Range parses "A1:D10" or single cell "B2" into normalized 0-based (r1, c1, r2, c2).
 func ParseA1Range(rng string) (r1, c1, r2, c2 int, err error) {
-	s := strings.TrimSpace(rng)
-	if s == "" {
-		return 0, 0, 0, 0, errors.New("empty A1 range")
-	}
-	parts := strings.Split(s, ":")
-	if len(parts) == 1 {
-		r, c, err := ParseA1Ref(parts[0])
-		if err != nil {
-			return 0, 0, 0, 0, err
-		}
-		return r, c, r, c, nil
-	}
-	if len(parts) != 2 {
-		return 0, 0, 0, 0, fmt.Errorf("invalid A1 range %q", rng)
-	}
-	sr, sc, err := ParseA1Ref(parts[0])
+	m, err := docir.ParseA1Range(rng)
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
-	er, ec, err := ParseA1Ref(parts[1])
-	if err != nil {
-		return 0, 0, 0, 0, err
+	if m.R2 >= MaxSheetRows || m.C2 >= MaxSheetCols {
+		return 0, 0, 0, 0, fmt.Errorf("range out of bounds in %q", rng)
 	}
-	if sr > er {
-		sr, er = er, sr
-	}
-	if sc > ec {
-		sc, ec = ec, sc
-	}
-	return sr, sc, er, ec, nil
+	return m.R1, m.C1, m.R2, m.C2, nil
 }
 
 // SheetAnchorURI constructs the canonical FDBase VFS sheet anchor URI:

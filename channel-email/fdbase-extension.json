@@ -226,8 +226,6 @@
   },
   "events": {
     "subscribes": [
-      "approval.created",
-      "approval.decided",
       "conv.message.created",
       "ext.ext-mail-archive.approval_command.detected"
     ],

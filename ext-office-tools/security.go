@@ -6,19 +6,18 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
+	"math"
 	"net/http"
 	"net/netip"
 	"net/url"
-	"path"
 	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/fdbase/open-office-kit/go/converter"
 	"github.com/fdbase/plugins/internal/netsecutil"
 )
 
@@ -89,6 +88,17 @@ func (l ZipLimits) normalized() ZipLimits {
 	return l
 }
 
+func (l ZipLimits) toConverter() converter.ZipLimits {
+	n := l.normalized()
+	return converter.ZipLimits{
+		MaxEntries:           n.MaxEntries,
+		MaxEntryUncompressed: n.MaxEntryBytes,
+		MaxTotalUncompressed: n.MaxTotalUncompressedBytes,
+		MaxCompressionRatio:  int64(math.Ceil(n.MaxCompressionRatio)),
+		MaxRawArchiveBytes:   n.MaxArchiveBytes,
+	}
+}
+
 // SafeZipArchive holds a fully validated, decompressed OOXML archive in memory.
 type SafeZipArchive struct {
 	Order   []string
@@ -96,95 +106,37 @@ type SafeZipArchive struct {
 	Methods map[string]uint16
 }
 
-// OpenSafeZip validates and unpacks an OOXML ZIP archive with strict Zip-Bomb and Zip-Slip checks.
+// OpenSafeZip validates and unpacks an OOXML ZIP archive with strict Zip-Bomb and Zip-Slip checks
+// delegated to github.com/fdbase/open-office-kit/go/converter.
 func OpenSafeZip(raw []byte, limits ZipLimits) (*SafeZipArchive, error) {
 	limits = limits.normalized()
 	if len(raw) == 0 {
 		return nil, errors.New("empty archive payload")
 	}
-	if int64(len(raw)) > limits.MaxArchiveBytes {
-		return nil, fmt.Errorf("%w: archive size %d exceeds max %d bytes", ErrZipBomb, len(raw), limits.MaxArchiveBytes)
-	}
-
-	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	cArch, err := converter.OpenSafeZip(raw, limits.toConverter())
 	if err != nil {
-		return nil, fmt.Errorf("invalid zip archive: %w", err)
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "invalid zip") || strings.Contains(msg, "not a valid zip") {
+			return nil, fmt.Errorf("invalid zip archive: %w", err)
+		}
+		return nil, fmt.Errorf("%w: %v", ErrZipBomb, err)
 	}
-	if len(zr.File) == 0 {
+	if len(cArch.Order) == 0 {
 		return nil, errors.New("zip archive contains no entries")
 	}
-	if len(zr.File) > limits.MaxEntries {
-		return nil, fmt.Errorf("%w: entry count %d exceeds max %d", ErrZipBomb, len(zr.File), limits.MaxEntries)
+
+	// Preserve original ZIP compression methods (Store vs Deflate) for lossless WriteArchive.
+	methods := make(map[string]uint16, len(cArch.Order))
+	if zr, zerr := zip.NewReader(bytes.NewReader(raw), int64(len(raw))); zerr == nil {
+		for _, f := range zr.File {
+			methods[f.Name] = f.Method
+		}
 	}
-
-	arch := &SafeZipArchive{
-		Order:   make([]string, 0, len(zr.File)),
-		Files:   make(map[string][]byte, len(zr.File)),
-		Methods: make(map[string]uint16, len(zr.File)),
-	}
-
-	var totalUncompressed int64
-	for _, f := range zr.File {
-		name, err := validateZipEntryName(f.Name)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrZipBomb, err)
-		}
-		if _, dup := arch.Files[name]; dup {
-			return nil, fmt.Errorf("%w: duplicate entry %q", ErrZipBomb, name)
-		}
-		if f.FileInfo().IsDir() {
-			continue
-		}
-		if f.UncompressedSize64 > uint64(limits.MaxEntryBytes) {
-			return nil, fmt.Errorf("%w: entry %q declared uncompressed size %d exceeds limit %d", ErrZipBomb, name, f.UncompressedSize64, limits.MaxEntryBytes)
-		}
-
-		remainingTotal := limits.MaxTotalUncompressedBytes - totalUncompressed
-		if remainingTotal < 0 {
-			return nil, fmt.Errorf("%w: total uncompressed size exceeds limit %d", ErrZipBomb, limits.MaxTotalUncompressedBytes)
-		}
-		readCap := limits.MaxEntryBytes
-		if remainingTotal < readCap {
-			readCap = remainingTotal
-		}
-
-		rc, err := f.Open()
-		if err != nil {
-			return nil, fmt.Errorf("open zip entry %q: %w", name, err)
-		}
-		data, readErr := io.ReadAll(io.LimitReader(rc, readCap+1))
-		closeErr := rc.Close()
-		if readErr != nil {
-			return nil, fmt.Errorf("read zip entry %q: %w", name, readErr)
-		}
-		if closeErr != nil {
-			return nil, fmt.Errorf("close zip entry %q: %w", name, closeErr)
-		}
-		if int64(len(data)) > limits.MaxEntryBytes {
-			return nil, fmt.Errorf("%w: entry %q exceeds single-entry limit %d bytes", ErrZipBomb, name, limits.MaxEntryBytes)
-		}
-		totalUncompressed += int64(len(data))
-		if totalUncompressed > limits.MaxTotalUncompressedBytes {
-			return nil, fmt.Errorf("%w: total uncompressed bytes %d exceeds limit %d", ErrZipBomb, totalUncompressed, limits.MaxTotalUncompressedBytes)
-		}
-
-		// Enforce compression ratio check on non-trivial entries to stop high-ratio deflate bombs.
-		if int64(len(data)) >= limits.MinRatioCheckBytes && f.Method != zip.Store {
-			if f.CompressedSize64 == 0 {
-				return nil, fmt.Errorf("%w: entry %q has zero compressed size with %d uncompressed bytes", ErrZipBomb, name, len(data))
-			}
-			ratio := float64(len(data)) / float64(f.CompressedSize64)
-			if ratio > limits.MaxCompressionRatio {
-				return nil, fmt.Errorf("%w: entry %q compression ratio %.1fx exceeds limit %.1fx", ErrZipBomb, name, ratio, limits.MaxCompressionRatio)
-			}
-		}
-
-		arch.Order = append(arch.Order, name)
-		arch.Files[name] = data
-		arch.Methods[name] = f.Method
-	}
-
-	return arch, nil
+	return &SafeZipArchive{
+		Order:   cArch.Order,
+		Files:   cArch.Files,
+		Methods: methods,
+	}, nil
 }
 
 // WriteArchive deterministically writes the archive back to a ZIP byte buffer.
@@ -219,30 +171,7 @@ func (a *SafeZipArchive) WriteArchive() ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func validateZipEntryName(raw string) (string, error) {
-	if raw == "" {
-		return "", errors.New("empty zip entry name")
-	}
-	if strings.ContainsRune(raw, 0) || strings.Contains(raw, "\\") {
-		return "", fmt.Errorf("unsafe zip entry name %q", raw)
-	}
-	if strings.HasPrefix(raw, "/") {
-		return "", fmt.Errorf("absolute zip entry path %q", raw)
-	}
-	for _, seg := range strings.Split(raw, "/") {
-		if seg == ".." {
-			return "", fmt.Errorf("path traversal in zip entry %q", raw)
-		}
-	}
-	clean := path.Clean(raw)
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
-		return "", fmt.Errorf("invalid cleaned zip entry %q", raw)
-	}
-	if strings.HasSuffix(raw, "/") {
-		return clean + "/", nil
-	}
-	return clean, nil
-}
+
 
 // EscapeXMLText escapes s for safe inclusion in XML 1.0 text nodes and strips illegal control characters.
 func EscapeXMLText(s string) string {
@@ -288,29 +217,13 @@ func isValidXML10Rune(r rune) bool {
 		(r >= 0x10000 && r <= 0x10FFFF)
 }
 
-// ValidateXMLWellFormed strictly parses XML bytes and rejects DTD/ENTITY declarations (XXE defense).
+// ValidateXMLWellFormed strictly parses XML bytes and rejects DTD/ENTITY declarations (XXE defense)
+// via github.com/fdbase/open-office-kit/go/converter.
 func ValidateXMLWellFormed(data []byte) error {
-	if len(bytes.TrimSpace(data)) == 0 {
-		return fmt.Errorf("%w: empty xml document", ErrUnsafeXML)
+	if err := converter.ValidateXMLWellFormed(data); err != nil {
+		return fmt.Errorf("%w: %v", ErrUnsafeXML, err)
 	}
-	dec := xml.NewDecoder(bytes.NewReader(data))
-	dec.Strict = true
-	dec.Entity = map[string]string{}
-	for {
-		tok, err := dec.Token()
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrUnsafeXML, err)
-		}
-		if dir, ok := tok.(xml.Directive); ok {
-			upper := strings.ToUpper(string(dir))
-			if strings.Contains(upper, "DOCTYPE") || strings.Contains(upper, "ENTITY") {
-				return fmt.Errorf("%w: forbidden XML DTD/ENTITY directive", ErrUnsafeXML)
-			}
-		}
-	}
+	return nil
 }
 
 func sha256Hex(data []byte) string {
