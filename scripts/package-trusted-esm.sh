@@ -31,8 +31,10 @@ Usage: $(basename "$0") [options]
   -h, --help                   Show this help message
 
 Signing environment variables (optional unless --require-signature is set):
-  FDBASE_TRUSTED_ESM_PRIVATE_KEY_PEM   Ed25519 PKCS#8 PEM (raw or base64-encoded PEM)
-  FDBASE_TRUSTED_ESM_PRIVATE_KEY_FILE  Path to Ed25519 PKCS#8 PEM file
+  FDBASE_TRUSTED_ESM_PRIVATE_KEY_PEM   Ed25519 PKCS#8 PEM (raw or base64-encoded PEM/seed)
+  FDBASE_TRUSTED_ESM_PRIVATE_KEY_FILE  Path to Ed25519 PKCS#8 PEM or base64 key file
+  FDBASE_SIGNING_PRIVATE_KEY_B64       Fallback Ed25519 private key (PKCS#8 PEM or raw 32/64-byte base64)
+  FDBASE_SIGNING_PRIVATE_KEY_FILE      Fallback path to Ed25519 private key file
   FDBASE_TRUSTED_ESM_PUBLIC_KEY_PEM    Optional Ed25519 SPKI PEM for explicit self-verification
   FDBASE_TRUSTED_ESM_PUBLIC_KEY_FILE   Optional path to Ed25519 SPKI PEM file
 EOF
@@ -282,12 +284,12 @@ PY
 
 # 2. Optional Ed25519 signing + mandatory public-key self-verification.
 HAS_SIGN_KEY=0
-if [[ -n "${FDBASE_TRUSTED_ESM_PRIVATE_KEY_PEM:-}" || -n "${FDBASE_TRUSTED_ESM_PRIVATE_KEY_FILE:-}" ]]; then
+if [[ -n "${FDBASE_TRUSTED_ESM_PRIVATE_KEY_PEM:-}" || -n "${FDBASE_TRUSTED_ESM_PRIVATE_KEY_FILE:-}" || -n "${FDBASE_SIGNING_PRIVATE_KEY_B64:-}" || -n "${FDBASE_SIGNING_PRIVATE_KEY_FILE:-}" ]]; then
   HAS_SIGN_KEY=1
 fi
 
 if [[ "${REQUIRE_SIGNATURE}" -eq 1 && "${HAS_SIGN_KEY}" -eq 0 ]]; then
-  echo "ERROR: --require-signature was specified, but neither FDBASE_TRUSTED_ESM_PRIVATE_KEY_PEM nor FDBASE_TRUSTED_ESM_PRIVATE_KEY_FILE is set" >&2
+  echo "ERROR: --require-signature was specified, but no Ed25519 signing key env (FDBASE_TRUSTED_ESM_PRIVATE_KEY_* or FDBASE_SIGNING_PRIVATE_KEY_*) is set" >&2
   exit 2
 fi
 
@@ -304,47 +306,80 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 
 const [payloadPath, sigOutPath, epochStr] = process.argv.slice(2);
+const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
+const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 
-function loadPem(rawEnv, fileEnv, label) {
-  if (rawEnv && rawEnv.trim() !== "") {
-    const trimmed = rawEnv.trim();
-    if (trimmed.includes("-----BEGIN ")) {
-      return trimmed.replace(/\\n/g, "\n");
-    }
-    // Support base64-encoded PEM in CI secrets.
-    const decoded = Buffer.from(trimmed, "base64").toString("utf8").trim();
-    if (decoded.includes("-----BEGIN ")) {
-      return decoded;
-    }
-    throw new Error(`${label} is neither valid PEM nor base64-encoded PEM`);
+function loadRawKeyMaterial(rawEnvs, fileEnvs) {
+  for (const val of rawEnvs) {
+    if (val && val.trim() !== "") return val.trim();
   }
-  if (fileEnv && fileEnv.trim() !== "") {
-    return fs.readFileSync(fileEnv.trim(), "utf8");
+  for (const fp of fileEnvs) {
+    if (fp && fp.trim() !== "") return fs.readFileSync(fp.trim(), "utf8").trim();
   }
   return "";
 }
 
-const privPem = loadPem(
-  process.env.FDBASE_TRUSTED_ESM_PRIVATE_KEY_PEM,
-  process.env.FDBASE_TRUSTED_ESM_PRIVATE_KEY_FILE,
-  "Ed25519 private key",
-);
-if (!privPem) {
-  throw new Error("missing Ed25519 private key");
+function parseEd25519PrivateKey(material) {
+  if (!material) throw new Error("missing Ed25519 private key");
+  if (material.includes("-----BEGIN ")) {
+    return crypto.createPrivateKey(material.replace(/\\n/g, "\n"));
+  }
+  const decoded = Buffer.from(material, "base64");
+  const asUtf8 = decoded.toString("utf8").trim();
+  if (asUtf8.includes("-----BEGIN ")) {
+    return crypto.createPrivateKey(asUtf8);
+  }
+  if (decoded.length === 32 || decoded.length === 64) {
+    const seed = decoded.subarray(0, 32);
+    return crypto.createPrivateKey({
+      key: Buffer.concat([ED25519_PKCS8_PREFIX, seed]),
+      format: "der",
+      type: "pkcs8",
+    });
+  }
+  // Try raw PKCS#8 DER.
+  try {
+    return crypto.createPrivateKey({ key: decoded, format: "der", type: "pkcs8" });
+  } catch {
+    throw new Error("Ed25519 private key is neither valid PEM, PKCS#8 DER, nor base64 32/64-byte key");
+  }
 }
 
-const privKey = crypto.createPrivateKey(privPem);
+function parseEd25519PublicKey(material) {
+  if (!material) return null;
+  if (material.includes("-----BEGIN ")) {
+    return crypto.createPublicKey(material.replace(/\\n/g, "\n"));
+  }
+  const decoded = Buffer.from(material, "base64");
+  const asUtf8 = decoded.toString("utf8").trim();
+  if (asUtf8.includes("-----BEGIN ")) {
+    return crypto.createPublicKey(asUtf8);
+  }
+  if (decoded.length === 32) {
+    return crypto.createPublicKey({
+      key: Buffer.concat([ED25519_SPKI_PREFIX, decoded]),
+      format: "der",
+      type: "spki",
+    });
+  }
+  return crypto.createPublicKey({ key: decoded, format: "der", type: "spki" });
+}
+
+const privMaterial = loadRawKeyMaterial(
+  [process.env.FDBASE_TRUSTED_ESM_PRIVATE_KEY_PEM, process.env.FDBASE_SIGNING_PRIVATE_KEY_B64],
+  [process.env.FDBASE_TRUSTED_ESM_PRIVATE_KEY_FILE, process.env.FDBASE_SIGNING_PRIVATE_KEY_FILE],
+);
+const privKey = parseEd25519PrivateKey(privMaterial);
 if (privKey.asymmetricKeyType !== "ed25519") {
   throw new Error(`expected ed25519 private key, got ${privKey.asymmetricKeyType}`);
 }
 
 const derivedPub = crypto.createPublicKey(privKey);
-const pubPemOverride = loadPem(
-  process.env.FDBASE_TRUSTED_ESM_PUBLIC_KEY_PEM,
-  process.env.FDBASE_TRUSTED_ESM_PUBLIC_KEY_FILE,
-  "Ed25519 public key",
+const pubMaterial = loadRawKeyMaterial(
+  [process.env.FDBASE_TRUSTED_ESM_PUBLIC_KEY_PEM, process.env.FDBASE_SIGNING_PUBLIC_KEY_B64],
+  [process.env.FDBASE_TRUSTED_ESM_PUBLIC_KEY_FILE, process.env.FDBASE_SIGNING_PUBLIC_KEY_FILE],
 );
-const verifyPub = pubPemOverride ? crypto.createPublicKey(pubPemOverride) : derivedPub;
+const verifyPub = parseEd25519PublicKey(pubMaterial) || derivedPub;
 if (verifyPub.asymmetricKeyType !== "ed25519") {
   throw new Error(`expected ed25519 public key, got ${verifyPub.asymmetricKeyType}`);
 }
