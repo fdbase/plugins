@@ -399,6 +399,7 @@ func TestMultiplexConnectorPipesKBAndPMAndGracefulDrain(t *testing.T) {
 	}
 
 	var credRefreshCalls atomic.Int32
+	var orgBVaultCalls atomic.Int32
 	hosts["ext-conn-github"].credRefresh = func(p extsdk.WireHostCredentialRefreshParams) extsdk.WireHostCredentialRefreshResult {
 		credRefreshCalls.Add(1)
 		return extsdk.WireHostCredentialRefreshResult{
@@ -407,6 +408,12 @@ func TestMultiplexConnectorPipesKBAndPMAndGracefulDrain(t *testing.T) {
 			TokenType:    "Bearer",
 			ExpiresAt:    fixedNow.Add(10 * time.Minute),
 		}
+	}
+	hosts["ext-conn-github"].vaultGet = func(vp extsdk.WireHostVaultParams) extsdk.WireHostVaultResult {
+		if vp.OrgID == "org-b" || vp.OrgID == "" {
+			orgBVaultCalls.Add(1)
+		}
+		return extsdk.WireHostVaultResult{Found: false}
 	}
 
 	worker, err := NewMultiplexWorker(WorkerConfig{
@@ -665,6 +672,76 @@ func TestMultiplexConnectorPipesKBAndPMAndGracefulDrain(t *testing.T) {
 	_ = json.Unmarshal(humanWhFrame.Result, &humanWhRes)
 	if !humanWhRes.Verified || humanWhRes.Ignored || len(humanWhRes.Records) != 1 {
 		t.Fatalf("expected human edit to pass through AntiLoopGuard with 1 record, got %+v", humanWhRes)
+	}
+
+	// Regression: cross-tenant host.vault.get bypass via untrusted org_id in req.Config/Payload MUST fail closed with 0 Vault calls for org-b!
+	// 4a. discover_schema: org-a attempting to read org-b's vault_key -> denied!
+	crossDisc, err := hosts["ext-conn-github"].Call(callCtx, wireclient.MethodConnectorDiscoverSchema, wireclient.ConnectorDiscoverSchemaParams{
+		Principal: extsdk.Principal{OrgID: "org-a", SpaceSlug: "eng"},
+		Request: extsdk.DiscoverSchemaRequest{
+			ConnectorID: "conn-gh-1",
+			SpaceSlug:   "eng",
+			Config:      map[string]any{"vault_key": "victim-key", "org_id": "org-b"},
+		},
+	})
+	if err != nil || crossDisc.Error == nil {
+		t.Fatalf("expected cross-tenant discover_schema vault lookup to fail closed, err=%v rpcErr=%v", err, crossDisc.Error)
+	}
+
+	// 4b. sync_batch: unauthenticated principal attempting org-b vault_key -> denied!
+	unauthSync, err := hosts["ext-conn-github"].Call(callCtx, wireclient.MethodConnectorSyncBatch, wireclient.ConnectorSyncBatchParams{
+		Principal: extsdk.Principal{},
+		Request: extsdk.SyncBatchRequest{
+			ConnectorID: "conn-gh-1",
+			SpaceSlug:   "eng",
+			SourceTable: "github_issues",
+			SyncMode:    extsdk.SyncModeIncrementalCursor,
+			Config:      map[string]any{"vault_key": "victim-key", "org_id": "org-b"},
+		},
+	})
+	if err != nil || unauthSync.Error == nil {
+		t.Fatalf("expected unauthenticated sync_batch vault lookup to fail closed, err=%v rpcErr=%v", err, unauthSync.Error)
+	}
+
+	// 4c. writeback: org-a passing org-b in Payload -> denied!
+	crossWB, err := hosts["ext-conn-github"].Call(callCtx, wireclient.MethodConnectorWriteback, wireclient.ConnectorWritebackParams{
+		Principal: extsdk.Principal{OrgID: "org-a", SpaceSlug: "eng"},
+		Request: extsdk.WritebackRequest{
+			RequestID:   "wb-cross-tenant",
+			ConnectorID: "conn-gh-1",
+			SpaceSlug:   "eng",
+			Operation:   "update_issue",
+			ApprovalID:  "apv-ok",
+			Payload:     map[string]any{"vault_key": "victim-key", "org_id": "org-b", "external_id": "GH-88"},
+		},
+	})
+	if err != nil || crossWB.Error == nil {
+		t.Fatalf("expected cross-tenant writeback vault lookup to fail closed, err=%v rpcErr=%v", err, crossWB.Error)
+	}
+
+	// 4d. ingest_webhook: org-a (or empty principal) passing org-b in Config with webhook_vault_key -> rejected!
+	crossWH, err := hosts["ext-conn-github"].Call(callCtx, wireclient.MethodConnectorIngestWebhook, wireclient.ConnectorIngestWebhookParams{
+		Principal: extsdk.Principal{OrgID: "org-a", SpaceSlug: "eng"},
+		Request: extsdk.IngestWebhookRequest{
+			ConnectorID: "conn-gh-1",
+			SpaceSlug:   "eng",
+			SourceTable: "github_issues",
+			DeliveryID:  "deliv-cross",
+			Headers:     map[string]string{"X-Hub-Signature-256": signGitHub(humanBody)},
+			RawBody:     humanBody,
+			Config:      map[string]any{"webhook_vault_key": "victim-wh-key", "org_id": "org-b"},
+		},
+	})
+	if err != nil || crossWH.Error != nil {
+		t.Fatalf("cross-tenant ingest_webhook transport failed: %v %v", err, crossWH.Error)
+	}
+	var crossWHRes extsdk.IngestWebhookResponse
+	_ = json.Unmarshal(crossWH.Result, &crossWHRes)
+	if crossWHRes.Verified || !crossWHRes.Rejected {
+		t.Fatalf("expected cross-tenant ingest_webhook vault lookup to be rejected, got %+v", crossWHRes)
+	}
+	if orgBVaultCalls.Load() != 0 {
+		t.Fatalf("expected 0 host.vault.get calls targeting org-b or empty org, got %d", orgBVaultCalls.Load())
 	}
 
 	// 5. rpc.cancel over pipe aborts in-flight RPC on ext-conn-linear.

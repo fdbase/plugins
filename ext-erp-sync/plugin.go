@@ -598,7 +598,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 			return p.errorHTTPResult(err), nil
 		}
 		if existingConn != nil {
-			p.engine.deleteCredentialsFromHostVault(ctx, existingConn.SecretRef)
+			p.engine.deleteCredentialsFromHostVault(ctx, existingConn.ConnectionID, existingConn.SecretRef)
 		}
 		return jsonHTTPResult(http.StatusOK, map[string]any{"deleted": true, "connection_id": segs[1]}), nil
 

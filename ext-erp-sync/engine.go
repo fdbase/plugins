@@ -120,6 +120,15 @@ func (e *SyncEngine) UpsertConnection(ctx context.Context, in UpsertConnectionIn
 		connID = generateID("conn")
 	}
 
+	// Prevent arbitrary Vault key hijacking/deletion via caller-supplied `secret_ref: "vault:..."`.
+	trimmedSecretRef := strings.TrimSpace(in.SecretRef)
+	if strings.HasPrefix(strings.ToLower(trimmedSecretRef), erpVaultRefPrefix) {
+		canonicalRef := erpVaultRefPrefix + erpVaultKey(connID)
+		if trimmedSecretRef != canonicalRef {
+			return nil, fmt.Errorf("%w: secret_ref %q cannot reference another connection's host vault key", ErrInvalidInput, trimmedSecretRef)
+		}
+	}
+
 	rateLimit := in.RateLimitRPM
 	if rateLimit <= 0 {
 		rateLimit = DefaultRateLimitRPM

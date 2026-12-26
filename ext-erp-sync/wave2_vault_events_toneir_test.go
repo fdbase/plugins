@@ -249,7 +249,45 @@ func TestERPSync_HostVaultAndOntologySyncEventsAndToneIRV2(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// 4. DELETE /connections/{id} cleans up host Vault secret too.
+	// 4. Regression: forged caller-supplied secret_ref: "vault:other-conn:creds" MUST be rejected
+	// and cannot read or delete another connection's host Vault key!
+	mu.Lock()
+	vaultStore["org_acme/sp_fin/erp_conn:other-conn:creds"] = `{"app_secret":"victim_secret_do_not_touch"}`
+	getBefore := vaultGetCalls
+	delBefore := vaultDelCalls
+	mu.Unlock()
+
+	if _, err := plug.Engine().UpsertConnection(tenantCtx, UpsertConnectionInput{
+		ConnectionID:  "conn_attacker",
+		Name:          "Forged Vault Ref",
+		AdapterKind:   AdapterStructuredPayload,
+		DefaultEntity: EntityOrders,
+		SecretRef:     "vault:erp_conn:other-conn:creds",
+		CreatedBy:     admin.UserID,
+	}); err == nil {
+		t.Fatal("expected forged vault: secret_ref targeting another connection to be rejected")
+	}
+	// Defense in depth: even if a connection struct directly holds a mismatched SecretRef,
+	// loadCredentialsFromHostVault and deleteCredentialsFromHostVault MUST refuse with 0 RPC calls.
+	forgedConn := &ERPConnection{
+		ConnectionID: "conn_attacker",
+		SecretRef:    "vault:erp_conn:other-conn:creds",
+	}
+	if creds, ok := plug.Engine().loadCredentialsFromHostVault(tenantCtx, forgedConn); ok || creds.AppSecret != "" {
+		t.Fatalf("expected loadCredentialsFromHostVault to deny mismatched key, got ok=%v creds=%+v", ok, creds)
+	}
+	plug.Engine().deleteCredentialsFromHostVault(tenantCtx, forgedConn.ConnectionID, forgedConn.SecretRef)
+
+	mu.Lock()
+	if vaultGetCalls != getBefore || vaultDelCalls != delBefore {
+		t.Fatalf("forged vault ref triggered unexpected host Vault RPCs: get %d->%d del %d->%d", getBefore, vaultGetCalls, delBefore, vaultDelCalls)
+	}
+	if vaultStore["org_acme/sp_fin/erp_conn:other-conn:creds"] == "" {
+		t.Fatal("victim vault entry was deleted by forged secret_ref!")
+	}
+	mu.Unlock()
+
+	// 5. DELETE /connections/{id} cleans up this connection's own canonical host Vault secret.
 	delResp, err := plug.handleWireHTTP(ctx, wireclient.HTTPInvokeParams{
 		Method:    http.MethodDelete,
 		Path:      "/connections/" + conn.ConnectionID,

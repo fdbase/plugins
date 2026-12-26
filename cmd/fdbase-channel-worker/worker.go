@@ -399,23 +399,30 @@ func (s *ChannelSlot) handleSendOrUpdate(ctx context.Context, raw json.RawMessag
 
 func (s *ChannelSlot) handleWebhookInvoke(ctx context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
 	s.requests.Add(1)
-	// Resolve transient webhook verification secret ONLY from per-call metadata header or host.vault.get.
-	secret := internalchannelkit.HeaderCI(req.Headers, "X-FDBase-Transient-Webhook-Secret")
-	if secret == "" {
-		vaultKey := internalchannelkit.HeaderCI(req.Headers, "X-FDBase-Vault-Webhook-Key")
-		runToken := internalchannelkit.HeaderCI(req.Headers, "X-FDBase-Run-Token")
-		orgID := firstNonEmpty(req.Principal.OrgID, internalchannelkit.HeaderCI(req.Headers, "X-FDBase-Org-ID"))
-		spaceID := firstNonEmpty(req.Principal.SpaceSlug, internalchannelkit.HeaderCI(req.Headers, "X-FDBase-Space-ID"))
-		if vaultKey != "" && s.Client != nil {
-			res, err := s.Client.HostVaultGet(ctx, extsdk.WireHostVaultParams{
-				RunToken: runToken,
-				OrgID:    orgID,
-				SpaceID:  spaceID,
-				Key:      vaultKey,
-			})
-			if err == nil && res != nil && res.Found {
-				secret = res.Value
-			}
+	// Fail-closed: NEVER trust raw plaintext secrets or tenant IDs from inbound HTTP headers.
+	// Require a host-authenticated Principal.OrgID and resolve the verification secret strictly
+	// from host.vault.get scoped to (req.Principal.OrgID, req.Principal.SpaceSlug).
+	orgID := strings.TrimSpace(req.Principal.OrgID)
+	if orgID == "" {
+		return wireclient.JSONResponse(http.StatusUnauthorized, map[string]any{
+			"ok":    false,
+			"error": "webhook rejected: authenticated principal org_id is required",
+		}), nil
+	}
+	spaceID := strings.TrimSpace(req.Principal.SpaceSlug)
+	vaultKey := strings.TrimSpace(internalchannelkit.HeaderCI(req.Headers, "X-FDBase-Vault-Webhook-Key"))
+	runToken := strings.TrimSpace(internalchannelkit.HeaderCI(req.Headers, "X-FDBase-Run-Token"))
+
+	var secret string
+	if vaultKey != "" && s.Client != nil {
+		res, err := s.Client.HostVaultGet(ctx, extsdk.WireHostVaultParams{
+			RunToken: runToken,
+			OrgID:    orgID,
+			SpaceID:  spaceID,
+			Key:      vaultKey,
+		})
+		if err == nil && res != nil && res.Found {
+			secret = res.Value
 		}
 	}
 	res, err := VerifyChannelWebhook(s.Spec, req, secret, s.now())

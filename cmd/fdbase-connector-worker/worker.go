@@ -259,6 +259,8 @@ func (s *ConnectorSlot) tenantKey(principal extsdk.Principal, spaceSlug, fallbac
 
 func (s *ConnectorSlot) resolveTransientAccessToken(
 	ctx context.Context,
+	principal extsdk.Principal,
+	spaceSlug string,
 	secrets map[string]string,
 	cfg map[string]any,
 ) (string, error) {
@@ -288,12 +290,14 @@ func (s *ConnectorSlot) resolveTransientAccessToken(
 	}
 	vaultKey, _ := cfg["vault_key"].(string)
 	if strings.TrimSpace(vaultKey) != "" {
-		orgID, _ := cfg["org_id"].(string)
-		spaceID, _ := cfg["space_id"].(string)
+		orgID, boundSpace, err := resolveAuthorizedVaultScope(principal, spaceSlug, cfg)
+		if err != nil {
+			return "", err
+		}
 		res, err := s.Client.HostVaultGet(ctx, extsdk.WireHostVaultParams{
 			RunToken: strings.TrimSpace(runToken),
-			OrgID:    strings.TrimSpace(orgID),
-			SpaceID:  strings.TrimSpace(spaceID),
+			OrgID:    orgID,
+			SpaceID:  boundSpace,
 			Key:      strings.TrimSpace(vaultKey),
 		})
 		if err != nil {
@@ -304,6 +308,29 @@ func (s *ConnectorSlot) resolveTransientAccessToken(
 		}
 	}
 	return "", nil
+}
+
+// resolveAuthorizedVaultScope enforces strict fail-closed tenant binding on host.vault.get:
+// requires non-empty principal.OrgID, rejects any untrusted cfg["org_id"] mismatch, and binds
+// SpaceID strictly to principal.SpaceSlug / request spaceSlug (rejecting mismatched cfg["space_id"]).
+func resolveAuthorizedVaultScope(principal extsdk.Principal, spaceSlug string, cfg map[string]any) (string, string, error) {
+	orgID := strings.TrimSpace(principal.OrgID)
+	if orgID == "" {
+		return "", "", errors.New("connector-worker: authenticated principal org_id is required for host.vault.get")
+	}
+	if rawOrg, _ := cfg["org_id"].(string); strings.TrimSpace(rawOrg) != "" && strings.TrimSpace(rawOrg) != orgID {
+		return "", "", errors.New("connector-worker: cross-tenant vault lookup denied (org_id mismatch)")
+	}
+	boundSpace := strings.TrimSpace(principal.SpaceSlug)
+	if boundSpace == "" {
+		boundSpace = strings.TrimSpace(spaceSlug)
+	}
+	if rawSpace, _ := cfg["space_id"].(string); strings.TrimSpace(rawSpace) != "" {
+		if boundSpace != "" && strings.TrimSpace(rawSpace) != boundSpace {
+			return "", "", errors.New("connector-worker: cross-space vault lookup denied (space_id mismatch)")
+		}
+	}
+	return orgID, boundSpace, nil
 }
 
 func (s *ConnectorSlot) handleDiscoverSchema(
@@ -322,7 +349,7 @@ func (s *ConnectorSlot) handleDiscoverSchema(
 		return nil, err
 	}
 	secretVals := mapValues(req.Secrets)
-	if _, err := s.resolveTransientAccessToken(ctx, req.Secrets, req.Config); err != nil {
+	if _, err := s.resolveTransientAccessToken(ctx, principal, req.SpaceSlug, req.Secrets, req.Config); err != nil {
 		return nil, errors.New(netsecutil.ScrubSecrets(err.Error(), secretVals...))
 	}
 	s.RateLimiter.ObserveResponse(tenant, http.StatusOK)
@@ -345,7 +372,7 @@ func (s *ConnectorSlot) handleSyncBatch(
 		return nil, err
 	}
 	secretVals := mapValues(req.Secrets)
-	if _, err := s.resolveTransientAccessToken(ctx, req.Secrets, req.Config); err != nil {
+	if _, err := s.resolveTransientAccessToken(ctx, principal, req.SpaceSlug, req.Secrets, req.Config); err != nil {
 		return nil, errors.New(netsecutil.ScrubSecrets(err.Error(), secretVals...))
 	}
 
@@ -520,7 +547,7 @@ func (s *ConnectorSlot) handlePMWriteback(
 		if err := s.RateLimiter.Wait(ctx, tenant); err != nil {
 			return nil, err
 		}
-		if _, err := s.resolveTransientAccessToken(ctx, guardedReq.Secrets, guardedReq.Payload); err != nil {
+		if _, err := s.resolveTransientAccessToken(ctx, principal, guardedReq.SpaceSlug, guardedReq.Secrets, guardedReq.Payload); err != nil {
 			return nil, errors.New(netsecutil.ScrubSecrets(err.Error(), secretVals...))
 		}
 
@@ -575,19 +602,20 @@ func (s *ConnectorSlot) handlePMIngestWebhook(
 	secret := strings.TrimSpace(req.Secrets["webhook_secret"])
 	if secret == "" && s.Client != nil {
 		if vaultKey, _ := req.Config["webhook_vault_key"].(string); strings.TrimSpace(vaultKey) != "" {
+			orgID, boundSpace, scopeErr := resolveAuthorizedVaultScope(principal, req.SpaceSlug, req.Config)
+			if scopeErr != nil {
+				return &extsdk.IngestWebhookResponse{
+					Verified:   false,
+					Rejected:   true,
+					Reason:     scopeErr.Error(),
+					DeliveryID: req.DeliveryID,
+				}, nil
+			}
 			runToken, _ := req.Config["run_token"].(string)
-			orgID := strings.TrimSpace(principal.OrgID)
-			if orgID == "" {
-				orgID, _ = req.Config["org_id"].(string)
-			}
-			spaceID := strings.TrimSpace(req.SpaceSlug)
-			if spaceID == "" {
-				spaceID, _ = req.Config["space_id"].(string)
-			}
 			res, err := s.Client.HostVaultGet(ctx, extsdk.WireHostVaultParams{
 				RunToken: strings.TrimSpace(runToken),
-				OrgID:    strings.TrimSpace(orgID),
-				SpaceID:  strings.TrimSpace(spaceID),
+				OrgID:    orgID,
+				SpaceID:  boundSpace,
 				Key:      strings.TrimSpace(vaultKey),
 			})
 			if err == nil && res != nil && res.Found {

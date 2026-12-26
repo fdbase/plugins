@@ -56,7 +56,7 @@ func (e *SyncEngine) storeCredentialsInHostVault(ctx context.Context, connID str
 }
 
 // loadCredentialsFromHostVault fetches ERP credentials from the host microkernel Vault
-// (`host.vault.get`) when conn.SecretRef references a host vault key and Wire v2 is live.
+// (`host.vault.get`) when conn.SecretRef references this connection's own canonical host vault key.
 func (e *SyncEngine) loadCredentialsFromHostVault(ctx context.Context, conn *ERPConnection) (ConnectionCredentials, bool) {
 	wire := e.wireClient()
 	if wire == nil || conn == nil || !strings.HasPrefix(conn.SecretRef, erpVaultRefPrefix) {
@@ -67,7 +67,8 @@ func (e *SyncEngine) loadCredentialsFromHostVault(ctx context.Context, conn *ERP
 		return ConnectionCredentials{}, false
 	}
 	key := strings.TrimPrefix(conn.SecretRef, erpVaultRefPrefix)
-	if strings.TrimSpace(key) == "" {
+	expectedKey := erpVaultKey(conn.ConnectionID)
+	if strings.TrimSpace(key) == "" || key != expectedKey {
 		return ConnectionCredentials{}, false
 	}
 	res, err := wire.HostVaultGet(ctx, extsdk.WireHostVaultParams{
@@ -91,8 +92,9 @@ func (e *SyncEngine) loadCredentialsFromHostVault(ctx context.Context, conn *ERP
 	}, true
 }
 
-// deleteCredentialsFromHostVault removes a deleted connection's credentials from host Vault (best-effort).
-func (e *SyncEngine) deleteCredentialsFromHostVault(ctx context.Context, secretRef string) {
+// deleteCredentialsFromHostVault removes a deleted connection's own canonical credentials
+// from host Vault (best-effort), strictly verifying key ownership before deleting.
+func (e *SyncEngine) deleteCredentialsFromHostVault(ctx context.Context, connID, secretRef string) {
 	wire := e.wireClient()
 	if wire == nil || !strings.HasPrefix(secretRef, erpVaultRefPrefix) {
 		return
@@ -102,7 +104,8 @@ func (e *SyncEngine) deleteCredentialsFromHostVault(ctx context.Context, secretR
 		return
 	}
 	key := strings.TrimPrefix(secretRef, erpVaultRefPrefix)
-	if strings.TrimSpace(key) == "" {
+	expectedKey := erpVaultKey(connID)
+	if strings.TrimSpace(key) == "" || key != expectedKey {
 		return
 	}
 	_, _ = wire.HostVaultDelete(ctx, extsdk.WireHostVaultParams{

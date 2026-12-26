@@ -339,7 +339,12 @@ func TestMultiplexChannelPipesIsolatedRoutingAndGracefulDrain(t *testing.T) {
 		"channel-telegram": newHostSession(pipes["channel-telegram"]),
 		"channel-feishu":   newHostSession(pipes["channel-feishu"]),
 	}
+	var vaultHitsOnSpoof atomic.Int32
 	hosts["channel-slack"].vaultGet = func(vp extsdk.WireHostVaultParams) extsdk.WireHostVaultResult {
+		if vp.OrgID != "org-1" {
+			vaultHitsOnSpoof.Add(1)
+			return extsdk.WireHostVaultResult{Found: false}
+		}
 		if vp.Key == "slack_webhook_secret" {
 			return extsdk.WireHostVaultResult{Found: true, Key: vp.Key, Value: "transient-vault-webhook-sec"}
 		}
@@ -517,9 +522,14 @@ func TestMultiplexChannelPipesIsolatedRoutingAndGracefulDrain(t *testing.T) {
 	whOK, err := hosts["channel-slack"].Call(callCtx, wireclient.MethodHTTPInvoke, wireclient.HTTPInvokeParams{
 		Method: http.MethodPost,
 		Path:   "/webhook/slack",
+		Principal: extsdk.Principal{
+			UserID:    "host-webhook-relay",
+			OrgID:     "org-1",
+			SpaceSlug: "sp-1",
+		},
 		Headers: map[string]string{
-			"X-Slack-Request-Timestamp": ts,
-			"X-Slack-Signature":         slackSig,
+			"X-Slack-Request-Timestamp":  ts,
+			"X-Slack-Signature":          slackSig,
 			"X-FDBase-Vault-Webhook-Key": "slack_webhook_secret",
 			"X-FDBase-Run-Token":         "rt_1",
 		},
@@ -534,12 +544,64 @@ func TestMultiplexChannelPipesIsolatedRoutingAndGracefulDrain(t *testing.T) {
 		t.Fatalf("expected 200 for verified slack webhook, got %d (%s)", httpRes.StatusCode, string(httpRes.Body))
 	}
 
-	// Missing secret / invalid signature MUST fail closed with 401.
+	// Regression: unauthenticated webhook injecting X-FDBase-Transient-Webhook-Secret with attacker-signed HMAC MUST fail closed!
+	attackerSecret := "attacker-forged-secret"
+	attMac := hmac.New(sha256.New, []byte(attackerSecret))
+	attMac.Write([]byte("v0:" + ts + ":"))
+	attMac.Write(webhookBody)
+	attSig := "v0=" + hex.EncodeToString(attMac.Sum(nil))
+
+	whForgedHeader, err := hosts["channel-slack"].Call(callCtx, wireclient.MethodHTTPInvoke, wireclient.HTTPInvokeParams{
+		Method: http.MethodPost,
+		Path:   "/webhook/slack",
+		Headers: map[string]string{
+			"X-Slack-Request-Timestamp":         ts,
+			"X-Slack-Signature":                 attSig,
+			"X-FDBase-Transient-Webhook-Secret": attackerSecret,
+		},
+		Body: webhookBody,
+	})
+	if err != nil || whForgedHeader.Error != nil {
+		t.Fatalf("forged-secret webhook rpc call failed: %v %v", err, whForgedHeader.Error)
+	}
+	var httpForged wireclient.HTTPInvokeResult
+	_ = json.Unmarshal(whForgedHeader.Result, &httpForged)
+	if httpForged.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when unauthenticated webhook injects X-FDBase-Transient-Webhook-Secret, got %d (%s)", httpForged.StatusCode, string(httpForged.Body))
+	}
+
+	// Regression: unauthenticated webhook spoofing X-FDBase-Org-ID + X-FDBase-Vault-Webhook-Key MUST fail closed with 0 Vault calls!
+	whSpoofOrg, err := hosts["channel-slack"].Call(callCtx, wireclient.MethodHTTPInvoke, wireclient.HTTPInvokeParams{
+		Method: http.MethodPost,
+		Path:   "/webhook/slack",
+		Headers: map[string]string{
+			"X-Slack-Request-Timestamp":  ts,
+			"X-Slack-Signature":          slackSig,
+			"X-FDBase-Org-ID":            "org-victim",
+			"X-FDBase-Space-ID":          "sp-victim",
+			"X-FDBase-Vault-Webhook-Key": "slack_webhook_secret",
+		},
+		Body: webhookBody,
+	})
+	if err != nil || whSpoofOrg.Error != nil {
+		t.Fatalf("spoofed-org webhook rpc call failed: %v %v", err, whSpoofOrg.Error)
+	}
+	var httpSpoof wireclient.HTTPInvokeResult
+	_ = json.Unmarshal(whSpoofOrg.Result, &httpSpoof)
+	if httpSpoof.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated webhook with spoofed X-FDBase-Org-ID, got %d (%s)", httpSpoof.StatusCode, string(httpSpoof.Body))
+	}
+	if vaultHitsOnSpoof.Load() != 0 {
+		t.Fatalf("expected 0 host.vault.get calls for unauthenticated spoofed webhook, got %d", vaultHitsOnSpoof.Load())
+	}
+
+	// Authenticated principal with invalid signature MUST still fail closed with 401.
 	whBad, err := hosts["channel-slack"].Call(callCtx, wireclient.MethodHTTPInvoke, wireclient.HTTPInvokeParams{
-		Method:  http.MethodPost,
-		Path:    "/webhook/slack",
-		Headers: map[string]string{"X-Slack-Request-Timestamp": ts, "X-Slack-Signature": "v0=deadbeef"},
-		Body:    webhookBody,
+		Method:    http.MethodPost,
+		Path:      "/webhook/slack",
+		Principal: extsdk.Principal{OrgID: "org-1", SpaceSlug: "sp-1"},
+		Headers:   map[string]string{"X-Slack-Request-Timestamp": ts, "X-Slack-Signature": "v0=deadbeef"},
+		Body:      webhookBody,
 	})
 	if err != nil || whBad.Error != nil {
 		t.Fatalf("invalid webhook rpc call failed: %v %v", err, whBad.Error)
