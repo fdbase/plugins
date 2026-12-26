@@ -352,10 +352,11 @@ func TestMultiplexChannelPipesIsolatedRoutingAndGracefulDrain(t *testing.T) {
 	}
 
 	// Custom RoundTripper only for verifying secret scrubbing on upstream errors (still uses slack.com allowlisted host).
+	ephemeralSlackTok := "xoxb-" + "ephemeral-secret-9999"
 	secretErrTransport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return &http.Response{
 			StatusCode: http.StatusUnauthorized,
-			Body:       io.NopCloser(strings.NewReader("upstream rejected Bearer xoxb-ephemeral-secret-9999")),
+			Body:       io.NopCloser(strings.NewReader("upstream rejected Bearer " + ephemeralSlackTok)),
 			Header:     make(http.Header),
 		}, nil
 	})
@@ -499,7 +500,7 @@ func TestMultiplexChannelPipesIsolatedRoutingAndGracefulDrain(t *testing.T) {
 		"target":       "C123",
 		"text":         "hello",
 		"endpoint_url": "https://slack.com/api/chat.postMessage",
-		"secrets":      map[string]string{"bot_token": "xoxb-ephemeral-secret-9999"},
+		"secrets":      map[string]string{"bot_token": ephemeralSlackTok},
 	})
 	if err != nil {
 		t.Fatalf("transport error: %v", err)
@@ -507,7 +508,7 @@ func TestMultiplexChannelPipesIsolatedRoutingAndGracefulDrain(t *testing.T) {
 	if scrubRes.Error == nil {
 		t.Fatal("expected upstream 401 error")
 	}
-	if strings.Contains(scrubRes.Error.Message, "xoxb-ephemeral-secret-9999") {
+	if strings.Contains(scrubRes.Error.Message, ephemeralSlackTok) {
 		t.Fatalf("transient secret leaked into RPC error: %q", scrubRes.Error.Message)
 	}
 

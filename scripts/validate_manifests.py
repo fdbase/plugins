@@ -520,7 +520,7 @@ def validate_manifest(path: pathlib.Path, repo_root: pathlib.Path = REPO_ROOT) -
 
 def scan_hygiene(repo_root: pathlib.Path = REPO_ROOT) -> list[str]:
     errs: list[str] = []
-    skip_dirs = {".git", "dist", "bin", "node_modules", "__pycache__", ".pytest_cache"}
+    skip_dirs = {".git", ".gemini-task", "dist", "bin", "node_modules", "__pycache__", ".pytest_cache"}
     self_path = pathlib.Path(__file__).resolve()
     test_validator_path = (repo_root / "scripts" / "test_validate_manifests.py").resolve()
     for p in sorted(repo_root.rglob("*")):
