@@ -355,6 +355,47 @@ class PackageTrustedESMTest(unittest.TestCase):
         self.assertNotEqual(res_evt.returncode, 0)
         self.assertIn("base.field.schema_changed", res_evt.stderr)
 
+    def test_06_accepts_unified_fdbase_signing_private_key_b64_raw_seed(self) -> None:
+        kp = generate_ed25519_keypair()
+        # Extract raw 32-byte Ed25519 seed from PKCS#8 PEM to mirror unified FDBASE_SIGNING_PRIVATE_KEY_B64 secrets.
+        code = """
+const crypto = require("node:crypto");
+const pem = require("node:fs").readFileSync(0, "utf8");
+const der = crypto.createPrivateKey(pem).export({ format: "der", type: "pkcs8" });
+process.stdout.write(der.subarray(der.length - 32).toString("base64"));
+"""
+        seed_b64 = subprocess.run(["node", "-e", code], input=kp["privPem"], capture_output=True, text=True, check=True).stdout.strip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "out"
+            env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith("FDBASE_TRUSTED_ESM_") and not k.startswith("FDBASE_SIGNING_")
+            }
+            env["FDBASE_SIGNING_PRIVATE_KEY_B64"] = seed_b64
+            res = subprocess.run(
+                [
+                    "bash",
+                    str(SCRIPT_PATH),
+                    "--plugin",
+                    "plugin-tables-pro",
+                    "--out-dir",
+                    str(out_dir),
+                    "--require-signature",
+                ],
+                cwd=REPO_ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"stderr:\n{res.stderr}\nstdout:\n{res.stdout}")
+            pkg = out_dir / "plugin-tables-pro-1.0.0-trusted-esm.fdbpkg"
+            with tarfile.open(pkg, "r:gz") as tf:
+                sig_doc = json.loads(tf.extractfile("signature.ed25519").read().decode("utf-8"))
+                checksums_bytes = tf.extractfile("checksums.json").read()
+            self.assertEqual(sig_doc["key_id"], kp["keyId"])
+            self.assertTrue(verify_ed25519_sig(kp["pubPem"], checksums_bytes, sig_doc["signature_b64"]))
+
 
 if __name__ == "__main__":
     unittest.main()

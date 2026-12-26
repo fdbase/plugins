@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   verify:
-    name: Go Vet, Race Tests, Static Build, Manifest & Tier 2 Packaging Gate
+    name: Go, Node, Python, Manifest, Signing & Packaging Gate
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -25,13 +25,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          fetch-depth: 1
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
 
       - name: Setup Go from go.mod
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: go.mod
           cache: false
+
+      - name: Setup Node 22 (for ext-js-connectors & plugin-tables-pro)
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
 
       - name: Restore & save unified Go cache (GOMODCACHE + GOCACHE)
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
@@ -43,7 +48,90 @@ jobs:
           restore-keys: |
             go-v2-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Hygiene, workflow YAML, SHA-pin & manifest gate
+      - name: Compute affected plugins DAG (PR fast lane vs full main gate)
+        id: affected
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+
+          event = os.environ["EVENT_NAME"]
+          all_manifests = sorted(pathlib.Path(".").glob("*/fdbase-extension.json"))
+          all_go_sidecars = []
+          all_tier2 = []
+          for m in all_manifests:
+              slug = m.parent.name
+              doc = json.loads(m.read_text(encoding="utf-8"))
+              tier = (doc.get("runtime") or {}).get("tier")
+              if tier == "sidecar":
+                  all_tier2.append(slug)
+                  if (m.parent / "main.go").is_file():
+                      all_go_sidecars.append(slug)
+
+          full_run = event != "pull_request"
+          changed_files = []
+          if not full_run:
+              base_ref = os.environ.get("BASE_REF", "main")
+              res = subprocess.run(
+                  ["git", "diff", "--name-only", f"origin/{base_ref}...HEAD"],
+                  capture_output=True,
+                  text=True,
+              )
+              if res.returncode != 0:
+                  full_run = True
+              else:
+                  changed_files = [l.strip() for l in res.stdout.splitlines() if l.strip()]
+
+          global_triggers = ("go.mod", "go.sum", "Dockerfile", "LICENSE")
+          global_prefixes = ("internal/", "scripts/", ".github/")
+          if not full_run and (
+              not changed_files
+              or any(f in global_triggers or f.startswith(global_prefixes) for f in changed_files)
+          ):
+              full_run = True
+
+          if full_run:
+              go_pkgs = ["./..."]
+              build_slugs = all_go_sidecars
+              smoke_slugs = all_tier2
+              run_dify = True
+              run_asr = True
+              run_js = True
+              run_esm = True
+          else:
+              touched_dirs = {f.split("/", 1)[0] for f in changed_files if "/" in f}
+              go_sidecars_set = set(all_go_sidecars)
+              tier2_set = set(all_tier2)
+              build_slugs = sorted(d for d in touched_dirs if d in go_sidecars_set)
+              smoke_slugs = sorted(d for d in touched_dirs if d in tier2_set)
+              go_pkgs = [f"./{s}/..." for s in build_slugs] + ["./scripts/fdbpkg-sign/..."]
+              run_dify = "ext-dify-runtime" in touched_dirs
+              run_asr = "ext-local-asr" in touched_dirs
+              run_js = "ext-js-connectors" in touched_dirs
+              run_esm = "plugin-tables-pro" in touched_dirs
+              if not smoke_slugs and not run_dify and not run_js and not run_esm:
+                  smoke_slugs = ["ext-local-asr", "ext-pm"]
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"full_run={'true' if full_run else 'false'}\n")
+              fh.write(f"go_pkgs={' '.join(go_pkgs)}\n")
+              fh.write(f"build_slugs={' '.join(build_slugs)}\n")
+              fh.write(f"smoke_slugs={','.join(smoke_slugs)}\n")
+              fh.write(f"smoke_count={len(smoke_slugs)}\n")
+              fh.write(f"run_dify={'true' if run_dify else 'false'}\n")
+              fh.write(f"run_asr={'true' if run_asr else 'false'}\n")
+              fh.write(f"run_js={'true' if run_js else 'false'}\n")
+              fh.write(f"run_esm={'true' if run_esm else 'false'}\n")
+
+          print(
+              f"Affected DAG: full_run={full_run} go_builds={len(build_slugs)} "
+              f"smoke_tier2={len(smoke_slugs)} dify={run_dify} asr={run_asr} js={run_js} esm={run_esm}"
+          )
+          PY
+
+      - name: Hygiene, workflow YAML, SHA-pin, manifest & packaging script unit tests
         run: |
           set -euo pipefail
           for gm in go.mod ext-dify-runtime/go.mod; do
@@ -53,6 +141,7 @@ jobs:
             fi
           done
           bash -n scripts/package-tier2.sh
+          bash -n scripts/package-trusted-esm.sh
           python3 - <<'PY'
           import pathlib, re, yaml
           uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*['\"]?([^'\"#\s]+)['\"]?(?:\s+#.*)?$")
@@ -72,23 +161,37 @@ jobs:
               print(f"YAML+SHA OK: {path}")
           PY
           python3 scripts/validate_manifests.py
+          python3 -m unittest discover -s scripts -p "test_*.py" -v
 
-      - name: Go vet & test suite (fast on PR, full -race on main/dispatch)
+      - name: Go vet & test suite (affected on PR, full -race on main/dispatch)
         env:
           EVENT_NAME: ${{ github.event_name }}
+          GO_PKGS: ${{ steps.affected.outputs.go_pkgs }}
+          RUN_DIFY: ${{ steps.affected.outputs.run_dify }}
         run: |
           set -euo pipefail
-          CGO_ENABLED=0 go vet ./...
-          (cd ext-dify-runtime && CGO_ENABLED=0 go vet ./...)
-          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
-            go test -p 4 ./...
-            (cd ext-dify-runtime && go test -p 4 ./...)
-          else
-            go test -race -count=1 ./...
-            (cd ext-dify-runtime && go test -race -count=1 ./...)
+          if [[ -n "${GO_PKGS}" ]]; then
+            # shellcheck disable=SC2086
+            CGO_ENABLED=0 go vet ${GO_PKGS}
+            if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+              # shellcheck disable=SC2086
+              go test -p 4 ${GO_PKGS}
+            else
+              # shellcheck disable=SC2086
+              go test -race -count=1 ${GO_PKGS}
+            fi
+          fi
+          if [[ "${RUN_DIFY}" == "true" ]]; then
+            (cd ext-dify-runtime && CGO_ENABLED=0 go vet ./...)
+            if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+              (cd ext-dify-runtime && go test -p 4 ./...)
+            else
+              (cd ext-dify-runtime && go test -race -count=1 ./...)
+            fi
           fi
 
       - name: Python sidecar test suite (ext-local-asr)
+        if: steps.affected.outputs.run_asr == 'true'
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
@@ -100,95 +203,83 @@ jobs:
           "${tmp_venv}/bin/fdbase-ext-local-asr" --help >/dev/null
           "${tmp_venv}/bin/pytest" -o cache_dir="${tmp_venv}/pytest-cache" ext-local-asr/tests -v
 
-      - name: Static build all official plugin binaries
+      - name: Node 22 Tier D runtime test suite (ext-js-connectors)
+        if: steps.affected.outputs.run_js == 'true'
+        run: |
+          set -euo pipefail
+          (cd ext-js-connectors && node --test test/*.test.ts)
+
+      - name: Tier 1.5 Trusted ESM test & deterministic packaging gate (plugin-tables-pro)
+        if: steps.affected.outputs.run_esm == 'true'
+        run: |
+          set -euo pipefail
+          node --test plugin-tables-pro/test/plugin.test.mjs
+          bash scripts/package-trusted-esm.sh --plugin plugin-tables-pro --out-dir dist-esm1
+          bash scripts/package-trusted-esm.sh --plugin plugin-tables-pro --out-dir dist-esm2
+          diff -u dist-esm1/SHA256SUMS dist-esm2/SHA256SUMS
+          python3 scripts/validate_manifests.py --verify-dist dist-esm1
+          rm -rf dist-esm1 dist-esm2
+
+      - name: Static build affected official plugin binaries
+        env:
+          BUILD_SLUGS: ${{ steps.affected.outputs.build_slugs }}
+          RUN_DIFY: ${{ steps.affected.outputs.run_dify }}
         run: |
           set -euo pipefail
           mkdir -p bin
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-slack ./channel-slack
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-telegram ./channel-telegram
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-dingtalk ./channel-dingtalk
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-wechat-clawbot ./channel-wechat-clawbot
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-discord ./channel-discord
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-whatsapp-cloud ./channel-whatsapp-cloud
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-teams ./channel-teams
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-feishu ./channel-feishu
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-wecom ./channel-wecom
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/channel-email ./channel-email
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-feishu-docs ./ext-conn-feishu-docs
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-feishu-drive ./ext-conn-feishu-drive
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-feishu-bitable ./ext-conn-feishu-bitable
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-gdrive ./ext-conn-gdrive
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-notion ./ext-conn-notion
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-confluence ./ext-conn-confluence
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-m365 ./ext-conn-m365
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-office-preview ./ext-office-preview
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-office-tools ./ext-office-tools
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-office-refinery-pro ./ext-office-refinery-pro
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-office-wopi ./ext-office-wopi
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-office-wps ./ext-office-wps
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-office-yozo ./ext-office-yozo
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-pm ./ext-pm
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-github ./ext-conn-github
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-linear ./ext-conn-linear
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-jira ./ext-conn-jira
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-conn-feishu-project ./ext-conn-feishu-project
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-external-portal ./ext-external-portal
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-matrix-extractor ./ext-matrix-extractor
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-ambient-capture ./ext-ambient-capture
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-atomic-handover ./ext-atomic-handover
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-ceo-cockpit ./ext-ceo-cockpit
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-scenario-sandbox ./ext-scenario-sandbox
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-approval-flow ./ext-approval-flow
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-ai-exam-bench ./ext-ai-exam-bench
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-ai-ledger ./ext-ai-ledger
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-erp-sync ./ext-erp-sync
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-tencent-meeting ./ext-tencent-meeting
-          (cd ext-dify-runtime && CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o ../bin/fdbase-dify-runtime ./cmd/fdbase-dify-runtime)
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-webhook-ingest ./ext-webhook-ingest
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-slides ./ext-slides
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-doc ./ext-doc
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-whiteboard ./ext-whiteboard
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-sheet ./ext-sheet
-          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o bin/ext-mail-archive ./ext-mail-archive
+          for slug in ${BUILD_SLUGS}; do
+            CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o "bin/${slug}" "./${slug}"
+          done
+          if [[ "${RUN_DIFY}" == "true" ]]; then
+            (cd ext-dify-runtime && CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o ../bin/fdbase-dify-runtime ./cmd/fdbase-dify-runtime)
+          fi
 
-      - name: Tier 2 .fdbpkg smoke & determinism gate (single on PR, double diff on main/dispatch)
+      - name: Tier 2 .fdbpkg Ed25519 signing, package.json & determinism gate
+        if: steps.affected.outputs.smoke_count != '0'
         env:
           EVENT_NAME: ${{ github.event_name }}
+          SMOKE_PLUGINS: ${{ steps.affected.outputs.smoke_slugs }}
+          SMOKE_COUNT: ${{ steps.affected.outputs.smoke_count }}
         run: |
           set -euo pipefail
-          SMOKE_PLUGINS="channel-slack,channel-telegram,channel-dingtalk,channel-wechat-clawbot,channel-discord,channel-whatsapp-cloud,channel-teams,channel-feishu,channel-wecom,channel-email,ext-conn-feishu-docs,ext-conn-feishu-drive,ext-conn-feishu-bitable,ext-conn-gdrive,ext-conn-notion,ext-conn-confluence,ext-conn-m365,ext-office-preview,ext-office-tools,ext-office-refinery-pro,ext-office-wopi,ext-office-wps,ext-office-yozo,ext-pm,ext-conn-github,ext-conn-linear,ext-conn-jira,ext-conn-feishu-project,ext-external-portal,ext-matrix-extractor,ext-ambient-capture,ext-atomic-handover,ext-ceo-cockpit,ext-scenario-sandbox,ext-approval-flow,ext-ai-exam-bench,ext-ai-ledger,ext-erp-sync,ext-tencent-meeting,ext-local-asr,ext-webhook-ingest,ext-slides,ext-doc,ext-whiteboard,ext-sheet,ext-mail-archive"
+          mkdir -p bin
+          go build -trimpath -buildvcs=false -o bin/fdbpkg-sign ./scripts/fdbpkg-sign
+          KEY_JSON="$(./bin/fdbpkg-sign keygen)"
+          PRIV_B64="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["private_key_b64"])' "${KEY_JSON}")"
+          PUB_B64="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["public_key_b64"])' "${KEY_JSON}")"
+
           if [[ "${EVENT_NAME}" == "pull_request" ]]; then
-            bash scripts/package-tier2.sh --plugins "${SMOKE_PLUGINS}" --targets linux/amd64 --version 0.0.0-ci --out-dir dist-run1
+            FDBASE_SIGNING_PRIVATE_KEY_B64="${PRIV_B64}" bash scripts/package-tier2.sh \
+              --plugins "${SMOKE_PLUGINS}" --targets linux/amd64 --version 0.0.0-ci --require-signature --out-dir dist-run1
           else
-            bash scripts/package-tier2.sh --plugins "${SMOKE_PLUGINS}" --targets linux/amd64 --version 0.0.0-ci --out-dir dist-run1 &
+            FDBASE_SIGNING_PRIVATE_KEY_B64="${PRIV_B64}" bash scripts/package-tier2.sh \
+              --plugins "${SMOKE_PLUGINS}" --targets linux/amd64 --version 0.0.0-ci --require-signature --out-dir dist-run1 &
             p1=$!
-            bash scripts/package-tier2.sh --plugins "${SMOKE_PLUGINS}" --targets linux/amd64 --version 0.0.0-ci --out-dir dist-run2 &
+            FDBASE_SIGNING_PRIVATE_KEY_B64="${PRIV_B64}" bash scripts/package-tier2.sh \
+              --plugins "${SMOKE_PLUGINS}" --targets linux/amd64 --version 0.0.0-ci --require-signature --out-dir dist-run2 &
             p2=$!
             wait "$p1"
             wait "$p2"
             diff -u dist-run1/SHA256SUMS.txt dist-run2/SHA256SUMS.txt
           fi
-          python3 - <<'PY'
-          import hashlib, json, pathlib, tarfile
 
+          for pkg in dist-run1/*.fdbpkg; do
+            ./bin/fdbpkg-sign verify -archive "${pkg}" -pubkey "${PUB_B64}" -require-signature
+          done
+          python3 scripts/validate_manifests.py --verify-dist dist-run1 --require-signature
+
+          python3 - <<'PY'
+          import os, pathlib, tarfile
           out_dir = pathlib.Path("dist-run1")
           pkgs = sorted(out_dir.glob("*.fdbpkg"))
-          assert len(pkgs) == 46, f"Expected 46 smoke .fdbpkg archives, got {len(pkgs)}"
+          want = int(os.environ["SMOKE_COUNT"])
+          assert len(pkgs) == want, f"Expected {want} smoke .fdbpkg archives, got {len(pkgs)}"
           for pkg in pkgs:
               with tarfile.open(pkg, "r:gz") as tf:
                   names = set(tf.getnames())
-                  assert "sidecar/bin/fdbase-channel-plugin" not in names, f"{pkg.name}: legacy 7-in-1 binary must not be packaged"
-                  assert "checksums.json" in names, f"{pkg.name}: missing checksums.json"
-                  assert "fdbase-extension.json" in names, f"{pkg.name}: missing fdbase-extension.json"
-                  assert "icon.svg" in names, f"{pkg.name}: missing icon.svg"
-                  assert "README.md" in names, f"{pkg.name}: missing README.md"
-                  assert "README.zh-CN.md" in names, f"{pkg.name}: missing README.zh-CN.md"
-                  assert "LICENSE" in names, f"{pkg.name}: missing LICENSE"
-                  sums = json.loads(tf.extractfile("checksums.json").read().decode("utf-8"))
-                  assert sums["algorithm"] == "sha256"
-                  for rel, expected in sums["files"].items():
-                      actual = hashlib.sha256(tf.extractfile(rel).read()).hexdigest()
-                      assert actual == expected, f"{pkg.name}:{rel} checksum mismatch"
-                  print(f"VERIFIED {pkg.name} ({len(sums['files'])} files, {pkg.stat().st_size} bytes)")
+                  assert "sidecar/bin/fdbase-channel-plugin" not in names
+                  for req in ("checksums.json", "signature.ed25519", "package.json", "fdbase-extension.json", "icon.svg", "README.md", "README.zh-CN.md", "LICENSE"):
+                      assert req in names, f"{pkg.name}: missing {req}"
+          print(f"VERIFIED {len(pkgs)} signed Tier 2 .fdbpkg archives.")
           PY
           rm -rf dist-run1 dist-run2

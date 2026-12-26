@@ -1,4 +1,4 @@
-name: Release Plugins (Tier 2 .fdbpkg & Tier 3 OCI)
+name: Release Plugins (Tier 1.5/2 .fdbpkg & Tier 3/D OCI)
 
 on:
   push:
@@ -15,13 +15,18 @@ on:
       version:
         description: "Release version (without leading v)"
         required: true
-        default: "0.9.0"
+        default: "0.16.0"
         type: string
       push_oci:
         description: "Push GHCR multi-arch OCI plugin images"
         required: false
         type: boolean
         default: false
+      dry_run:
+        description: "Dry-run mode (allows unsigned local packaging without publishing)"
+        required: false
+        type: boolean
+        default: true
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -31,12 +36,14 @@ permissions:
   contents: read
 
 jobs:
-  package-tier2:
-    name: Build Per-Arch Tier 2 .fdbpkg Bundles & Publish GitHub Release
+  package-release:
+    name: Build Signed Tier 2 & Tier 1.5 .fdbpkg Bundles + Prebuilt OCI Binaries
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       GOPROXY: https://proxy.golang.org,direct
     outputs:
@@ -44,9 +51,12 @@ jobs:
       plugins: ${{ steps.meta.outputs.plugins }}
       tier2_plugins: ${{ steps.meta.outputs.tier2_plugins }}
       has_tier2: ${{ steps.meta.outputs.has_tier2 }}
+      has_trusted_esm: ${{ steps.meta.outputs.has_trusted_esm }}
+      has_prebuilt_go_oci: ${{ steps.meta.outputs.has_prebuilt_go_oci }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       owner: ${{ steps.meta.outputs.owner }}
       should_push_oci: ${{ steps.meta.outputs.should_push_oci }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
       oci_matrix: ${{ steps.meta.outputs.oci_matrix }}
     steps:
       - name: Checkout repository
@@ -58,18 +68,23 @@ jobs:
           go-version-file: go.mod
           cache: false
 
+      - name: Setup Node 22 (for ext-js-connectors & plugin-tables-pro)
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+
       - name: Restore unified Go cache
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'ext-dify-runtime/go.sum') }}-${{ github.sha }}
+          key: go-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'ext-dify-runtime/go.sum') }}-${{ github.sha }}
           restore-keys: |
-            go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'ext-dify-runtime/go.sum') }}-
-            go-v1-${{ runner.os }}-${{ runner.arch }}-
+            go-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'ext-dify-runtime/go.sum') }}-
+            go-v2-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Resolve release target, SemVer & OCI image matrix
+      - name: Resolve release target, SemVer & OCI image matrix (dynamic from manifests)
         id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -77,311 +92,83 @@ jobs:
           INPUT_PLUGINS: ${{ inputs.plugins }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_PUSH_OCI: ${{ inputs.push_oci }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
           python3 - <<'PY'
-          import json, os, re
+          import json, os, pathlib, re
 
           event = os.environ["EVENT_NAME"]
           ref_name = os.environ["REF_NAME"]
           owner = os.environ.get("GITHUB_REPOSITORY_OWNER", "fdbase").lower()
 
-          all_oci = {
-              "channel-slack": {
-                  "image": "channel-slack",
-                  "pkg": "./channel-slack",
-                  "bin": "channel-slack",
-                  "target": "channel-slack",
-              },
-              "channel-telegram": {
-                  "image": "channel-telegram",
-                  "pkg": "./channel-telegram",
-                  "bin": "channel-telegram",
-                  "target": "channel-telegram",
-              },
-              "channel-dingtalk": {
-                  "image": "channel-dingtalk",
-                  "pkg": "./channel-dingtalk",
-                  "bin": "channel-dingtalk",
-                  "target": "channel-dingtalk",
-              },
-              "channel-wechat-clawbot": {
-                  "image": "channel-wechat-clawbot",
-                  "pkg": "./channel-wechat-clawbot",
-                  "bin": "channel-wechat-clawbot",
-                  "target": "channel-wechat-clawbot",
-              },
-              "channel-discord": {
-                  "image": "channel-discord",
-                  "pkg": "./channel-discord",
-                  "bin": "channel-discord",
-                  "target": "channel-discord",
-              },
-              "channel-whatsapp-cloud": {
-                  "image": "channel-whatsapp-cloud",
-                  "pkg": "./channel-whatsapp-cloud",
-                  "bin": "channel-whatsapp-cloud",
-                  "target": "channel-whatsapp-cloud",
-              },
-              "channel-teams": {
-                  "image": "channel-teams",
-                  "pkg": "./channel-teams",
-                  "bin": "channel-teams",
-                  "target": "channel-teams",
-              },
-              "ext-conn-feishu-docs": {
-                  "image": "ext-conn-feishu-docs",
-                  "pkg": "./ext-conn-feishu-docs",
-                  "bin": "ext-conn-feishu-docs",
-                  "target": "runtime-plugin",
-              },
-              "ext-conn-feishu-bitable": {
-                  "image": "ext-conn-feishu-bitable",
-                  "pkg": "./ext-conn-feishu-bitable",
-                  "bin": "ext-conn-feishu-bitable",
-                  "target": "ext-conn-feishu-bitable",
-              },
-              "ext-conn-notion": {
-                  "image": "ext-conn-notion",
-                  "pkg": "./ext-conn-notion",
-                  "bin": "ext-conn-notion",
-                  "target": "runtime-plugin",
-              },
-              "ext-conn-confluence": {
-                  "image": "ext-conn-confluence",
-                  "pkg": "./ext-conn-confluence",
-                  "bin": "ext-conn-confluence",
-                  "target": "runtime-plugin",
-              },
-              "ext-conn-m365": {
-                  "image": "ext-conn-m365",
-                  "pkg": "./ext-conn-m365",
-                  "bin": "ext-conn-m365",
-                  "target": "ext-conn-m365",
-              },
-              "ext-office-preview": {
-                  "image": "ext-office-preview",
-                  "pkg": "./ext-office-preview",
-                  "bin": "ext-office-preview",
-                  "target": "ext-office-preview",
-              },
-              "ext-office-tools": {
-                  "image": "ext-office-tools",
-                  "pkg": "./ext-office-tools",
-                  "bin": "ext-office-tools",
-                  "target": "ext-office-tools",
-              },
-              "ext-office-refinery-pro": {
-                  "image": "ext-office-refinery-pro",
-                  "pkg": "./ext-office-refinery-pro",
-                  "bin": "ext-office-refinery-pro",
-                  "target": "ext-office-refinery-pro",
-              },
-              "ext-office-wopi": {
-                  "image": "ext-office-wopi",
-                  "pkg": "./ext-office-wopi",
-                  "bin": "ext-office-wopi",
-                  "target": "ext-office-wopi",
-              },
-              "ext-office-wps": {
-                  "image": "ext-office-wps",
-                  "pkg": "./ext-office-wps",
-                  "bin": "ext-office-wps",
-                  "target": "ext-office-wps",
-              },
-              "ext-office-yozo": {
-                  "image": "ext-office-yozo",
-                  "pkg": "./ext-office-yozo",
-                  "bin": "ext-office-yozo",
-                  "target": "ext-office-yozo",
-              },
-              "ext-pm": {
-                  "image": "ext-pm",
-                  "pkg": "./ext-pm",
-                  "bin": "ext-pm",
-                  "target": "ext-pm",
-              },
-              "ext-conn-github": {
-                  "image": "ext-conn-github",
-                  "pkg": "./ext-conn-github",
-                  "bin": "ext-conn-github",
-                  "target": "ext-conn-github",
-              },
-              "ext-conn-linear": {
-                  "image": "ext-conn-linear",
-                  "pkg": "./ext-conn-linear",
-                  "bin": "ext-conn-linear",
-                  "target": "ext-conn-linear",
-              },
-              "ext-conn-jira": {
-                  "image": "ext-conn-jira",
-                  "pkg": "./ext-conn-jira",
-                  "bin": "ext-conn-jira",
-                  "target": "ext-conn-jira",
-              },
-              "ext-conn-feishu-project": {
-                  "image": "ext-conn-feishu-project",
-                  "pkg": "./ext-conn-feishu-project",
-                  "bin": "ext-conn-feishu-project",
-                  "target": "ext-conn-feishu-project",
-                  "context": ".",
-                  "file": "Dockerfile",
-              },
-              "ext-dify-runtime": {
-                  "image": "ext-dify-runtime",
-                  "pkg": "./cmd/fdbase-dify-runtime",
-                  "bin": "fdbase-dify-runtime",
-                  "target": "runtime",
-                  "context": "./ext-dify-runtime",
-                  "file": "./ext-dify-runtime/Dockerfile",
-              },
-              "ext-external-portal": {
-                  "image": "ext-external-portal",
-                  "pkg": "./ext-external-portal",
-                  "bin": "ext-external-portal",
-                  "target": "ext-external-portal",
-              },
-              "ext-matrix-extractor": {
-                  "image": "ext-matrix-extractor",
-                  "pkg": "./ext-matrix-extractor",
-                  "bin": "ext-matrix-extractor",
-                  "target": "ext-matrix-extractor",
-              },
-              "ext-ambient-capture": {
-                  "image": "ext-ambient-capture",
-                  "pkg": "./ext-ambient-capture",
-                  "bin": "ext-ambient-capture",
-                  "target": "ext-ambient-capture",
-              },
-              "ext-atomic-handover": {
-                  "image": "ext-atomic-handover",
-                  "pkg": "./ext-atomic-handover",
-                  "bin": "ext-atomic-handover",
-                  "target": "ext-atomic-handover",
-              },
-              "ext-ceo-cockpit": {
-                  "image": "ext-ceo-cockpit",
-                  "pkg": "./ext-ceo-cockpit",
-                  "bin": "ext-ceo-cockpit",
-                  "target": "ext-ceo-cockpit",
-              },
-              "ext-scenario-sandbox": {
-                  "image": "ext-scenario-sandbox",
-                  "pkg": "./ext-scenario-sandbox",
-                  "bin": "ext-scenario-sandbox",
-                  "target": "ext-scenario-sandbox",
-              },
-              "ext-approval-flow": {
-                  "image": "ext-approval-flow",
-                  "pkg": "./ext-approval-flow",
-                  "bin": "ext-approval-flow",
-                  "target": "ext-approval-flow",
-              },
-              "ext-ai-exam-bench": {
-                  "image": "ext-ai-exam-bench",
-                  "pkg": "./ext-ai-exam-bench",
-                  "bin": "ext-ai-exam-bench",
-                  "target": "ext-ai-exam-bench",
-              },
-              "ext-ai-ledger": {
-                  "image": "ext-ai-ledger",
-                  "pkg": "./ext-ai-ledger",
-                  "bin": "ext-ai-ledger",
-                  "target": "ext-ai-ledger",
-              },
-              "ext-erp-sync": {
-                  "image": "ext-erp-sync",
-                  "pkg": "./ext-erp-sync",
-                  "bin": "ext-erp-sync",
-                  "target": "ext-erp-sync",
-              },
-              "channel-feishu": {
-                  "image": "channel-feishu",
-                  "pkg": "./channel-feishu",
-                  "bin": "channel-feishu",
-                  "target": "channel-feishu",
-              },
-              "channel-wecom": {
-                  "image": "channel-wecom",
-                  "pkg": "./channel-wecom",
-                  "bin": "channel-wecom",
-                  "target": "channel-wecom",
-              },
-              "channel-email": {
-                  "image": "channel-email",
-                  "pkg": "./channel-email",
-                  "bin": "channel-email",
-                  "target": "channel-email",
-              },
-              "ext-conn-gdrive": {
-                  "image": "ext-conn-gdrive",
-                  "pkg": "./ext-conn-gdrive",
-                  "bin": "ext-conn-gdrive",
-                  "target": "ext-conn-gdrive",
-              },
-              "ext-conn-feishu-drive": {
-                  "image": "ext-conn-feishu-drive",
-                  "pkg": "./ext-conn-feishu-drive",
-                  "bin": "ext-conn-feishu-drive",
-                  "target": "ext-conn-feishu-drive",
-              },
-              "ext-tencent-meeting": {
-                  "image": "ext-tencent-meeting",
-                  "pkg": "./ext-tencent-meeting",
-                  "bin": "ext-tencent-meeting",
-                  "target": "ext-tencent-meeting",
-              },
-              "ext-webhook-ingest": {
-                  "image": "ext-webhook-ingest",
-                  "pkg": "./ext-webhook-ingest",
-                  "bin": "ext-webhook-ingest",
-                  "target": "ext-webhook-ingest",
-              },
-              "ext-slides": {
-                  "image": "ext-slides",
-                  "pkg": "./ext-slides",
-                  "bin": "ext-slides",
-                  "target": "ext-slides",
-              },
-              "ext-doc": {
-                  "image": "ext-doc",
-                  "pkg": "./ext-doc",
-                  "bin": "ext-doc",
-                  "target": "ext-doc",
-              },
-              "ext-whiteboard": {
-                  "image": "ext-whiteboard",
-                  "pkg": "./ext-whiteboard",
-                  "bin": "ext-whiteboard",
-                  "target": "ext-whiteboard",
-              },
-              "ext-sheet": {
-                  "image": "ext-sheet",
-                  "pkg": "./ext-sheet",
-                  "bin": "ext-sheet",
-                  "target": "ext-sheet",
-              },
-              "ext-mail-archive": {
-                  "image": "ext-mail-archive",
-                  "pkg": "./ext-mail-archive",
-                  "bin": "ext-mail-archive",
-                  "target": "ext-mail-archive",
-              },
-          }
-          for entry in all_oci.values():
-              entry.setdefault("context", ".")
-              entry.setdefault("file", "Dockerfile")
+          container_only = {"ext-dify-runtime", "ext-js-connectors"}
+          trusted_esm_only = {"plugin-tables-pro"}
 
-          container_only = {"ext-dify-runtime"}
+          # Dynamically discover all 49 plugins from on-disk manifests so no plugin can drift out of release.yml.
+          all_oci = {}
+          for mpath in sorted(pathlib.Path(".").glob("*/fdbase-extension.json")):
+              slug = mpath.parent.name
+              doc = json.loads(mpath.read_text(encoding="utf-8"))
+              tier = (doc.get("runtime") or {}).get("tier")
+              if slug in trusted_esm_only:
+                  continue
+              if slug == "ext-dify-runtime":
+                  all_oci[slug] = {
+                      "image": "ext-dify-runtime",
+                      "pkg": "./cmd/fdbase-dify-runtime",
+                      "bin": "fdbase-dify-runtime",
+                      "target": "runtime",
+                      "context": "./ext-dify-runtime",
+                      "file": "./ext-dify-runtime/Dockerfile",
+                      "mode": "dockerfile",
+                      "platforms": "linux/amd64,linux/arm64",
+                  }
+              elif slug == "ext-js-connectors":
+                  all_oci[slug] = {
+                      "image": "ext-js-connectors",
+                      "pkg": "./ext-js-connectors",
+                      "bin": "ext-js-connectors",
+                      "target": "runtime",
+                      "context": "./ext-js-connectors",
+                      "file": "./ext-js-connectors/Dockerfile",
+                      "mode": "dockerfile",
+                      "platforms": "linux/amd64,linux/arm64",
+                  }
+              elif slug == "ext-local-asr":
+                  all_oci[slug] = {
+                      "image": "ext-local-asr",
+                      "pkg": "./ext-local-asr",
+                      "bin": "ext-local-asr",
+                      "target": "runtime",
+                      "context": "./ext-local-asr",
+                      "file": "./ext-local-asr/Dockerfile",
+                      "mode": "dockerfile",
+                      "platforms": "linux/amd64,linux/arm64",
+                  }
+              elif tier == "sidecar" and (mpath.parent / "main.go").is_file():
+                  # Prebuilt zero-QEMU binary-to-OCI assembly via Dockerfile target=runtime-prebuilt.
+                  all_oci[slug] = {
+                      "image": slug,
+                      "pkg": f"./{slug}",
+                      "bin": slug,
+                      "target": "runtime-prebuilt",
+                      "context": ".",
+                      "file": "Dockerfile",
+                      "mode": "prebuilt",
+                      "platforms": "linux/amd64,linux/arm64",
+                  }
 
           if event == "workflow_dispatch":
               plugins = (os.environ.get("INPUT_PLUGINS") or "all").strip()
               version = (os.environ.get("INPUT_VERSION") or "").strip().lstrip("v")
-              push_oci = (os.environ.get("INPUT_PUSH_OCI") or "false").lower() == "true"
+              dry_run = (os.environ.get("INPUT_DRY_RUN") or "true").lower() == "true"
+              push_oci = (os.environ.get("INPUT_PUSH_OCI") or "false").lower() == "true" and not dry_run
           else:
+              dry_run = False
               if "/v" in ref_name:
                   slug, version = ref_name.rsplit("/v", 1)
                   plugins = slug.strip()
-                  push_oci = plugins.startswith("channel-") or plugins in all_oci
+                  push_oci = plugins in all_oci
               else:
                   plugins = "all"
                   version = ref_name.lstrip("v")
@@ -391,44 +178,49 @@ jobs:
               raise SystemExit(f"ERROR: invalid SemVer version '{version}'")
 
           if plugins == "all":
-              oci_list = list(all_oci.values())
+              oci_list = [all_oci[k] for k in sorted(all_oci)]
               tier2_plugins = "all"
+              has_trusted_esm = True
           else:
               selected = [p.strip() for p in plugins.split(",") if p.strip()]
               for slug in selected:
                   if not re.fullmatch(r"[a-z0-9-]+", slug):
                       raise SystemExit(f"ERROR: invalid plugin slug '{slug}'")
-              tier2_selected = [p for p in selected if p not in container_only]
+              tier2_selected = [p for p in selected if p not in container_only and p not in trusted_esm_only]
               tier2_plugins = ",".join(tier2_selected)
+              has_trusted_esm = any(p in trusted_esm_only for p in selected)
               seen = set()
               oci_list = []
               for slug in selected:
-                  key = slug
-                  if key in all_oci and all_oci[key]["image"] not in seen:
-                      seen.add(all_oci[key]["image"])
-                      oci_list.append(all_oci[key])
+                  if slug in all_oci and all_oci[slug]["image"] not in seen:
+                      seen.add(all_oci[slug]["image"])
+                      oci_list.append(all_oci[slug])
 
           has_tier2 = bool(tier2_plugins)
           should_push_oci = push_oci and len(oci_list) > 0
+          has_prebuilt_go_oci = should_push_oci and any(e["mode"] == "prebuilt" for e in oci_list)
           is_prerelease = "-" in version
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"plugins={plugins}\n")
               fh.write(f"tier2_plugins={tier2_plugins}\n")
               fh.write(f"has_tier2={'true' if has_tier2 else 'false'}\n")
+              fh.write(f"has_trusted_esm={'true' if has_trusted_esm else 'false'}\n")
+              fh.write(f"has_prebuilt_go_oci={'true' if has_prebuilt_go_oci else 'false'}\n")
               fh.write(f"version={version}\n")
               fh.write(f"is_prerelease={'true' if is_prerelease else 'false'}\n")
               fh.write(f"owner={owner}\n")
+              fh.write(f"dry_run={'true' if dry_run else 'false'}\n")
               fh.write(f"should_push_oci={'true' if should_push_oci else 'false'}\n")
               fh.write(f"oci_matrix={json.dumps(oci_list, separators=(',', ':'))}\n")
 
           print(
               f"Resolved release: owner={owner} plugins={plugins} tier2={tier2_plugins or '(none)'} "
-              f"version={version} prerelease={is_prerelease} push_oci={should_push_oci} oci_count={len(oci_list)}"
+              f"esm={has_trusted_esm} version={version} dry_run={dry_run} push_oci={should_push_oci} oci_count={len(oci_list)}"
           )
           PY
 
-      - name: Run vet, race test & manifest gate
+      - name: Run full vet, race tests, Node/Python suites & manifest gate
         run: |
           set -euo pipefail
           for gm in go.mod ext-dify-runtime/go.mod; do
@@ -440,35 +232,110 @@ jobs:
           CGO_ENABLED=0 go vet ./...
           go test -race -count=1 ./...
           (cd ext-dify-runtime && CGO_ENABLED=0 go vet ./... && go test -race -count=1 ./...)
+          (cd ext-js-connectors && node --test test/*.test.ts)
+          node --test plugin-tables-pro/test/plugin.test.mjs
           python3 scripts/validate_manifests.py
+          python3 -m unittest discover -s scripts -p "test_*.py" -v
 
-      - name: Package per-arch Tier 2 .fdbpkg bundles (linux-amd64, linux-arm64, darwin-arm64)
-        if: steps.meta.outputs.has_tier2 == 'true'
+      - name: Package signed per-arch Tier 2 .fdbpkg & Tier 1.5 Trusted ESM bundles
         env:
           TIER2_PLUGINS: ${{ steps.meta.outputs.tier2_plugins }}
+          HAS_TIER2: ${{ steps.meta.outputs.has_tier2 }}
+          HAS_TRUSTED_ESM: ${{ steps.meta.outputs.has_trusted_esm }}
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          DRY_RUN: ${{ steps.meta.outputs.dry_run }}
+          FDBASE_SIGNING_PRIVATE_KEY_B64: ${{ secrets.FDBASE_SIGNING_PRIVATE_KEY_B64 }}
+          FDBASE_TRUSTED_ESM_PRIVATE_KEY_PEM: ${{ secrets.FDBASE_TRUSTED_ESM_PRIVATE_KEY_PEM }}
         run: |
           set -euo pipefail
-          rm -rf dist
-          bash scripts/package-tier2.sh \
-            --plugins "${TIER2_PLUGINS}" \
-            --targets "linux/amd64,linux/arm64,darwin/arm64" \
-            --version "${RELEASE_VERSION}" \
-            --out-dir dist
+          rm -rf dist .prebuilt-oci
+          mkdir -p dist .prebuilt-oci
+
+          SIGN_ARGS=()
+          if [[ "${DRY_RUN}" != "true" ]]; then
+            # Fail closed on all real releases if Ed25519 signing key is absent.
+            SIGN_ARGS+=(--require-signature)
+          elif [[ -n "${FDBASE_SIGNING_PRIVATE_KEY_B64}" || -n "${FDBASE_TRUSTED_ESM_PRIVATE_KEY_PEM}" ]]; then
+            SIGN_ARGS+=(--require-signature)
+          fi
+
+          if [[ "${HAS_TIER2}" == "true" ]]; then
+            bash scripts/package-tier2.sh \
+              --plugins "${TIER2_PLUGINS}" \
+              --targets "linux/amd64,linux/arm64,darwin/arm64" \
+              --version "${RELEASE_VERSION}" \
+              --out-dir dist \
+              --emit-binaries .prebuilt-oci \
+              "${SIGN_ARGS[@]}"
+          fi
+
+          if [[ "${HAS_TRUSTED_ESM}" == "true" ]]; then
+            ESM_VERSION_ARGS=()
+            if [[ "${TIER2_PLUGINS}" == "" ]]; then
+              ESM_VERSION_ARGS=(--version "${RELEASE_VERSION}")
+            fi
+            bash scripts/package-trusted-esm.sh \
+              --plugin plugin-tables-pro \
+              "${ESM_VERSION_ARGS[@]}" \
+              --out-dir dist \
+              "${SIGN_ARGS[@]}"
+          fi
+
+          # Recompute unified SHA256SUMS.txt covering every .fdbpkg archive in dist/.
+          python3 - dist <<'PY'
+          import hashlib, os, sys
+          out_dir = sys.argv[1]
+          pkgs = sorted(f for f in os.listdir(out_dir) if f.endswith(".fdbpkg"))
+          lines = []
+          for name in pkgs:
+              h = hashlib.sha256()
+              with open(os.path.join(out_dir, name), "rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              lines.append(f"{h.hexdigest()}  {name}")
+          with open(os.path.join(out_dir, "SHA256SUMS.txt"), "w", encoding="utf-8") as f:
+              f.write("\n".join(lines) + ("\n" if lines else ""))
+          print(f"WROTE unified SHA256SUMS.txt ({len(lines)} archive(s))")
+          PY
+
+          if [[ "${HAS_TIER2}" == "true" || "${HAS_TRUSTED_ESM}" == "true" ]]; then
+            if [[ "${DRY_RUN}" != "true" ]]; then
+              python3 scripts/validate_manifests.py --verify-dist dist --require-signature
+            else
+              python3 scripts/validate_manifests.py --verify-dist dist
+            fi
+          fi
           ls -lh dist/
           cat dist/SHA256SUMS.txt
 
-      - name: Upload Tier 2 .fdbpkg artifacts
-        if: steps.meta.outputs.has_tier2 == 'true'
+      - name: Upload prebuilt Linux static binaries for zero-QEMU OCI assembly
+        if: steps.meta.outputs.has_prebuilt_go_oci == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fdbase-plugins-tier2-${{ steps.meta.outputs.version }}
+          name: fdbase-plugins-prebuilt-oci-${{ steps.meta.outputs.version }}
+          path: .prebuilt-oci/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Attest SLSA build provenance for .fdbpkg release archives
+        if: startsWith(github.ref, 'refs/tags/') && (steps.meta.outputs.has_tier2 == 'true' || steps.meta.outputs.has_trusted_esm == 'true')
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            dist/*.fdbpkg
+            dist/SHA256SUMS.txt
+
+      - name: Upload .fdbpkg release artifacts
+        if: steps.meta.outputs.has_tier2 == 'true' || steps.meta.outputs.has_trusted_esm == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fdbase-plugins-dist-${{ steps.meta.outputs.version }}
           path: dist/*
           if-no-files-found: error
           retention-days: 14
 
       - name: Publish GitHub Release on tag push
-        if: startsWith(github.ref, 'refs/tags/') && steps.meta.outputs.has_tier2 == 'true'
+        if: startsWith(github.ref, 'refs/tags/') && (steps.meta.outputs.has_tier2 == 'true' || steps.meta.outputs.has_trusted_esm == 'true')
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ github.ref_name }}
@@ -482,23 +349,41 @@ jobs:
             dist/SHA256SUMS.txt
 
   publish-oci:
-    name: Build & Push ghcr.io/${{ needs.package-tier2.outputs.owner }}/${{ matrix.image }}
-    needs: [package-tier2]
-    if: needs.package-tier2.outputs.should_push_oci == 'true'
+    name: Assemble & Push ghcr.io/${{ needs.package-release.outputs.owner }}/${{ matrix.image }}
+    needs: [package-release]
+    if: needs.package-release.outputs.should_push_oci == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson(needs.package-tier2.outputs.oci_matrix) }}
+        include: ${{ fromJson(needs.package-release.outputs.oci_matrix) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 1
 
-      - name: Set up QEMU
+      - name: Download prebuilt static binaries (zero-QEMU binary-to-OCI assembly)
+        if: matrix.mode == 'prebuilt'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fdbase-plugins-prebuilt-oci-${{ needs.package-release.outputs.version }}
+          path: .prebuilt-oci
+
+      - name: Restore executable permissions on downloaded prebuilt binaries
+        if: matrix.mode == 'prebuilt'
+        run: |
+          set -euo pipefail
+          find .prebuilt-oci -type f -name fdbase-plugin -exec chmod 0755 {} +
+
+      - name: Set up QEMU (non-Go multi-arch Tier D Dockerfiles only)
+        if: matrix.mode != 'prebuilt'
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
@@ -514,13 +399,14 @@ jobs:
       - name: Compute OCI image tags
         id: tags
         env:
-          OWNER: ${{ needs.package-tier2.outputs.owner }}
+          OWNER: ${{ needs.package-release.outputs.owner }}
           IMAGE: ${{ matrix.image }}
-          VERSION: ${{ needs.package-tier2.outputs.version }}
-          IS_PRE: ${{ needs.package-tier2.outputs.is_prerelease }}
+          VERSION: ${{ needs.package-release.outputs.version }}
+          IS_PRE: ${{ needs.package-release.outputs.is_prerelease }}
         run: |
           set -euo pipefail
           {
+            echo "image_name=ghcr.io/${OWNER}/${IMAGE}"
             echo "tags<<EOF"
             echo "ghcr.io/${OWNER}/${IMAGE}:${VERSION}"
             if [[ "${IS_PRE}" != "true" ]]; then
@@ -529,35 +415,43 @@ jobs:
             echo "EOF"
           } >> "${GITHUB_OUTPUT}"
 
-      - name: Build and push multi-arch OCI image (linux/amd64, linux/arm64)
+      - name: Build and push multi-arch OCI image (${{ matrix.platforms }})
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
           target: ${{ matrix.target }}
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ matrix.platforms }}
           push: true
           provenance: mode=max
           sbom: true
           build-args: |
-            VERSION=${{ needs.package-tier2.outputs.version }}
+            VERSION=${{ needs.package-release.outputs.version }}
             PLUGIN_PKG=${{ matrix.pkg }}
             PLUGIN_BIN=${{ matrix.bin }}
+            PREBUILT_DIR=.prebuilt-oci
           tags: ${{ steps.tags.outputs.tags }}
           labels: |
-            org.opencontainers.image.version=${{ needs.package-tier2.outputs.version }}
+            org.opencontainers.image.version=${{ needs.package-release.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=Apache-2.0
           cache-from: type=gha,scope=plugin-${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=plugin-${{ matrix.image }}
 
+      - name: Attest SLSA build provenance for OCI image
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ steps.tags.outputs.image_name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
       - name: Record published OCI digest
         env:
-          OWNER: ${{ needs.package-tier2.outputs.owner }}
+          OWNER: ${{ needs.package-release.outputs.owner }}
           IMAGE: ${{ matrix.image }}
-          VERSION: ${{ needs.package-tier2.outputs.version }}
+          VERSION: ${{ needs.package-release.outputs.version }}
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           echo "OCI_PUBLISHED ghcr.io/${OWNER}/${IMAGE}:${VERSION} ${DIGEST}"
