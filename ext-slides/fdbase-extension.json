@@ -150,7 +150,7 @@
           "web",
           "desktop"
         ],
-        "mobile_fallback": "tone_ir",
+        "mobile_fallback": "tone_ir_compact",
         "tone_ir_endpoint": "/api/v1/ext/routes/ext-slides/mobile-view",
         "api_base": "/api/v1/ext/routes/ext-slides",
         "static_base": "/apps/ext-slides",
@@ -186,7 +186,7 @@
           "web",
           "desktop"
         ],
-        "mobile_fallback": "tone_ir",
+        "mobile_fallback": "tone_ir_compact",
         "tone_ir_endpoint": "/api/v1/ext/routes/ext-slides/mobile-view",
         "api_base": "/api/v1/ext/routes/ext-slides",
         "static_base": "/apps/ext-slides"

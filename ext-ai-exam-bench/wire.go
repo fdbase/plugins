@@ -212,7 +212,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 	}
 
 	if cleanPath == "/mobile/summary" && method == http.MethodGet {
-		return p.handleMobileSummary(ctx, req.Principal), nil
+		return p.handleMobileSummary(ctx, req.Principal, req.Query), nil
 	}
 
 	requireReadCtx := func() (context.Context, *wireclient.HTTPInvokeResult) {

@@ -16,8 +16,9 @@ import (
 const matrixMobileMaxItems = 10
 
 // handleMobileSummary serves GET /mobile/summary (host proxy: /api/v1/ext/routes/ext-matrix-extractor/mobile/summary)
-// returning a tenant-scoped, RBAC-checked, XSS-sanitized `tone.blocks/v1` L1 mobile summary card.
-func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal, q url.Values) wireclient.HTTPInvokeResult {
+// returning a tenant-scoped, RBAC-checked, XSS-sanitized `tone.blocks/v1` mobile summary card by default,
+// or a validated `tone.blocks/v2` document with declarative `data_query` and `action_submit` when `?schema=v2` is requested.
+func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal, rawQuery string) wireclient.HTTPInvokeResult {
 	if err := appstorekit.RequireReadAccess(principal); err != nil {
 		return httpErrorResponse(err)
 	}
@@ -26,6 +27,7 @@ func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Princ
 		return httpErrorResponse(err)
 	}
 
+	q, _ := url.ParseQuery(rawQuery)
 	queryFilter := strings.ToLower(strings.TrimSpace(q.Get("q")))
 	allSummaries := p.store.List(tenantCtx, scope)
 
@@ -159,5 +161,34 @@ func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Princ
 		"展示当前空间内批量文档对照表数量、已核对文档数与高风险条款红线摘要。",
 		children,
 	)
+	if appstorekit.IsToneIRV2(rawQuery) {
+		slug := strings.TrimSpace(p.cfg.Slug)
+		if slug == "" {
+			slug = "ext-matrix-extractor"
+		}
+		matricesRoute := fmt.Sprintf("/api/v1/ext/routes/%s/matrices", slug)
+		v2Doc, err := appstorekit.UpgradeMobileSummaryToV2(
+			doc,
+			&extsdk.ToneDataQuery{
+				Source:         matricesRoute,
+				Method:         "GET",
+				FieldKeys:      []string{"fld_matrix_total", "fld_doc_total", "fld_high_risk_rows", "fld_risky_matrices"},
+				RefreshSeconds: 30,
+			},
+			"matrix_create_action_form",
+			"新建批量合同对照表",
+			&extsdk.ToneActionSubmit{
+				Target:         matricesRoute,
+				Method:         "POST",
+				ConfirmMessage: "确认提交文档并执行批量条款抽取与红线扫描？",
+				PayloadFields:  []string{"fld_matrix_name", "fld_doc_content", "fld_schema_preset"},
+				RefreshQueries: []string{matricesRoute},
+			},
+		)
+		if err != nil {
+			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"error": "failed to build tone.blocks/v2 summary"})
+		}
+		return wireclient.JSONResponse(http.StatusOK, v2Doc)
+	}
 	return wireclient.JSONResponse(http.StatusOK, doc)
 }

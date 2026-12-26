@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
+	"github.com/fdbase/fdbase/server/pkg/extsdk/netsec"
 	"golang.org/x/net/http/httpproxy"
 )
 
@@ -30,9 +31,7 @@ const (
 )
 
 var (
-	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
-	benchmarkPrefix = netip.MustParsePrefix("198.18.0.0/15")
-	awsMetaV6       = netip.MustParseAddr("fd00:ec2::254")
+	awsMetaV6 = netip.MustParseAddr("fd00:ec2::254")
 
 	reAuthHeader   = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*)?(bearer|basic)\s+[A-Za-z0-9._~+/=-]+`)
 	reCookieHeader = regexp.MustCompile(`(?i)(set-cookie|cookie)\s*[:=]\s*[^\r\n]+`)
@@ -90,24 +89,15 @@ func IsMetadataIP(addr netip.Addr) bool {
 		addr == awsMetaV6
 }
 
-// IsBlockedIP returns true for any IP that must not be reached by public outbound traffic:
-// loopback, RFC1918/ULA private, link-local/cloud metadata (169.254.0.0/16, fe80::/10, fd00:ec2::254),
-// CGNAT (100.64.0.0/10), multicast, unspecified, benchmark, and non-global-unicast ranges.
+// IsBlockedIP delegates to extsdk/netsec.IsForbiddenIP for loopback, RFC1918/ULA private,
+// link-local/cloud metadata (169.254.0.0/16, fe80::/10, fd00:ec2::254), CGNAT (100.64.0.0/10),
+// multicast, unspecified, benchmark, and non-global-unicast ranges.
 func IsBlockedIP(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return true
 	}
 	addr = addr.Unmap()
-	if addr.IsLoopback() ||
-		addr.IsPrivate() ||
-		IsMetadataIP(addr) ||
-		!addr.IsGlobalUnicast() {
-		return true
-	}
-	if cgnatPrefix.Contains(addr) || benchmarkPrefix.Contains(addr) {
-		return true
-	}
-	return false
+	return netsec.IsForbiddenIP(addr) || !addr.IsGlobalUnicast()
 }
 
 // IsMetadataHost returns true for well-known cloud metadata hostnames or metadata IP literals.
@@ -125,20 +115,10 @@ func IsMetadataHost(host string) bool {
 	return false
 }
 
-// IsForbiddenHost returns true for empty, localhost, cloud metadata, or non-public literal IP hosts.
+// IsForbiddenHost delegates to extsdk/netsec.IsForbiddenHost for empty, localhost,
+// mDNS, cloud metadata, or non-public literal IP hosts.
 func IsForbiddenHost(host string) bool {
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if h == "" {
-		return true
-	}
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") ||
-		h == "metadata.google.internal" || h == "metadata.goog" || h == "instance-data" {
-		return true
-	}
-	if ip, err := netip.ParseAddr(h); err == nil {
-		return IsBlockedIP(ip)
-	}
-	return false
+	return netsec.IsForbiddenHost(host)
 }
 
 // normalizeHostPort returns a lowercased canonical host:port string, applying default scheme ports.
@@ -168,21 +148,29 @@ func normalizeHostPort(scheme, hostport string) (string, bool) {
 	return net.JoinHostPort(host, port), true
 }
 
+func parseProxyURL(raw string) *url.URL {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || strings.TrimSpace(u.Host) == "" {
+		return nil
+	}
+	return u
+}
+
 // configuredProxyTargets collects normalized host:port targets from environment proxy variables
 // (HTTP_PROXY, HTTPS_PROXY, FDBASE_NETSEC_PROXY, and lowercase equivalents).
 func configuredProxyTargets() []string {
 	var out []string
 	seen := make(map[string]struct{}, 4)
 	addRaw := func(raw string) {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			return
-		}
-		if !strings.Contains(raw, "://") {
-			raw = "http://" + raw
-		}
-		u, err := url.Parse(raw)
-		if err != nil || u.Host == "" {
+		u := parseProxyURL(raw)
+		if u == nil {
 			return
 		}
 		if norm, ok := normalizeHostPort(u.Scheme, u.Host); ok {
@@ -224,11 +212,53 @@ func isConfiguredProxyAddress(address string, extraAllowed ...string) bool {
 	return false
 }
 
-// ProxyFunc returns a hardened Proxy function for http.Transport.
-// When allowPrivate is false, it validates that the request's destination URL is not a
-// forbidden host (localhost/private literal IP/cloud metadata) and does not directly target
-// the configured proxy host:port itself, before resolving the environment proxy (HTTP_PROXY /
-// HTTPS_PROXY / NO_PROXY) dynamically.
+func dialOptionsFromEnv(dialer *net.Dialer, allowPrivate bool, extraProxy string) (netsec.DialOptions, bool) {
+	opts := netsec.DialOptions{
+		AllowPrivate: allowPrivate,
+		DialTimeout:  5 * time.Second,
+		KeepAlive:    30 * time.Second,
+	}
+	if dialer != nil {
+		if dialer.Timeout > 0 {
+			opts.DialTimeout = dialer.Timeout
+		}
+		if dialer.KeepAlive > 0 {
+			opts.KeepAlive = dialer.KeepAlive
+		}
+		opts.BaseDialContext = dialer.DialContext
+	}
+
+	envCfg := httpproxy.FromEnvironment()
+	netsecProxy := parseProxyURL(os.Getenv("FDBASE_NETSEC_PROXY"))
+	if opts.ProxyURL == nil && strings.TrimSpace(extraProxy) != "" {
+		opts.ProxyURL = parseProxyURL(extraProxy)
+	}
+	if opts.ProxyURL == nil && netsecProxy != nil {
+		opts.ProxyURL = netsecProxy
+	}
+	hasDynamicEnvProxy := strings.TrimSpace(envCfg.HTTPProxy) != "" || strings.TrimSpace(envCfg.HTTPSProxy) != ""
+	if !hasDynamicEnvProxy && opts.ProxyURL == nil {
+		// Avoid invoking stdlib http.ProxyFromEnvironment (process-global sync.Once) when no proxy env is active.
+		opts.DisableEnvProxy = true
+		return opts, false
+	}
+	if opts.ProxyURL == nil && strings.TrimSpace(envCfg.NoProxy) == "" {
+		httpU := parseProxyURL(envCfg.HTTPProxy)
+		httpsU := parseProxyURL(envCfg.HTTPSProxy)
+		switch {
+		case httpU != nil && (httpsU == nil || httpU.String() == httpsU.String()):
+			opts.ProxyURL = httpU
+		case httpsU != nil && httpU == nil:
+			opts.ProxyURL = httpsU
+		}
+	}
+	return opts, hasDynamicEnvProxy || netsecProxy != nil
+}
+
+// ProxyFunc returns a hardened Proxy function for http.Transport backed by extsdk/netsec.
+// When allowPrivate is false, it enforces extsdk/netsec.ValidateEgressHost (blocking localhost,
+// private literal IPs, cloud metadata) and blocks direct requests targeting the configured proxy
+// host:port itself, before resolving HTTP_PROXY / HTTPS_PROXY / NO_PROXY / FDBASE_NETSEC_PROXY dynamically.
 func ProxyFunc(allowPrivate bool) func(*http.Request) (*url.URL, error) {
 	return func(req *http.Request) (*url.URL, error) {
 		if req == nil || req.URL == nil {
@@ -236,28 +266,31 @@ func ProxyFunc(allowPrivate bool) func(*http.Request) (*url.URL, error) {
 		}
 		if !allowPrivate {
 			host := req.URL.Hostname()
-			if IsForbiddenHost(host) {
-				return nil, fmt.Errorf("%w: forbidden host %q", ErrForbiddenTarget, host)
+			if err := netsec.ValidateEgressHost(host, nil, false); err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrForbiddenTarget, err)
 			}
-		}
-		proxyURL, err := httpproxy.FromEnvironment().ProxyFunc()(req.URL)
-		if err != nil {
-			return nil, err
-		}
-		if !allowPrivate {
 			reqTarget, ok := normalizeHostPort(req.URL.Scheme, req.URL.Host)
 			if ok && isConfiguredProxyAddress(reqTarget) {
 				return nil, fmt.Errorf("%w: direct request to proxy endpoint %q blocked", ErrForbiddenTarget, req.URL.Host)
+			}
+		}
+		envCfg := httpproxy.FromEnvironment()
+		proxyURL, err := envCfg.ProxyFunc()(req.URL)
+		if err != nil {
+			return nil, err
+		}
+		if proxyURL == nil {
+			if np := parseProxyURL(os.Getenv("FDBASE_NETSEC_PROXY")); np != nil {
+				return np, nil
 			}
 		}
 		return proxyURL, nil
 	}
 }
 
-// SafeDialContext returns a CONNECT-proxy-aware DialContext that enforces strict SSRF,
-// private-IP, cloud-metadata, and DNS-rebinding protections on direct dials while exempting
-// dialing the configured HTTP/HTTPS proxy host:port so ProxyFromEnvironment + SafeDialContext
-// compose cleanly without deadlocking on loopback/RFC1918 proxies (e.g. fdbase-netsec:3128).
+// SafeDialContext delegates CONNECT-proxy-aware SSRF, private-IP, cloud-metadata, and
+// anti-DNS-rebinding dialing directly to extsdk/netsec.SafeDialContext while preserving
+// support for FDBASE_NETSEC_PROXY and explicit allowedProxyAddrs.
 func SafeDialContext(dialer *net.Dialer, allowPrivate bool, allowedProxyAddrs ...string) func(ctx context.Context, network, address string) (net.Conn, error) {
 	if dialer == nil {
 		dialer = &net.Dialer{
@@ -265,76 +298,49 @@ func SafeDialContext(dialer *net.Dialer, allowPrivate bool, allowedProxyAddrs ..
 			KeepAlive: 30 * time.Second,
 		}
 	}
+	var firstExtra string
+	if len(allowedProxyAddrs) > 0 {
+		firstExtra = allowedProxyAddrs[0]
+	}
+	opts, _ := dialOptionsFromEnv(dialer, allowPrivate, firstExtra)
+	sdkDial := netsec.SafeDialContext(opts)
+
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		if allowPrivate {
 			return dialer.DialContext(ctx, network, address)
 		}
-		host, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, fmt.Errorf("invalid dial address %q", address)
-		}
-		// Exempt the explicitly configured HTTP/HTTPS CONNECT proxy host:port from private-IP blocking.
-		// Direct requests targeting the proxy itself are already rejected by ProxyFunc(false).
-		if isConfiguredProxyAddress(address, allowedProxyAddrs...) {
+		if len(allowedProxyAddrs) > 0 && isConfiguredProxyAddress(address, allowedProxyAddrs...) {
 			return dialer.DialContext(ctx, network, address)
 		}
-		if IsForbiddenHost(host) {
-			return nil, fmt.Errorf("outbound connection to forbidden host %q blocked", host)
-		}
-		if ip, err := netip.ParseAddr(host); err == nil {
-			if IsBlockedIP(ip) {
-				return nil, fmt.Errorf("outbound connection to non-public IP %s blocked", ip.String())
-			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
-		}
-		resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-		if err != nil {
-			return nil, fmt.Errorf("dns lookup failed for %q: %w", host, err)
-		}
-		if len(resolved) == 0 {
-			return nil, fmt.Errorf("dns lookup returned no addresses for %q", host)
-		}
-		safeIPs := make([]netip.Addr, 0, len(resolved))
-		for _, r := range resolved {
-			addr, ok := netip.AddrFromSlice(r.IP)
-			if !ok || IsBlockedIP(addr) {
-				return nil, fmt.Errorf("outbound connection to resolved private/metadata IP for %q blocked", host)
-			}
-			safeIPs = append(safeIPs, addr.Unmap())
-		}
-		var lastErr error
-		for _, ip := range safeIPs {
-			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-			if dialErr == nil {
-				return conn, nil
-			}
-			lastErr = dialErr
-		}
-		return nil, lastErr
+		return sdkDial(ctx, network, address)
 	}
 }
 
-// NewHardenedTransport returns an http.Transport with CONNECT-proxy-aware SSRF defense,
-// TLS >= 1.2, and conservative connection pool & header timeouts.
+// NewHardenedTransport delegates transport construction directly to extsdk/netsec.NewHardenedTransport,
+// adding TLS >= 1.2, conservative idle pool sizing, response header timeouts, and dynamic env proxy
+// resolution (avoiding stdlib http.ProxyFromEnvironment sync.Once caching across test env changes).
 func NewHardenedTransport(allowPrivate bool) *http.Transport {
 	dialer := &net.Dialer{
 		Timeout:   5 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
-	return &http.Transport{
-		Proxy:                 ProxyFunc(allowPrivate),
-		DialContext:           SafeDialContext(dialer, allowPrivate),
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          32,
-		MaxIdleConnsPerHost:   8,
-		IdleConnTimeout:       60 * time.Second,
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: 15 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-		},
+	opts, hasProxy := dialOptionsFromEnv(dialer, allowPrivate, "")
+	tr := netsec.NewHardenedTransport(opts)
+	if hasProxy && opts.ProxyURL == nil {
+		// Multi-proxy or NO_PROXY env configuration: attach dynamic SSRF-guarded proxy resolver
+		// while keeping extsdk/netsec.SafeDialContext for connection dialing.
+		tr.Proxy = ProxyFunc(allowPrivate)
+	} else if !hasProxy {
+		// Still guard direct requests against SSRF before dialing via ProxyFunc when no proxy is set.
+		tr.Proxy = ProxyFunc(allowPrivate)
 	}
+	tr.MaxIdleConnsPerHost = 8
+	tr.TLSHandshakeTimeout = 5 * time.Second
+	tr.ResponseHeaderTimeout = 15 * time.Second
+	tr.TLSClientConfig = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+	}
+	return tr
 }
 
 // MakeCheckRedirect returns a redirect guard enforcing max 5 hops, same-origin enforcement,
@@ -360,7 +366,10 @@ func MakeCheckRedirect(allowCustomBase bool, egressDomains []string) func(req *h
 				return fmt.Errorf("refusing non-https redirect scheme %q", req.URL.Scheme)
 			}
 			host := req.URL.Hostname()
-			if IsForbiddenHost(host) || (len(egressDomains) > 0 && !extsdk.MatchEgressHost(host, egressDomains)) {
+			if err := netsec.ValidateEgressHost(host, egressDomains, false); err != nil {
+				return fmt.Errorf("refusing redirect to host %q outside egressDomains: %w", host, err)
+			}
+			if len(egressDomains) > 0 && !extsdk.MatchEgressHost(host, egressDomains) {
 				return fmt.Errorf("refusing redirect to host %q outside egressDomains", host)
 			}
 		}
@@ -369,7 +378,7 @@ func MakeCheckRedirect(allowCustomBase bool, egressDomains []string) func(req *h
 }
 
 // NewHardenedHTTPClient wraps an optional provided http.Client (or builds a new one) with
-// hardened CONNECT-aware SSRF transport, timeouts, and redirect validation.
+// hardened CONNECT-aware SSRF transport (delegated to extsdk/netsec), timeouts, and redirect validation.
 func NewHardenedHTTPClient(allowCustomBase bool, egressDomains []string, timeout time.Duration, provided *http.Client) *http.Client {
 	if timeout <= 0 {
 		timeout = DefaultHTTPTimeout
@@ -413,7 +422,10 @@ func ValidateBaseURL(raw string, allowCustomBase bool, egressDomains []string, l
 			return "", fmt.Errorf("%s must use https scheme", label)
 		}
 		host := u.Hostname()
-		if IsForbiddenHost(host) || (len(egressDomains) > 0 && !extsdk.MatchEgressHost(host, egressDomains)) {
+		if err := netsec.ValidateEgressHost(host, egressDomains, false); err != nil {
+			return "", fmt.Errorf("%s host %q violates egressDomains: %w", label, host, err)
+		}
+		if len(egressDomains) > 0 && !extsdk.MatchEgressHost(host, egressDomains) {
 			return "", fmt.Errorf("%s host %q violates egressDomains", label, host)
 		}
 	} else {

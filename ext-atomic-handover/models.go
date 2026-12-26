@@ -128,15 +128,16 @@ type AssetItem struct {
 
 // CreatePlanRequest is the input for handover.create_plan.
 type CreatePlanRequest struct {
-	PlanID            string               `json:"plan_id,omitempty"`
-	HandoverType      HandoverType         `json:"handover_type,omitempty"`
-	Reason            string               `json:"reason,omitempty"`
-	EffectiveDate     string               `json:"effective_date,omitempty"`
-	CreatedBy         string               `json:"created_by,omitempty"`
-	FromEmployee      EmployeeInfo         `json:"from_employee"`
-	ToEmployee        EmployeeInfo         `json:"to_employee"`
-	FallbackAssignees map[AssetType]string `json:"fallback_assignees,omitempty"`
-	Assets            []AssetItem          `json:"assets"`
+	PlanID               string               `json:"plan_id,omitempty"`
+	HandoverType         HandoverType         `json:"handover_type,omitempty"`
+	Reason               string               `json:"reason,omitempty"`
+	EffectiveDate        string               `json:"effective_date,omitempty"`
+	CreatedBy            string               `json:"created_by,omitempty"`
+	FromEmployee         EmployeeInfo         `json:"from_employee"`
+	ToEmployee           EmployeeInfo         `json:"to_employee"`
+	FallbackAssignees    map[AssetType]string `json:"fallback_assignees,omitempty"`
+	Assets               []AssetItem          `json:"assets"`
+	DiscoverFromOntology bool                 `json:"discover_from_ontology,omitempty"`
 }
 
 // RiskFinding describes a concrete blocker, warning, or informational finding from dry-run analysis.
@@ -210,30 +211,32 @@ type AssetChangeRecord struct {
 
 // ExecutionRecord stores immutable proof of an executed handover.
 type ExecutionRecord struct {
-	ExecutionID      string              `json:"execution_id"`
-	PlanID           string              `json:"plan_id"`
-	IdempotencyKey   string              `json:"idempotency_key,omitempty"`
-	Executor         string              `json:"executor"`
-	Note             string              `json:"note,omitempty"`
-	ExecutedAt       time.Time           `json:"executed_at"`
-	TransferredCount int                 `json:"transferred_count"`
-	BeforeSnapshots  []AssetSnapshot     `json:"before_snapshots"`
-	Changes          []AssetChangeRecord `json:"changes"`
-	ReceiptSHA256    string              `json:"receipt_sha256"`
+	ExecutionID       string                  `json:"execution_id"`
+	PlanID            string                  `json:"plan_id"`
+	IdempotencyKey    string                  `json:"idempotency_key,omitempty"`
+	Executor          string                  `json:"executor"`
+	Note              string                  `json:"note,omitempty"`
+	ExecutedAt        time.Time               `json:"executed_at"`
+	TransferredCount  int                     `json:"transferred_count"`
+	BeforeSnapshots   []AssetSnapshot         `json:"before_snapshots"`
+	Changes           []AssetChangeRecord     `json:"changes"`
+	OntologyMutations []OntologyMutationAudit `json:"ontology_mutations,omitempty"`
+	ReceiptSHA256     string                  `json:"receipt_sha256"`
 }
 
 // RollbackRecord stores immutable proof of a one-click atomic rollback.
 type RollbackRecord struct {
-	RollbackID      string              `json:"rollback_id"`
-	PlanID          string              `json:"plan_id"`
-	ExecutionID     string              `json:"execution_id"`
-	IdempotencyKey  string              `json:"idempotency_key,omitempty"`
-	Operator        string              `json:"operator"`
-	Reason          string              `json:"reason"`
-	RolledBackAt    time.Time           `json:"rolled_back_at"`
-	RestoredCount   int                 `json:"restored_count"`
-	RestoredChanges []AssetChangeRecord `json:"restored_changes"`
-	ReceiptSHA256   string              `json:"receipt_sha256"`
+	RollbackID        string                  `json:"rollback_id"`
+	PlanID            string                  `json:"plan_id"`
+	ExecutionID       string                  `json:"execution_id"`
+	IdempotencyKey    string                  `json:"idempotency_key,omitempty"`
+	Operator          string                  `json:"operator"`
+	Reason            string                  `json:"reason"`
+	RolledBackAt      time.Time               `json:"rolled_back_at"`
+	RestoredCount     int                     `json:"restored_count"`
+	RestoredChanges   []AssetChangeRecord     `json:"restored_changes"`
+	OntologyMutations []OntologyMutationAudit `json:"ontology_mutations,omitempty"`
+	ReceiptSHA256     string                  `json:"receipt_sha256"`
 }
 
 // AuditEvent is a tamper-evident hash-chained audit entry.

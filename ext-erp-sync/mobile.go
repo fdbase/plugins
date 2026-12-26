@@ -15,8 +15,8 @@ import (
 const erpMobileMaxItems = 10
 
 // handleMobileSummary serves GET /mobile/summary (host proxy: /api/v1/ext/routes/ext-erp-sync/mobile/summary)
-// returning a tenant-scoped, RBAC-checked, XSS-sanitized `tone.blocks/v1` L1 summary card.
-func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal, _ url.Values) wireclient.HTTPInvokeResult {
+// returning a tenant-scoped, RBAC-checked, XSS-sanitized `tone.blocks/v1` (default) or `tone.blocks/v2` (`?schema=v2`) summary card.
+func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal, queryVals url.Values) wireclient.HTTPInvokeResult {
 	if err := checkAuth(principal, false); err != nil {
 		return p.errorHTTPResult(err)
 	}
@@ -175,5 +175,29 @@ func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Princ
 		"展示当前空间 ERP 数据源健康度、同步记录总量与待裁决冲突摘要。",
 		children,
 	)
+	if queryVals != nil && appstorekit.IsToneIRV2(queryVals.Encode()) {
+		v2Doc, err := appstorekit.UpgradeMobileSummaryToV2(
+			doc,
+			&extsdk.ToneDataQuery{
+				Source:         "ontology://erp_sync/erp_record",
+				Method:         "GET",
+				FieldKeys:      []string{"fld_name", "fld_entity_type", "fld_amount", "fld_conflict_state"},
+				RefreshSeconds: 30,
+			},
+			"erp_v2_sync_action",
+			"执行增量对账同步",
+			&extsdk.ToneActionSubmit{
+				Target:         fmt.Sprintf("/api/v1/ext/routes/%s/sync/run", p.cfg.Slug),
+				Method:         "POST",
+				PayloadFields:  []string{"fld_connection_id", "fld_entity_type"},
+				StaticPayload:  map[string]any{"dry_run": true},
+				ConfirmMessage: "确认触发 ERP 增量对账试跑？",
+			},
+		)
+		if err != nil {
+			return jsonHTTPResult(http.StatusInternalServerError, map[string]any{"error": "failed to build tone.blocks/v2 summary"})
+		}
+		doc = v2Doc
+	}
 	return jsonHTTPResult(http.StatusOK, doc)
 }

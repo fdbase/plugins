@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/fdbase/fdbase/server/pkg/extsdk/netsec"
 )
 
 const (
@@ -78,38 +80,35 @@ func NormalizeOrigin(rawURL string) (scheme, hostPort string, err error) {
 
 // ValidateVFSStreamURL validates that rawURL is a clean http/https URL with no embedded
 // credentials, does not target cloud metadata hosts/IPs, and strictly matches the origin
-// (scheme + canonical host:port) of fdbaseInternalURL.
+// (scheme + canonical host:port) of fdbaseInternalURL via extsdk/netsec.VFSStreamClient.
 func ValidateVFSStreamURL(rawURL, fdbaseInternalURL string) (*url.URL, error) {
 	pinned := strings.TrimSpace(fdbaseInternalURL)
 	if pinned == "" {
 		return nil, ErrVFSOriginUnconfigured
 	}
-	pinScheme, pinHostPort, err := NormalizeOrigin(pinned)
+	if _, _, err := NormalizeOrigin(pinned); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrVFSOriginUnconfigured, err)
+	}
+	sdkClient, err := netsec.NewVFSStreamClient(netsec.VFSStreamConfig{
+		FDBaseInternalURL: pinned,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrVFSOriginUnconfigured, err)
 	}
+	return validateVFSURLWithSDK(sdkClient, rawURL)
+}
 
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return nil, errors.New("invalid vfs_stream_url")
-	}
-	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
-	if scheme != "http" && scheme != "https" {
-		return nil, fmt.Errorf("unsupported vfs_stream_url scheme %q", u.Scheme)
-	}
-	if u.User != nil {
-		return nil, errors.New("vfs_stream_url must not contain embedded credentials")
+func validateVFSURLWithSDK(sdkClient *netsec.VFSStreamClient, rawURL string) (*url.URL, error) {
+	u, err := sdkClient.ValidateTargetURL(rawURL)
+	if err != nil {
+		if errors.Is(err, netsec.ErrOriginMismatch) {
+			return nil, fmt.Errorf("%w: %w", ErrVFSOriginMismatch, err)
+		}
+		return nil, err
 	}
 	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
 	if IsMetadataHost(host) {
 		return nil, fmt.Errorf("vfs_stream_url targets forbidden metadata host %q", host)
-	}
-	targetHostPort, ok := normalizeHostPort(scheme, u.Host)
-	if !ok {
-		return nil, errors.New("invalid vfs_stream_url host")
-	}
-	if scheme != pinScheme || targetHostPort != pinHostPort {
-		return nil, fmt.Errorf("%w: got %s://%s, want %s://%s", ErrVFSOriginMismatch, scheme, targetHostPort, pinScheme, pinHostPort)
 	}
 	return u, nil
 }
@@ -164,56 +163,69 @@ func safeInternalVFSDialContext(dialer *net.Dialer) func(ctx context.Context, ne
 	}
 }
 
-// VFSStreamClient is an origin-pinned HTTP client for internal FDBase VFS/CAS stream calls.
+// VFSStreamClient is an origin-pinned HTTP client for internal FDBase VFS/CAS stream calls
+// backed directly by extsdk/netsec.VFSStreamClient.
 // It strictly verifies that every target URL matches FDBaseInternalURL's exact origin,
-// disables all HTTP redirects, bypasses ambient HTTP_PROXY/HTTPS_PROXY (so X-FDBase-Plugin-Token
+// disables HTTP redirects, bypasses ambient HTTP_PROXY/HTTPS_PROXY (so X-FDBase-Plugin-Token
 // is never leaked to external proxies), and blocks cloud metadata IPs after DNS resolution.
 type VFSStreamClient struct {
 	pinnedOrigin string
 	defaultToken string
-	client       *http.Client
+	timeout      time.Duration
+	transport    http.RoundTripper
+	sdkClient    *netsec.VFSStreamClient
 }
 
-// NewVFSStreamClient builds an origin-pinned VFSStreamClient.
-// If baseClient is non-nil, its Transport and Timeout are reused (with redirects forcibly blocked).
+// NewVFSStreamClient builds an origin-pinned VFSStreamClient delegating origin-pinning,
+// token attachment, and proxy-bypassed streaming to extsdk/netsec.VFSStreamClient.
+// If baseClient is non-nil, its Transport and Timeout are reused (with redirects strictly blocked).
 func NewVFSStreamClient(fdbaseInternalURL, defaultToken string, timeout time.Duration, baseClient *http.Client) *VFSStreamClient {
 	if timeout <= 0 {
 		timeout = DefaultVFSTimeout
 	}
-	var hc *http.Client
+	var tr http.RoundTripper
 	if baseClient != nil {
-		cp := *baseClient
-		if cp.Timeout <= 0 {
-			cp.Timeout = timeout
+		if baseClient.Timeout > 0 {
+			timeout = baseClient.Timeout
 		}
-		cp.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
-			return ErrVFSRedirectBlocked
+		tr = baseClient.Transport
+	}
+	if tr == nil {
+		tr = &http.Transport{
+			// Explicitly disable ambient HTTP_PROXY/HTTPS_PROXY so internal
+			// X-FDBase-Plugin-Token credentials can never leak to a proxy.
+			Proxy:                 nil,
+			DialContext:           safeInternalVFSDialContext(nil),
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          16,
+			MaxIdleConnsPerHost:   8,
+			IdleConnTimeout:       60 * time.Second,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ResponseHeaderTimeout: timeout,
 		}
-		hc = &cp
-	} else {
-		hc = &http.Client{
-			Timeout: timeout,
-			Transport: &http.Transport{
-				// Explicitly disable ambient HTTP_PROXY/HTTPS_PROXY so internal
-				// X-FDBase-Plugin-Token credentials can never leak to a proxy.
-				Proxy:                 nil,
-				DialContext:           safeInternalVFSDialContext(nil),
-				ForceAttemptHTTP2:     true,
-				MaxIdleConns:          16,
-				MaxIdleConnsPerHost:   8,
-				IdleConnTimeout:       60 * time.Second,
-				TLSHandshakeTimeout:   5 * time.Second,
-				ResponseHeaderTimeout: timeout,
-			},
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return ErrVFSRedirectBlocked
-			},
+	}
+
+	pinned := strings.TrimRight(strings.TrimSpace(fdbaseInternalURL), "/")
+	tok := strings.TrimSpace(defaultToken)
+	var sdkClient *netsec.VFSStreamClient
+	if pinned != "" {
+		if _, _, err := NormalizeOrigin(pinned); err == nil {
+			if sc, err := netsec.NewVFSStreamClient(netsec.VFSStreamConfig{
+				FDBaseInternalURL: pinned,
+				PluginToken:       tok,
+				Timeout:           timeout,
+				Transport:         tr,
+			}); err == nil {
+				sdkClient = sc
+			}
 		}
 	}
 	return &VFSStreamClient{
-		pinnedOrigin: strings.TrimRight(strings.TrimSpace(fdbaseInternalURL), "/"),
-		defaultToken: strings.TrimSpace(defaultToken),
-		client:       hc,
+		pinnedOrigin: pinned,
+		defaultToken: tok,
+		timeout:      timeout,
+		transport:    tr,
+		sdkClient:    sdkClient,
 	}
 }
 
@@ -225,26 +237,61 @@ func (c *VFSStreamClient) PinnedOrigin() string {
 	return c.pinnedOrigin
 }
 
+// SDKClient returns the underlying extsdk/netsec.VFSStreamClient when configured.
+func (c *VFSStreamClient) SDKClient() *netsec.VFSStreamClient {
+	if c == nil {
+		return nil
+	}
+	return c.sdkClient
+}
+
 // ValidateURL verifies rawURL is strictly pinned to this client's FDBaseInternalURL origin.
 func (c *VFSStreamClient) ValidateURL(rawURL string) (*url.URL, error) {
-	if c == nil {
+	if c == nil || c.sdkClient == nil {
 		return nil, ErrVFSOriginUnconfigured
 	}
-	return ValidateVFSStreamURL(rawURL, c.pinnedOrigin)
+	return validateVFSURLWithSDK(c.sdkClient, rawURL)
 }
 
-// CloseIdleConnections releases idle HTTP connections held by the underlying client.
+// CloseIdleConnections releases idle HTTP connections held by the underlying transport.
 func (c *VFSStreamClient) CloseIdleConnections() {
-	if c != nil && c.client != nil {
-		c.client.CloseIdleConnections()
+	if c == nil || c.transport == nil {
+		return
+	}
+	if closer, ok := c.transport.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
 	}
 }
 
-// Do validates rawURL against the pinned FDBaseInternalURL origin, attaches X-FDBase-Plugin-Token
-// (using overrideToken if non-empty, otherwise defaultToken), and executes the request with
-// redirects strictly disabled.
+func (c *VFSStreamClient) sdkClientForToken(overrideToken string) (*netsec.VFSStreamClient, string, error) {
+	if c == nil || c.sdkClient == nil {
+		return nil, "", ErrVFSOriginUnconfigured
+	}
+	tok := strings.TrimSpace(overrideToken)
+	if tok == "" || tok == c.defaultToken {
+		return c.sdkClient, c.defaultToken, nil
+	}
+	sc, err := netsec.NewVFSStreamClient(netsec.VFSStreamConfig{
+		FDBaseInternalURL: c.pinnedOrigin,
+		PluginToken:       tok,
+		Timeout:           c.timeout,
+		Transport:         c.transport,
+	})
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: %v", ErrVFSOriginUnconfigured, err)
+	}
+	return sc, tok, nil
+}
+
+// Do validates rawURL against the pinned FDBaseInternalURL origin via extsdk/netsec.VFSStreamClient,
+// attaches X-FDBase-Plugin-Token (using overrideToken if non-empty, otherwise defaultToken),
+// and executes the request with redirects strictly disabled.
 func (c *VFSStreamClient) Do(ctx context.Context, method, rawURL, overrideToken string, body io.Reader, headers map[string]string) (*http.Response, error) {
 	u, err := c.ValidateURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	sc, tok, err := c.sdkClientForToken(overrideToken)
 	if err != nil {
 		return nil, err
 	}
@@ -252,19 +299,12 @@ func (c *VFSStreamClient) Do(ctx context.Context, method, rawURL, overrideToken 
 	if err != nil {
 		return nil, fmt.Errorf("build vfs stream %s request: %w", method, err)
 	}
-	tok := strings.TrimSpace(overrideToken)
-	if tok == "" {
-		tok = c.defaultToken
-	}
-	if tok != "" {
-		req.Header.Set("X-FDBase-Plugin-Token", tok)
-	}
 	for k, v := range headers {
 		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
 			req.Header.Set(k, v)
 		}
 	}
-	resp, err := c.client.Do(req)
+	resp, err := sc.Do(req)
 	if err != nil {
 		return nil, errors.New(ScrubSecrets(err.Error(), tok))
 	}
@@ -297,38 +337,30 @@ func (c *VFSStreamClient) GetBytes(ctx context.Context, rawURL, overrideToken st
 
 // PutBytes uploads a payload with SHA-256 integrity header to an origin-pinned VFS stream URL.
 func (c *VFSStreamClient) PutBytes(ctx context.Context, rawURL, overrideToken, contentType string, payload []byte, extraHeaders map[string]string) error {
-	sum := sha256.Sum256(payload)
-	headers := make(map[string]string, len(extraHeaders)+2)
-	for k, v := range extraHeaders {
-		headers[k] = v
-	}
-	if strings.TrimSpace(contentType) != "" {
-		headers["Content-Type"] = strings.TrimSpace(contentType)
-	}
-	headers["X-Content-SHA256"] = hex.EncodeToString(sum[:])
-
 	u, err := c.ValidateURL(rawURL)
 	if err != nil {
 		return err
 	}
+	sc, tok, err := c.sdkClientForToken(overrideToken)
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u.String(), bytes.NewReader(payload))
 	if err != nil {
 		return fmt.Errorf("build vfs stream PUT request: %w", err)
 	}
 	req.ContentLength = int64(len(payload))
-	tok := strings.TrimSpace(overrideToken)
-	if tok == "" {
-		tok = c.defaultToken
+	if strings.TrimSpace(contentType) != "" {
+		req.Header.Set("Content-Type", strings.TrimSpace(contentType))
 	}
-	if tok != "" {
-		req.Header.Set("X-FDBase-Plugin-Token", tok)
-	}
-	for k, v := range headers {
+	req.Header.Set("X-Content-SHA256", hex.EncodeToString(sum[:]))
+	for k, v := range extraHeaders {
 		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
 			req.Header.Set(k, v)
 		}
 	}
-	resp, err := c.client.Do(req)
+	resp, err := sc.Do(req)
 	if err != nil {
 		return errors.New(ScrubSecrets(err.Error(), tok))
 	}

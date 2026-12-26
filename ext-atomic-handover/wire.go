@@ -211,7 +211,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 		}), nil
 
 	case cleanPath == "/mobile/summary" && method == http.MethodGet:
-		return p.handleMobileSummary(ctx, req.Principal), nil
+		return p.handleMobileSummary(ctx, req.Principal, req.Query), nil
 
 	case cleanPath == "/config" && method == http.MethodGet:
 		if err := appstorekit.RequireReadAccess(req.Principal); err != nil {
@@ -270,6 +270,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 		if err != nil {
 			return handoverAuthErrorResponse(err), nil
 		}
+		txCtx = withHandoverPrincipal(txCtx, req.Principal)
 		var in CreatePlanRequest
 		if err := json.Unmarshal(req.Body, &in); err != nil {
 			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid handover plan payload"}), nil
@@ -351,6 +352,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 			if err != nil {
 				return handoverAuthErrorResponse(err), nil
 			}
+			txCtx = withHandoverPrincipal(txCtx, req.Principal)
 			var in ExecutePlanRequest
 			if len(req.Body) > 0 {
 				if err := json.Unmarshal(req.Body, &in); err != nil {
@@ -376,6 +378,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 			if err != nil {
 				return handoverAuthErrorResponse(err), nil
 			}
+			txCtx = withHandoverPrincipal(txCtx, req.Principal)
 			var in RollbackPlanRequest
 			if len(req.Body) > 0 {
 				if err := json.Unmarshal(req.Body, &in); err != nil {

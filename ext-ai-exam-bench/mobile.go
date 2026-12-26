@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
@@ -13,8 +14,9 @@ import (
 const examMobileMaxRows = 8
 
 // handleMobileSummary serves GET /mobile/summary (host proxy: /api/v1/ext/routes/ext-ai-exam-bench/mobile/summary)
-// returning a tenant-scoped, RBAC-checked, XSS-sanitized `tone.blocks/v1` L1 summary card.
-func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal) wireclient.HTTPInvokeResult {
+// returning a tenant-scoped, RBAC-checked, XSS-sanitized `tone.blocks/v1` summary card by default,
+// or a validated `tone.blocks/v2` document with declarative `data_query` and `action_submit` when `?schema=v2` is requested.
+func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal, rawQuery string) wireclient.HTTPInvokeResult {
 	if err := appstorekit.RequireReadAccess(principal); err != nil {
 		return examAuthErrorResponse(err)
 	}
@@ -125,5 +127,34 @@ func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Princ
 		"查看当前空间 AI 助手上岗考试通过率、红线一票否决拦截次数与最近考试得分。",
 		children,
 	)
+	if appstorekit.IsToneIRV2(rawQuery) {
+		slug := strings.TrimSpace(p.cfg.Slug)
+		if slug == "" {
+			slug = "ext-ai-exam-bench"
+		}
+		runsRoute := fmt.Sprintf("/api/v1/ext/routes/%s/runs", slug)
+		v2Doc, err := appstorekit.UpgradeMobileSummaryToV2(
+			doc,
+			&extsdk.ToneDataQuery{
+				Source:         runsRoute,
+				Method:         "GET",
+				FieldKeys:      []string{"fld_suite_count", "fld_run_total", "fld_pass_rate", "fld_redline_blocked"},
+				RefreshSeconds: 60,
+			},
+			"exam_run_action_form",
+			"发起 AI 上岗模拟考试",
+			&extsdk.ToneActionSubmit{
+				Target:         runsRoute,
+				Method:         "POST",
+				ConfirmMessage: "确认为该候选 AI 执行五维模拟考试与红线准入校验？",
+				PayloadFields:  []string{"fld_suite_id", "fld_candidate_name", "fld_candidate_version"},
+				RefreshQueries: []string{runsRoute},
+			},
+		)
+		if err != nil {
+			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"error": "failed to build tone.blocks/v2 summary"})
+		}
+		return wireclient.JSONResponse(http.StatusOK, v2Doc)
+	}
 	return wireclient.JSONResponse(http.StatusOK, doc)
 }

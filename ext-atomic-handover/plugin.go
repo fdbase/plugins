@@ -38,7 +38,6 @@ type Config struct {
 // ontology provider hooks, and embedded Tone UI over FDBase ext/wire v2.
 type Plugin struct {
 	cfg        Config
-	manifestV1 *extsdk.Manifest
 	manifestV2 *extsdk.ManifestV2
 	client     *wireclient.Client
 	store      HandoverStorage
@@ -47,18 +46,18 @@ type Plugin struct {
 	closeOnce  sync.Once
 }
 
-func loadEmbeddedManifest() (*extsdk.Manifest, *extsdk.ManifestV2, error) {
+func loadEmbeddedManifest() (*extsdk.ManifestV2, error) {
 	m2, err := extsdk.ParseManifestV2(embeddedManifest)
 	if err != nil {
-		return nil, nil, fmt.Errorf("parse embedded handover manifest v2: %w", err)
+		return nil, fmt.Errorf("parse embedded handover manifest v2: %w", err)
 	}
-	return m2.ToManifestV1(), m2, nil
+	return m2, nil
 }
 
 // NewPlugin validates the embedded manifest, initializes dual-mode storage & engine,
 // and wires ext/wire v2 handlers (tools, HTTP API, mobile Tone IR, ontology provider, and static web assets).
 func NewPlugin(cfg Config) (*Plugin, error) {
-	m1, m2, err := loadEmbeddedManifest()
+	m2, err := loadEmbeddedManifest()
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +133,6 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 
 	p := &Plugin{
 		cfg:        cfg,
-		manifestV1: m1,
 		manifestV2: &mCopy,
 		store:      store,
 		engine:     engine,
@@ -185,6 +183,8 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		HandleOntologyQuery(p.handleOntologyQuery).
 		HandleOntologyGet(p.handleOntologyGet).
 		HandleOntologyMutate(p.handleOntologyMutate)
+
+	p.engine.SetWireClient(p.client)
 
 	return p, nil
 }
@@ -366,9 +366,6 @@ func (p *Plugin) Close() {
 // Ready returns a channel closed once plugin.register succeeds.
 func (p *Plugin) Ready() <-chan struct{} { return p.client.Ready() }
 
-// ManifestV1 returns the validated v1 manifest parsed from fdbase-extension.json.
-func (p *Plugin) ManifestV1() *extsdk.Manifest { return p.manifestV1 }
-
 // ManifestV2 returns the validated ManifestV2 used on ext/wire v2.
 func (p *Plugin) ManifestV2() *extsdk.ManifestV2 { return p.manifestV2 }
 
@@ -408,6 +405,7 @@ func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		if err != nil {
 			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 		}
+		txCtx = withHandoverPrincipal(txCtx, principal)
 		var req CreatePlanRequest
 		if err := json.Unmarshal(inv.Arguments, &req); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
@@ -432,6 +430,7 @@ func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		if err != nil {
 			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 		}
+		txCtx = withHandoverPrincipal(txCtx, principal)
 		var req ExecutePlanRequest
 		if err := json.Unmarshal(inv.Arguments, &req); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
@@ -460,6 +459,7 @@ func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		if err != nil {
 			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 		}
+		txCtx = withHandoverPrincipal(txCtx, principal)
 		var req RollbackPlanRequest
 		if err := json.Unmarshal(inv.Arguments, &req); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}

@@ -535,7 +535,7 @@ func (p *Plugin) Ready() <-chan struct{} {
 // Dispatch exposes direct Wire v2 RPC dispatch for deterministic unit tests,
 // mirroring live transport routing for point-to-point connector.* invocations.
 func (p *Plugin) Dispatch(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *wireclient.RPCError) {
-	if (method == wireclient.MethodToolInvoke || method == wireclient.MethodToolCall) && isConnectorToolInvokeParams(params) {
+	if (method == wireclient.MethodToolInvoke || method == "tool.call") && isConnectorToolInvokeParams(params) {
 		return p.client.Dispatch(ctx, internalMethodConnectorInvoke, params)
 	}
 	return p.client.Dispatch(ctx, method, params)
@@ -1046,7 +1046,7 @@ func rewriteIncomingConnectorToolFrame(payload []byte) []byte {
 	if err := json.Unmarshal(frame["method"], &method); err != nil {
 		return payload
 	}
-	if method != wireclient.MethodToolInvoke && method != wireclient.MethodToolCall {
+	if method != wireclient.MethodToolInvoke && method != "tool.call" {
 		return payload
 	}
 	if !isConnectorToolInvokeParams(frame["params"]) {
@@ -1222,7 +1222,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 
 	switch {
 	case cleanPath == "/mobile/summary" && method == http.MethodGet:
-		return p.handleMobileSummary(ctx, req.Principal, q), nil
+		return p.handleMobileSummary(ctx, req.Principal, req.Query), nil
 
 	case cleanPath == "/config" && method == http.MethodGet:
 		return wireclient.JSONResponse(http.StatusOK, p.getConfigResponse()), nil

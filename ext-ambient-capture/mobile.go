@@ -15,13 +15,15 @@ import (
 const captureMobileMaxDrafts = 10
 
 // handleMobileSummary serves GET /mobile/summary returning a tenant-scoped, RBAC-checked
-// `tone.blocks/v1` L1 Tone IR summary document for mobile clients (`mobile_fallback: "tone_ir_compact"`).
-func (p *Plugin) handleMobileSummary(principal extsdk.Principal, q url.Values) wireclient.HTTPInvokeResult {
+// `tone.blocks/v1` L1 Tone IR summary document by default (`mobile_fallback: "tone_ir_compact"`),
+// or a validated `tone.blocks/v2` document with declarative `data_query` and `action_submit` when `?schema=v2` is requested.
+func (p *Plugin) handleMobileSummary(principal extsdk.Principal, rawQuery string) wireclient.HTTPInvokeResult {
 	scope, err := authorizeCaptureRead(principal)
 	if err != nil {
 		return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL)
 	}
 
+	q, _ := url.ParseQuery(rawQuery)
 	listOut, err := p.store.List(scope, ListDraftsInput{
 		Status: q.Get("status"),
 		Owner:  q.Get("owner"),
@@ -129,6 +131,36 @@ func (p *Plugin) handleMobileSummary(principal extsdk.Principal, q url.Values) w
 		"展示当前空间待确认草稿、红线核验提醒与已确认订单摘要。",
 		children,
 	)
+	if appstorekit.IsToneIRV2(rawQuery) {
+		slug := strings.TrimSpace(p.cfg.Slug)
+		if slug == "" {
+			slug = "ext-ambient-capture"
+		}
+		draftsRoute := fmt.Sprintf("/api/v1/ext/routes/%s/drafts", slug)
+		ingestRoute := fmt.Sprintf("/api/v1/ext/routes/%s/ingest", slug)
+		v2Doc, err := appstorekit.UpgradeMobileSummaryToV2(
+			doc,
+			&extsdk.ToneDataQuery{
+				Source:         draftsRoute,
+				Method:         "GET",
+				FieldKeys:      []string{"fld_pending_drafts", "fld_confirmed_orders", "fld_rejected_drafts", "fld_blocking_drafts"},
+				RefreshSeconds: 30,
+			},
+			"capture_ingest_action_form",
+			"快速提交录单文本",
+			&extsdk.ToneActionSubmit{
+				Target:         ingestRoute,
+				Method:         "POST",
+				ConfirmMessage: "确认提交文本解析为订单草稿并进行红线核验？",
+				PayloadFields:  []string{"fld_source_type", "fld_raw_text", "fld_customer_name"},
+				RefreshQueries: []string{draftsRoute},
+			},
+		)
+		if err != nil {
+			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"error": "failed to build tone.blocks/v2 summary"})
+		}
+		return wireclient.JSONResponse(http.StatusOK, v2Doc)
+	}
 	return wireclient.JSONResponse(http.StatusOK, doc)
 }
 

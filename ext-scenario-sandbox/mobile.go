@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
@@ -14,8 +15,9 @@ import (
 const sandboxMobileMaxItems = 8
 
 // handleMobileSummary serves GET /mobile/summary (host proxy: /api/v1/ext/routes/ext-scenario-sandbox/mobile/summary)
-// returning a tenant-scoped, RBAC-checked, XSS-sanitized `tone.blocks/v1` L1 summary card.
-func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal) wireclient.HTTPInvokeResult {
+// returning a tenant-scoped, RBAC-checked, XSS-sanitized `tone.blocks/v1` summary card by default,
+// or a validated `tone.blocks/v2` document with declarative `data_query` and `action_submit` when `?schema=v2` is requested.
+func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal, rawQuery string) wireclient.HTTPInvokeResult {
 	if err := appstorekit.RequireReadAccess(principal); err != nil {
 		return sandboxAuthErrorResponse(err)
 	}
@@ -122,5 +124,35 @@ func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Princ
 		"展示当前空间经营基线、近期模拟快照净利、12周最低现金槽位与风险结论。",
 		children,
 	)
+	if appstorekit.IsToneIRV2(rawQuery) {
+		slug := strings.TrimSpace(p.cfg.Slug)
+		if slug == "" {
+			slug = "ext-scenario-sandbox"
+		}
+		snapshotsRoute := fmt.Sprintf("/api/v1/ext/routes/%s/snapshots", slug)
+		simulateRoute := fmt.Sprintf("/api/v1/ext/routes/%s/simulate", slug)
+		v2Doc, err := appstorekit.UpgradeMobileSummaryToV2(
+			doc,
+			&extsdk.ToneDataQuery{
+				Source:         snapshotsRoute,
+				Method:         "GET",
+				FieldKeys:      []string{"fld_baseline_count", "fld_snapshot_count", "fld_comparison_count", "fld_default_currency"},
+				RefreshSeconds: 60,
+			},
+			"sandbox_simulate_action_form",
+			"发起经营模拟推演",
+			&extsdk.ToneActionSubmit{
+				Target:         simulateRoute,
+				Method:         "POST",
+				ConfirmMessage: "确认基于当前基线运行经营模拟并保存快照？",
+				PayloadFields:  []string{"fld_baseline_id", "fld_scenario_name", "fld_price_delta_pct"},
+				RefreshQueries: []string{snapshotsRoute},
+			},
+		)
+		if err != nil {
+			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"error": "failed to build tone.blocks/v2 summary"})
+		}
+		return wireclient.JSONResponse(http.StatusOK, v2Doc)
+	}
 	return wireclient.JSONResponse(http.StatusOK, doc)
 }

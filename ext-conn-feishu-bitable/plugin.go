@@ -256,7 +256,7 @@ func NewConnector(cfg Config) (*Connector, error) {
 		HandleConnectorSyncBatch(c.handleSyncBatch).
 		HandleConnectorWriteback(c.handleWriteback).
 		HandleConnectorIngestWebhook(c.handleIngestWebhook).
-		HandleMethod(MethodConnectorDiscoverSchema, c.handleDiscoverSchemaRPC).
+		HandleConnectorDiscoverSchema(c.handleDiscoverSchemaTyped).
 		HandleMethod(MethodConnectorReconcileStats, c.handleReconcileStatsRPC).
 		HandleMethod(MethodProcessCDCEvt, c.handleProcessCDCEventRPC).
 		HandleSearch("ext:"+cfg.Slug, c.handleSearch).

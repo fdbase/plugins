@@ -17,8 +17,9 @@ import (
 const wemeetMobileMaxItems = 10
 
 // handleMobileSummary serves GET /mobile/summary (host proxy: /api/v1/ext/routes/ext-tencent-meeting/mobile/summary)
-// returning a live tenant+RBAC-filtered L1 `tone.blocks/v1` summary card for mobile clients.
-func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal, q url.Values) wireclient.HTTPInvokeResult {
+// returning a live tenant+RBAC-filtered `tone.blocks/v1` summary card by default,
+// or a validated `tone.blocks/v2` document with declarative `data_query` and `action_submit` when `?schema=v2` is requested.
+func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal, rawQuery string) wireclient.HTTPInvokeResult {
 	if err := appstorekit.RequireReadAccess(principal); err != nil {
 		return wireclient.JSONResponse(http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 	}
@@ -26,6 +27,7 @@ func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Princ
 	if scope.IsEmpty() {
 		return wireclient.JSONResponse(http.StatusForbidden, map[string]string{"error": "missing tenant org_id or space_id"})
 	}
+	q, _ := url.ParseQuery(rawQuery)
 	reqSpace := strings.TrimSpace(q.Get("space_id"))
 	if reqSpace == "" {
 		reqSpace = strings.TrimSpace(q.Get("space_slug"))
@@ -129,5 +131,35 @@ func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Princ
 		"展示当前空间已导入的腾讯会议逐字稿、AI 纪要与同步任务摘要。",
 		children,
 	)
+	if appstorekit.IsToneIRV2(rawQuery) {
+		slug := strings.TrimSpace(p.cfg.Slug)
+		if slug == "" {
+			slug = "ext-tencent-meeting"
+		}
+		meetingsRoute := fmt.Sprintf("/api/v1/ext/routes/%s/meetings", slug)
+		syncRoute := fmt.Sprintf("/api/v1/ext/routes/%s/sync/trigger", slug)
+		v2Doc, err := appstorekit.UpgradeMobileSummaryToV2(
+			doc,
+			&extsdk.ToneDataQuery{
+				Source:         meetingsRoute,
+				Method:         "GET",
+				FieldKeys:      []string{"fld_meeting_total", "fld_ai_summary_total", "fld_synced_total", "fld_active_jobs"},
+				RefreshSeconds: 30,
+			},
+			"wemeet_sync_action_form",
+			"触发腾讯会议同步",
+			&extsdk.ToneActionSubmit{
+				Target:         syncRoute,
+				Method:         "POST",
+				ConfirmMessage: "确认立即拉取当前空间的腾讯会议最新逐字稿与 AI 纪要？",
+				PayloadFields:  []string{"fld_space_id", "fld_sync_window_days"},
+				RefreshQueries: []string{meetingsRoute},
+			},
+		)
+		if err != nil {
+			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"error": "failed to build tone.blocks/v2 summary"})
+		}
+		return wireclient.JSONResponse(http.StatusOK, v2Doc)
+	}
 	return wireclient.JSONResponse(http.StatusOK, doc)
 }

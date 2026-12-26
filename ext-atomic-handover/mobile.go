@@ -14,8 +14,8 @@ import (
 const handoverMobileMaxPlans = 8
 
 // handleMobileSummary serves GET /mobile/summary (host proxy: /api/v1/ext/routes/ext-atomic-handover/mobile/summary)
-// returning a live RBAC-gated, tenant-scoped `tone.blocks/v1` L1 mobile summary document.
-func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal) wireclient.HTTPInvokeResult {
+// returning a live RBAC-gated, tenant-scoped `tone.blocks/v1` (default) or `tone.blocks/v2` (`?schema=v2`) mobile summary document.
+func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal, rawQuery string) wireclient.HTTPInvokeResult {
 	if err := appstorekit.RequireReadAccess(principal); err != nil {
 		return handoverAuthErrorResponse(err)
 	}
@@ -136,5 +136,29 @@ func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Princ
 		"展示当前空间员工离职与转岗交接计划状态、阻断项与托管资产摘要。",
 		children,
 	)
+	if appstorekit.IsToneIRV2(rawQuery) {
+		v2Doc, err := appstorekit.UpgradeMobileSummaryToV2(
+			doc,
+			&extsdk.ToneDataQuery{
+				Source:         "ontology://atomic_handover/handover_plan",
+				Method:         "GET",
+				FieldKeys:      []string{"fld_plan_id", "fld_plan_status", "fld_total_assets", "fld_blocker_count"},
+				RefreshSeconds: 30,
+			},
+			"handover_v2_create_action",
+			"创建员工交接预演计划",
+			&extsdk.ToneActionSubmit{
+				Target:         fmt.Sprintf("/api/v1/ext/routes/%s/plans", p.cfg.Slug),
+				Method:         "POST",
+				PayloadFields:  []string{"fld_from_employee_id", "fld_to_employee_id", "fld_reason"},
+				ConfirmMessage: "确认发起员工资产交接预演计划？",
+				RequiresHITL:   true,
+			},
+		)
+		if err != nil {
+			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"error": "failed to build tone.blocks/v2 summary"})
+		}
+		doc = v2Doc
+	}
 	return wireclient.JSONResponse(http.StatusOK, doc)
 }

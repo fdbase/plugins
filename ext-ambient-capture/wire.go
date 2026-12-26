@@ -206,7 +206,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if method != http.MethodGet {
 			return wireclient.JSONResponse(http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}), nil
 		}
-		return p.handleMobileSummary(req.Principal, q), nil
+		return p.handleMobileSummary(req.Principal, req.Query), nil
 
 	case cleanPath == "/ingest" && method == http.MethodPost:
 		scope, err := authorizeCaptureWrite(req.Principal)

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
 	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
@@ -50,6 +51,20 @@ type HandoverEngine struct {
 	store HandoverStorage
 	mu    sync.RWMutex
 	cfg   EngineConfig
+	wire  *wireclient.Client
+}
+
+// SetWireClient attaches a live Wire v2 host client for bidirectional `host.ontology.{query,mutate}` calls.
+func (e *HandoverEngine) SetWireClient(c *wireclient.Client) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.wire = c
+}
+
+func (e *HandoverEngine) wireClient() *wireclient.Client {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.wire
 }
 
 // NewHandoverEngine constructs a HandoverEngine over store with normalized guardrails.
@@ -108,11 +123,34 @@ func (e *HandoverEngine) CreatePlan(ctx context.Context, req CreatePlanRequest) 
 	if fromEmp.ID == "" {
 		return nil, fmt.Errorf("%w: from_employee.id is required", ErrInvalidInput)
 	}
-	if len(req.Assets) == 0 {
+	createdBy := strings.TrimSpace(req.CreatedBy)
+	if createdBy == "" {
+		createdBy = "system"
+	}
+
+	assetsInput := req.Assets
+	ontologyDiscovered := 0
+	if len(assetsInput) == 0 || req.DiscoverFromOntology {
+		discovered, connected, _ := e.discoverOntologyAssets(ctx, scope, fromEmp.ID, createdBy)
+		if connected && len(discovered) > 0 {
+			seen := make(map[string]struct{}, len(assetsInput))
+			for _, a := range assetsInput {
+				seen[strings.TrimSpace(a.ID)] = struct{}{}
+			}
+			for _, d := range discovered {
+				if _, dup := seen[d.ID]; !dup {
+					assetsInput = append(assetsInput, d)
+					seen[d.ID] = struct{}{}
+					ontologyDiscovered++
+				}
+			}
+		}
+	}
+	if len(assetsInput) == 0 {
 		return nil, fmt.Errorf("%w: assets list must not be empty", ErrInvalidInput)
 	}
-	if len(req.Assets) > cfg.MaxAssetsPerPlan {
-		return nil, fmt.Errorf("%w: assets count %d exceeds max_assets_per_plan (%d)", ErrInvalidInput, len(req.Assets), cfg.MaxAssetsPerPlan)
+	if len(assetsInput) > cfg.MaxAssetsPerPlan {
+		return nil, fmt.Errorf("%w: assets count %d exceeds max_assets_per_plan (%d)", ErrInvalidInput, len(assetsInput), cfg.MaxAssetsPerPlan)
 	}
 
 	ht := req.HandoverType
@@ -124,10 +162,6 @@ func (e *HandoverEngine) CreatePlan(ctx context.Context, req CreatePlanRequest) 
 	}
 
 	now := cfg.Now().UTC()
-	createdBy := strings.TrimSpace(req.CreatedBy)
-	if createdBy == "" {
-		createdBy = "system"
-	}
 
 	planID := strings.TrimSpace(req.PlanID)
 	if planID == "" {
@@ -152,15 +186,15 @@ func (e *HandoverEngine) CreatePlan(ctx context.Context, req CreatePlanRequest) 
 		})
 	}
 
-	normalizedAssets := make([]AssetItem, 0, len(req.Assets))
-	actions := make([]HandoverAction, 0, len(req.Assets))
+	normalizedAssets := make([]AssetItem, 0, len(assetsInput))
+	actions := make([]HandoverAction, 0, len(assetsInput))
 	countsByType := make(map[string]int)
 	amountByCurrency := make(map[string]int64)
-	seenAssetIDs := make(map[string]int, len(req.Assets))
+	seenAssetIDs := make(map[string]int, len(assetsInput))
 	overdueCount := 0
 	highValueCount := 0
 
-	for i, raw := range req.Assets {
+	for i, raw := range assetsInput {
 		item := normalizeAssetItem(raw, fromEmp.ID)
 		if item.ID == "" {
 			return nil, fmt.Errorf("%w: assets[%d].id is required", ErrInvalidInput, i)
@@ -382,14 +416,15 @@ func (e *HandoverEngine) CreatePlan(ctx context.Context, req CreatePlanRequest) 
 	appendAuditEvent(plan, "plan.created", createdBy, now,
 		fmt.Sprintf("创建交接预演计划：共盘点 %d 项资产（阻断项 %d，提醒项 %d）", summary.TotalAssets, summary.BlockerCount, summary.WarningCount),
 		map[string]any{
-			"plan_id":       plan.PlanID,
-			"handover_type": plan.HandoverType,
-			"from_employee": fromEmp.ID,
-			"to_employee":   toEmp.ID,
-			"total_assets":  summary.TotalAssets,
-			"blocker_count": summary.BlockerCount,
-			"warning_count": summary.WarningCount,
-			"plan_hash":     planHash,
+			"plan_id":             plan.PlanID,
+			"handover_type":       plan.HandoverType,
+			"from_employee":       fromEmp.ID,
+			"to_employee":         toEmp.ID,
+			"total_assets":        summary.TotalAssets,
+			"blocker_count":       summary.BlockerCount,
+			"warning_count":       summary.WarningCount,
+			"plan_hash":           planHash,
+			"ontology_discovered": ontologyDiscovered,
 		},
 	)
 
@@ -601,6 +636,50 @@ func (e *HandoverEngine) ExecutePlan(ctx context.Context, req ExecutePlanRequest
 	if err != nil {
 		return nil, err
 	}
+
+	// Propagate cross-plugin ownership mutations over Wire v2 `host.ontology.mutate` when a live host is attached.
+	if result != nil && !result.IdempotentReplay && result.Execution != nil && len(result.Execution.Changes) > 0 {
+		snapMeta := make(map[string]map[string]any, len(result.Execution.BeforeSnapshots))
+		for _, s := range result.Execution.BeforeSnapshots {
+			snapMeta[s.AssetID] = s.Metadata
+		}
+		targets := make([]ontologyMutationTarget, 0, len(result.Execution.Changes))
+		for _, ch := range result.Execution.Changes {
+			targets = append(targets, ontologyMutationTarget{
+				AssetID:     ch.AssetID,
+				AssetType:   ch.AssetType,
+				FromOwnerID: ch.FromOwnerID,
+				ToOwnerID:   ch.ToOwnerID,
+				AfterStatus: ch.AfterStatus,
+				Metadata:    snapMeta[ch.AssetID],
+			})
+		}
+		if audits, connected := e.mutateOntologyOwnership(ctx, scope, result.Execution.ExecutionID, idemKey, executor, targets); connected && len(audits) > 0 {
+			appliedCount := 0
+			for _, a := range audits {
+				if a.Applied {
+					appliedCount++
+				}
+			}
+			_ = e.store.Mutate(ctx, scope, func(plans map[string]*HandoverPlan, _ map[string]*LiveAssetState) error {
+				pl, ok := plans[planID]
+				if !ok || pl.Execution == nil {
+					return nil
+				}
+				pl.Execution.OntologyMutations = audits
+				appendAuditEvent(pl, "handover.ontology_mutated", executor, cfg.Now().UTC(),
+					fmt.Sprintf("已同步跨插件 Ontology 归属变更：%d/%d 项成功", appliedCount, len(audits)),
+					map[string]any{
+						"execution_id":  pl.Execution.ExecutionID,
+						"applied_count": appliedCount,
+						"total_count":   len(audits),
+					},
+				)
+				result.Execution = deepClonePlan(pl).Execution
+				return nil
+			})
+		}
+	}
 	return result, nil
 }
 
@@ -739,6 +818,53 @@ func (e *HandoverEngine) RollbackPlan(ctx context.Context, req RollbackPlanReque
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	// Propagate cross-plugin ownership restoration over Wire v2 `host.ontology.mutate` when a live host is attached.
+	if result != nil && !result.IdempotentReplay && result.Rollback != nil && len(result.Rollback.RestoredChanges) > 0 {
+		var snapMeta map[string]map[string]any
+		if pl, ok := e.store.GetPlan(ctx, scope, planID); ok && pl.Execution != nil {
+			snapMeta = make(map[string]map[string]any, len(pl.Execution.BeforeSnapshots))
+			for _, s := range pl.Execution.BeforeSnapshots {
+				snapMeta[s.AssetID] = s.Metadata
+			}
+		}
+		targets := make([]ontologyMutationTarget, 0, len(result.Rollback.RestoredChanges))
+		for _, ch := range result.Rollback.RestoredChanges {
+			targets = append(targets, ontologyMutationTarget{
+				AssetID:     ch.AssetID,
+				AssetType:   ch.AssetType,
+				FromOwnerID: ch.FromOwnerID,
+				ToOwnerID:   ch.ToOwnerID,
+				AfterStatus: ch.AfterStatus,
+				Metadata:    snapMeta[ch.AssetID],
+			})
+		}
+		if audits, connected := e.mutateOntologyOwnership(ctx, scope, result.Rollback.RollbackID, idemKey, operator, targets); connected && len(audits) > 0 {
+			appliedCount := 0
+			for _, a := range audits {
+				if a.Applied {
+					appliedCount++
+				}
+			}
+			_ = e.store.Mutate(ctx, scope, func(plans map[string]*HandoverPlan, _ map[string]*LiveAssetState) error {
+				pl, ok := plans[planID]
+				if !ok || pl.Rollback == nil {
+					return nil
+				}
+				pl.Rollback.OntologyMutations = audits
+				appendAuditEvent(pl, "handover.ontology_rolled_back", operator, cfg.Now().UTC(),
+					fmt.Sprintf("已同步跨插件 Ontology 归属回滚：%d/%d 项成功", appliedCount, len(audits)),
+					map[string]any{
+						"rollback_id":   pl.Rollback.RollbackID,
+						"applied_count": appliedCount,
+						"total_count":   len(audits),
+					},
+				)
+				result.Rollback = deepClonePlan(pl).Rollback
+				return nil
+			})
+		}
 	}
 	return result, nil
 }

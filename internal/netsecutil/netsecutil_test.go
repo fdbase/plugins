@@ -183,4 +183,36 @@ func TestVFSStreamClient_OriginPinningAndNoTokenLeak(t *testing.T) {
 	if externalHits.Load() != 0 || leakedToken.Load() {
 		t.Fatalf("token leaked or external server contacted! hits=%d leaked=%v", externalHits.Load(), leakedToken.Load())
 	}
+	if vfs.SDKClient() == nil {
+		t.Fatalf("expected VFSStreamClient to delegate to extsdk/netsec.VFSStreamClient")
+	}
+}
+
+func TestNetsecDelegation_FDBaseNetsecProxyAndErrorWrapping(t *testing.T) {
+	var hits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "proxied-netsec")
+	}))
+	defer proxySrv.Close()
+
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("FDBASE_NETSEC_PROXY", proxySrv.URL)
+
+	client := NewHardenedHTTPClient(false, []string{"api.example.com"}, 5*time.Second, nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://api.example.com/health", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("expected FDBASE_NETSEC_PROXY request to succeed via extsdk/netsec, got: %v", err)
+	}
+	_ = resp.Body.Close()
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 proxy hit, got %d", hits.Load())
+	}
 }

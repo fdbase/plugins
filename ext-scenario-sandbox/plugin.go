@@ -922,7 +922,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 		if method != http.MethodGet {
 			return wireclient.JSONResponse(http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}), nil
 		}
-		return p.handleMobileSummary(ctx, req.Principal), nil
+		return p.handleMobileSummary(ctx, req.Principal, req.Query), nil
 	}
 
 	// All business routes enforce RBAC and tenant scoping.

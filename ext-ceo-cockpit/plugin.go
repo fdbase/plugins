@@ -394,15 +394,15 @@ func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		canPersist := appstorekit.RequireWriteAccess(principal) == nil
 		switch inv.ToolName {
 		case ToolProfitBreakdown:
-			return p.handleProfitBreakdown(txCtx, scope, canPersist, inv.Arguments)
+			return p.handleProfitBreakdown(txCtx, scope, principal, canPersist, inv.Arguments)
 		case ToolReceivablesAging:
-			return p.handleReceivablesAging(txCtx, scope, canPersist, inv.Arguments)
+			return p.handleReceivablesAging(txCtx, scope, principal, canPersist, inv.Arguments)
 		case ToolStagnantInventory:
-			return p.handleStagnantInventory(txCtx, scope, canPersist, inv.Arguments)
+			return p.handleStagnantInventory(txCtx, scope, principal, canPersist, inv.Arguments)
 		case ToolAnomalyAlerts:
-			return p.handleAnomalyAlerts(txCtx, scope, canPersist, inv.Arguments)
+			return p.handleAnomalyAlerts(txCtx, scope, principal, canPersist, inv.Arguments)
 		case ToolMorningBrief:
-			return p.handleMorningBrief(txCtx, scope, canPersist, inv.Arguments)
+			return p.handleMorningBrief(txCtx, scope, principal, canPersist, inv.Arguments)
 		}
 	default:
 		return nil, &wireclient.RPCError{
@@ -422,10 +422,19 @@ func decodeStrictJSON(raw []byte, dst any) error {
 	return dec.Decode(dst)
 }
 
-func (p *Plugin) handleProfitBreakdown(ctx context.Context, scope appstorekit.TenantScope, persist bool, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleProfitBreakdown(ctx context.Context, scope appstorekit.TenantScope, principal extsdk.Principal, persist bool, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in ProfitBreakdownRequest
-	if err := decodeStrictJSON(rawArgs, &in); err != nil {
-		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
+	if len(bytes.TrimSpace(rawArgs)) > 0 {
+		if err := decodeStrictJSON(rawArgs, &in); err != nil {
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
+		}
+	}
+	if len(in.Orders) == 0 {
+		if liveOrders, queried, err := p.fetchLiveOntologyOrders(ctx, scope, principal); err != nil {
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
+		} else if queried && len(liveOrders) > 0 {
+			in.Orders = liveOrders
+		}
 	}
 	th, err := p.store.Thresholds(ctx, scope)
 	if err != nil {
@@ -450,10 +459,19 @@ func (p *Plugin) handleProfitBreakdown(ctx context.Context, scope appstorekit.Te
 	return &extsdk.ToolResult{Content: summary, Data: data}, nil
 }
 
-func (p *Plugin) handleReceivablesAging(ctx context.Context, scope appstorekit.TenantScope, persist bool, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleReceivablesAging(ctx context.Context, scope appstorekit.TenantScope, principal extsdk.Principal, persist bool, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in ReceivablesAgingRequest
-	if err := decodeStrictJSON(rawArgs, &in); err != nil {
-		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
+	if len(bytes.TrimSpace(rawArgs)) > 0 {
+		if err := decodeStrictJSON(rawArgs, &in); err != nil {
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
+		}
+	}
+	if len(in.Invoices) == 0 {
+		if liveInvoices, queried, err := p.fetchLiveOntologyInvoices(ctx, scope, principal); err != nil {
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
+		} else if queried && len(liveInvoices) > 0 {
+			in.Invoices = liveInvoices
+		}
 	}
 	th, err := p.store.Thresholds(ctx, scope)
 	if err != nil {
@@ -478,7 +496,7 @@ func (p *Plugin) handleReceivablesAging(ctx context.Context, scope appstorekit.T
 	return &extsdk.ToolResult{Content: summary, Data: data}, nil
 }
 
-func (p *Plugin) handleStagnantInventory(ctx context.Context, scope appstorekit.TenantScope, persist bool, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleStagnantInventory(ctx context.Context, scope appstorekit.TenantScope, _ extsdk.Principal, persist bool, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in StagnantInventoryRequest
 	if err := decodeStrictJSON(rawArgs, &in); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
@@ -506,10 +524,19 @@ func (p *Plugin) handleStagnantInventory(ctx context.Context, scope appstorekit.
 	return &extsdk.ToolResult{Content: summary, Data: data}, nil
 }
 
-func (p *Plugin) handleAnomalyAlerts(ctx context.Context, scope appstorekit.TenantScope, persist bool, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleAnomalyAlerts(ctx context.Context, scope appstorekit.TenantScope, principal extsdk.Principal, persist bool, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in AnomalyAlertsRequest
-	if err := decodeStrictJSON(rawArgs, &in); err != nil {
-		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
+	if len(bytes.TrimSpace(rawArgs)) > 0 {
+		if err := decodeStrictJSON(rawArgs, &in); err != nil {
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
+		}
+	}
+	if len(in.Orders) == 0 {
+		if liveOrders, queried, err := p.fetchLiveOntologyOrders(ctx, scope, principal); err != nil {
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
+		} else if queried && len(liveOrders) > 0 {
+			in.Orders = liveOrders
+		}
 	}
 	th, err := p.store.Thresholds(ctx, scope)
 	if err != nil {
@@ -534,10 +561,26 @@ func (p *Plugin) handleAnomalyAlerts(ctx context.Context, scope appstorekit.Tena
 	return &extsdk.ToolResult{Content: summary, Data: data}, nil
 }
 
-func (p *Plugin) handleMorningBrief(ctx context.Context, scope appstorekit.TenantScope, persist bool, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleMorningBrief(ctx context.Context, scope appstorekit.TenantScope, principal extsdk.Principal, persist bool, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in MorningBriefRequest
-	if err := decodeStrictJSON(rawArgs, &in); err != nil {
-		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
+	if len(bytes.TrimSpace(rawArgs)) > 0 {
+		if err := decodeStrictJSON(rawArgs, &in); err != nil {
+			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
+		}
+	}
+	if len(in.Orders) == 0 {
+		if liveOrders, queried, err := p.fetchLiveOntologyOrders(ctx, scope, principal); err != nil {
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
+		} else if queried && len(liveOrders) > 0 {
+			in.Orders = liveOrders
+		}
+	}
+	if len(in.Invoices) == 0 {
+		if liveInvoices, queried, err := p.fetchLiveOntologyInvoices(ctx, scope, principal); err != nil {
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
+		} else if queried && len(liveInvoices) > 0 {
+			in.Invoices = liveInvoices
+		}
 	}
 	th, err := p.store.Thresholds(ctx, scope)
 	if err != nil {
@@ -623,7 +666,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 		}), nil
 
 	case cleanPath == "/mobile/summary" && method == http.MethodGet:
-		return p.handleMobileSummary(ctx, req.Principal), nil
+		return p.handleMobileSummary(ctx, req.Principal, req.Query), nil
 
 	case cleanPath == "/config" && method == http.MethodGet:
 		if err := appstorekit.RequireReadAccess(req.Principal); err != nil {
@@ -766,7 +809,7 @@ func parseLimitQuery(rawQuery string, fallback int) int {
 func (p *Plugin) httpRunWriteTool(
 	ctx context.Context,
 	principal extsdk.Principal,
-	fn func(context.Context, appstorekit.TenantScope, bool, json.RawMessage) (*extsdk.ToolResult, error),
+	fn func(context.Context, appstorekit.TenantScope, extsdk.Principal, bool, json.RawMessage) (*extsdk.ToolResult, error),
 	body json.RawMessage,
 ) wireclient.HTTPInvokeResult {
 	if err := appstorekit.RequireWriteAccess(principal); err != nil {
@@ -776,7 +819,7 @@ func (p *Plugin) httpRunWriteTool(
 	if err != nil {
 		return cockpitAuthErrorResponse(err)
 	}
-	res, rpcErr := fn(txCtx, scope, true, body)
+	res, rpcErr := fn(txCtx, scope, principal, true, body)
 	if rpcErr != nil {
 		return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": rpcErr.Error()})
 	}

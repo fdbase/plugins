@@ -15,8 +15,9 @@ import (
 const ledgerMobileMaxRows = 8
 
 // handleMobileSummary serves GET /mobile/summary (host proxy: /api/v1/ext/routes/ext-ai-ledger/mobile/summary)
-// returning a tenant-scoped, RBAC-checked, XSS-sanitized `tone.blocks/v1` L1 summary card.
-func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal, q url.Values) wireclient.HTTPInvokeResult {
+// returning a tenant-scoped, RBAC-checked, XSS-sanitized `tone.blocks/v1` summary card by default,
+// or a validated `tone.blocks/v2` document with declarative `data_query` and `action_submit` when `?schema=v2` is requested.
+func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Principal, rawQuery string) wireclient.HTTPInvokeResult {
 	if err := appstorekit.RequireReadAccess(principal); err != nil {
 		return ledgerAuthErrorResponse(err)
 	}
@@ -25,6 +26,7 @@ func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Princ
 		return ledgerAuthErrorResponse(err)
 	}
 
+	q, _ := url.ParseQuery(rawQuery)
 	period, err := ParsePeriodMonth(strings.TrimSpace(q.Get("period_month")), p.now)
 	if err != nil {
 		return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -128,5 +130,36 @@ func (p *Plugin) handleMobileSummary(ctx context.Context, principal extsdk.Princ
 		"展示当前空间当月 AI 真实花费、节省工时 ROI 与部门分摊摘要。",
 		children,
 	)
+	if appstorekit.IsToneIRV2(rawQuery) {
+		slug := strings.TrimSpace(p.cfg.Slug)
+		if slug == "" {
+			slug = "ext-ai-ledger"
+		}
+		summaryRoute := fmt.Sprintf("/api/v1/ext/routes/%s/summary", slug)
+		usageRoute := fmt.Sprintf("/api/v1/ext/routes/%s/usage", slug)
+		v2Doc, err := appstorekit.UpgradeMobileSummaryToV2(
+			doc,
+			&extsdk.ToneDataQuery{
+				Source:         summaryRoute,
+				Method:         "GET",
+				Params:         map[string]any{"period_month": period},
+				FieldKeys:      []string{"fld_total_cost", "fld_completed_tasks", "fld_saved_hours", "fld_roi_multiple"},
+				RefreshSeconds: 60,
+			},
+			"ledger_usage_action_form",
+			"记录 AI 用量入账",
+			&extsdk.ToneActionSubmit{
+				Target:         usageRoute,
+				Method:         "POST",
+				ConfirmMessage: "确认将该笔 AI 调用成本计入本月账本？",
+				PayloadFields:  []string{"fld_department", "fld_model_name", "fld_input_tokens", "fld_output_tokens"},
+				RefreshQueries: []string{summaryRoute},
+			},
+		)
+		if err != nil {
+			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"error": "failed to build tone.blocks/v2 summary"})
+		}
+		return wireclient.JSONResponse(http.StatusOK, v2Doc)
+	}
 	return wireclient.JSONResponse(http.StatusOK, doc)
 }
