@@ -7,122 +7,48 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/fdbase/plugins/internal/appstorekit"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const pgOpTimeout = 5 * time.Second
 
-// PGStore persists sandbox baselines, immutable snapshots, comparisons, and settings
-// exclusively inside isolated PostgreSQL 17 schema `app_scenario_sandbox`.
+// PGStore persists sandbox baselines, immutable snapshots, comparisons, and tenant settings
+// exclusively inside isolated PostgreSQL 17 schema `app_scenario_sandbox` with PG17 RLS.
 type PGStore struct {
-	pool    *pgxpool.Pool
-	mu      sync.RWMutex
-	cached  SandboxThresholds
-	now     func() time.Time
-	baseSeq atomic.Uint64
-	snapSeq atomic.Uint64
-	compSeq atomic.Uint64
+	pool     *pgxpool.Pool
+	defaults SandboxThresholds
+	now      func() time.Time
+	baseSeq  atomic.Uint64
+	snapSeq  atomic.Uint64
+	compSeq  atomic.Uint64
 }
 
 var _ SandboxStorage = (*PGStore)(nil)
 
-// NewPGStore connects using FDBASE_PLUGIN_DATABASE_URL (or FDBASE_APP_DSN), pins
-// `search_path=app_scenario_sandbox`, applies embedded SQL migrations, and seeds default settings.
+// NewPGStore connects via appstorekit.OpenPool (bounded MaxConns=3, MinConns=0),
+// pins `search_path=app_scenario_sandbox`, and applies versioned migrations.
 func NewPGStore(ctx context.Context, databaseURL string, defaults SandboxThresholds, now func() time.Time) (*PGStore, error) {
-	dsn := strings.TrimSpace(databaseURL)
-	if dsn == "" {
-		return nil, errors.New("ext-scenario-sandbox: FDBASE_PLUGIN_DATABASE_URL is empty")
-	}
 	if now == nil {
 		now = time.Now
 	}
-	norm := defaults.normalized()
-
-	cfg, err := pgxpool.ParseConfig(dsn)
+	pool, err := appstorekit.OpenPool(ctx, databaseURL, AppSandboxSchemaName)
 	if err != nil {
-		return nil, fmt.Errorf("ext-scenario-sandbox: parse database url: %w", err)
-	}
-	if cfg.ConnConfig.RuntimeParams == nil {
-		cfg.ConnConfig.RuntimeParams = make(map[string]string)
-	}
-	cfg.ConnConfig.RuntimeParams["search_path"] = AppSandboxSchemaName
-	cfg.MaxConns = 16
-	cfg.MinConns = 1
-
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		return nil, fmt.Errorf("ext-scenario-sandbox: open pgxpool: %w", err)
-	}
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("ext-scenario-sandbox: ping pg17 app_scenario_sandbox: %w", err)
+		return nil, err
 	}
 	if err := RunPGMigrations(ctx, pool); err != nil {
 		pool.Close()
 		return nil, err
 	}
-
-	s := &PGStore{
-		pool:   pool,
-		cached: norm,
-		now:    now,
-	}
-	if err := s.ensureAndLoadSettings(ctx, norm); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("ext-scenario-sandbox: init settings: %w", err)
-	}
-	return s, nil
-}
-
-func (s *PGStore) ensureAndLoadSettings(ctx context.Context, defaults SandboxThresholds) error {
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO sandbox_settings (
-			id, default_currency, healthy_margin_bps, caution_margin_bps,
-			min_cash_buffer_weeks, max_snapshots, updated_at
-		) VALUES ('default', $1, $2, $3, $4, $5, $6)
-		ON CONFLICT (id) DO NOTHING`,
-		defaults.DefaultCurrency,
-		defaults.HealthyMarginBps,
-		defaults.CautionMarginBps,
-		defaults.MinCashBufferWeeks,
-		defaults.MaxSnapshots,
-		s.now().UTC(),
-	)
-	if err != nil {
-		return err
-	}
-	loaded, err := s.loadSettings(ctx)
-	if err != nil {
-		return err
-	}
-	s.mu.Lock()
-	s.cached = loaded
-	s.mu.Unlock()
-	return nil
-}
-
-func (s *PGStore) loadSettings(ctx context.Context) (SandboxThresholds, error) {
-	var t SandboxThresholds
-	err := s.pool.QueryRow(ctx, `
-		SELECT default_currency, healthy_margin_bps, caution_margin_bps,
-		       min_cash_buffer_weeks, max_snapshots
-		FROM sandbox_settings
-		WHERE id = 'default'`).Scan(
-		&t.DefaultCurrency,
-		&t.HealthyMarginBps,
-		&t.CautionMarginBps,
-		&t.MinCashBufferWeeks,
-		&t.MaxSnapshots,
-	)
-	if err != nil {
-		return SandboxThresholds{}, err
-	}
-	return t.normalized(), nil
+	return &PGStore{
+		pool:     pool,
+		defaults: defaults.normalized(),
+		now:      now,
+	}, nil
 }
 
 func (s *PGStore) StorageMode() string { return StorageModePG17 }
@@ -133,58 +59,99 @@ func (s *PGStore) Close() {
 	}
 }
 
-func (s *PGStore) Thresholds() SandboxThresholds {
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
-	defer cancel()
-	if loaded, err := s.loadSettings(ctx); err == nil {
-		s.mu.Lock()
-		s.cached = loaded
-		s.mu.Unlock()
-		return loaded
+func pgContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.cached
+	return context.WithTimeout(parent, pgOpTimeout)
 }
 
-func (s *PGStore) UpdateThresholds(patch ThresholdPatch) (SandboxThresholds, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+func tenantSettingsID(scope appstorekit.TenantScope) string {
+	norm := scope.Normalized()
+	return norm.OrgID + ":" + norm.SpaceID
+}
+
+func (s *PGStore) Thresholds(ctx context.Context) SandboxThresholds {
+	scope, ok := appstorekit.TenantFromContext(ctx)
+	if !ok || scope.IsEmpty() {
+		return s.defaults
+	}
+	opCtx, cancel := pgContext(ctx)
 	defer cancel()
-	next, err := applyThresholdPatch(s.Thresholds(), patch)
+
+	var loaded SandboxThresholds
+	err := appstorekit.WithTenantTx(opCtx, s.pool, scope, func(txCtx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(txCtx, `
+			SELECT default_currency, healthy_margin_bps, caution_margin_bps,
+			       min_cash_buffer_weeks, max_snapshots
+			FROM sandbox_settings
+			WHERE org_id = $1 AND space_id = $2
+			LIMIT 1`, scope.OrgID, scope.SpaceID,
+		).Scan(
+			&loaded.DefaultCurrency,
+			&loaded.HealthyMarginBps,
+			&loaded.CautionMarginBps,
+			&loaded.MinCashBufferWeeks,
+			&loaded.MaxSnapshots,
+		)
+	})
+	if err != nil {
+		return s.defaults
+	}
+	return loaded.normalized()
+}
+
+func (s *PGStore) UpdateThresholds(ctx context.Context, patch ThresholdPatch) (SandboxThresholds, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
 	if err != nil {
 		return SandboxThresholds{}, err
 	}
-	_, err = s.pool.Exec(ctx, `
-		INSERT INTO sandbox_settings (
-			id, default_currency, healthy_margin_bps, caution_margin_bps,
-			min_cash_buffer_weeks, max_snapshots, updated_at
-		) VALUES ('default', $1, $2, $3, $4, $5, $6)
-		ON CONFLICT (id) DO UPDATE SET
-			default_currency = EXCLUDED.default_currency,
-			healthy_margin_bps = EXCLUDED.healthy_margin_bps,
-			caution_margin_bps = EXCLUDED.caution_margin_bps,
-			min_cash_buffer_weeks = EXCLUDED.min_cash_buffer_weeks,
-			max_snapshots = EXCLUDED.max_snapshots,
-			updated_at = EXCLUDED.updated_at`,
-		next.DefaultCurrency,
-		next.HealthyMarginBps,
-		next.CautionMarginBps,
-		next.MinCashBufferWeeks,
-		next.MaxSnapshots,
-		s.now().UTC(),
-	)
+	opCtx, cancel := pgContext(ctx)
+	defer cancel()
+
+	next, err := applyThresholdPatch(s.Thresholds(ctx), patch)
+	if err != nil {
+		return SandboxThresholds{}, err
+	}
+	err = appstorekit.WithTenantTx(opCtx, s.pool, scope, func(txCtx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(txCtx, `
+			INSERT INTO sandbox_settings (
+				id, org_id, space_id, default_currency, healthy_margin_bps, caution_margin_bps,
+				min_cash_buffer_weeks, max_snapshots, updated_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			ON CONFLICT (id) DO UPDATE SET
+				default_currency = EXCLUDED.default_currency,
+				healthy_margin_bps = EXCLUDED.healthy_margin_bps,
+				caution_margin_bps = EXCLUDED.caution_margin_bps,
+				min_cash_buffer_weeks = EXCLUDED.min_cash_buffer_weeks,
+				max_snapshots = EXCLUDED.max_snapshots,
+				updated_at = EXCLUDED.updated_at
+			WHERE sandbox_settings.org_id = EXCLUDED.org_id
+			  AND sandbox_settings.space_id = EXCLUDED.space_id`,
+			tenantSettingsID(scope), scope.OrgID, scope.SpaceID,
+			next.DefaultCurrency,
+			next.HealthyMarginBps,
+			next.CautionMarginBps,
+			next.MinCashBufferWeeks,
+			next.MaxSnapshots,
+			s.now().UTC(),
+		)
+		return err
+	})
 	if err != nil {
 		return SandboxThresholds{}, fmt.Errorf("persist sandbox settings: %w", err)
 	}
-	s.mu.Lock()
-	s.cached = next
-	s.mu.Unlock()
 	return next, nil
 }
 
-func (s *PGStore) SaveBaseline(base BaselineModel) (BaselineModel, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+func (s *PGStore) SaveBaseline(ctx context.Context, base BaselineModel) (BaselineModel, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return BaselineModel{}, err
+	}
+	opCtx, cancel := pgContext(ctx)
 	defer cancel()
+
 	now := s.now().UTC()
 	if strings.TrimSpace(base.ID) == "" {
 		seq := s.baseSeq.Add(1)
@@ -195,132 +162,174 @@ func (s *PGStore) SaveBaseline(base BaselineModel) (BaselineModel, error) {
 	}
 	base.UpdatedAt = now
 
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO sandbox_baselines (
-			id, org_id, space_id, name, company_name, currency, period_type,
-			volume_units, revenue_cents, unit_cost_cents, freight_cost_cents,
-			returns_rebates_cents, fixed_overhead_cents, fx_exposure_cents,
-			ar_days, ap_days, starting_cash_cents, credit_limit_cents,
-			notes, created_at, updated_at
-		) VALUES (
-			$1, '', '', $2, $3, $4, $5,
-			$6, $7, $8, $9,
-			$10, $11, $12,
-			$13, $14, $15, $16,
-			$17, $18, $19
+	err = appstorekit.WithTenantTx(opCtx, s.pool, scope, func(txCtx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(txCtx, `
+			INSERT INTO sandbox_baselines (
+				id, org_id, space_id, name, company_name, currency, period_type,
+				volume_units, revenue_cents, unit_cost_cents, freight_cost_cents,
+				returns_rebates_cents, fixed_overhead_cents, fx_exposure_cents,
+				ar_days, ap_days, starting_cash_cents, credit_limit_cents,
+				notes, created_at, updated_at
+			) VALUES (
+				$1, $2, $3, $4, $5, $6, $7,
+				$8, $9, $10, $11,
+				$12, $13, $14,
+				$15, $16, $17, $18,
+				$19, $20, $21
+			)
+			ON CONFLICT (id) DO UPDATE SET
+				name = EXCLUDED.name,
+				company_name = EXCLUDED.company_name,
+				currency = EXCLUDED.currency,
+				period_type = EXCLUDED.period_type,
+				volume_units = EXCLUDED.volume_units,
+				revenue_cents = EXCLUDED.revenue_cents,
+				unit_cost_cents = EXCLUDED.unit_cost_cents,
+				freight_cost_cents = EXCLUDED.freight_cost_cents,
+				returns_rebates_cents = EXCLUDED.returns_rebates_cents,
+				fixed_overhead_cents = EXCLUDED.fixed_overhead_cents,
+				fx_exposure_cents = EXCLUDED.fx_exposure_cents,
+				ar_days = EXCLUDED.ar_days,
+				ap_days = EXCLUDED.ap_days,
+				starting_cash_cents = EXCLUDED.starting_cash_cents,
+				credit_limit_cents = EXCLUDED.credit_limit_cents,
+				notes = EXCLUDED.notes,
+				updated_at = EXCLUDED.updated_at
+			WHERE sandbox_baselines.org_id = EXCLUDED.org_id
+			  AND sandbox_baselines.space_id = EXCLUDED.space_id`,
+			base.ID, scope.OrgID, scope.SpaceID,
+			base.Name, base.CompanyName, base.Currency, base.PeriodType,
+			base.VolumeUnits, base.RevenueCents, base.UnitCostCents, base.FreightCostCents,
+			base.ReturnsRebatesCents, base.FixedOverheadCents, base.FXExposureCents,
+			base.ARDays, base.APDays, base.StartingCashCents, base.CreditLimitCents,
+			base.Notes, base.CreatedAt, base.UpdatedAt,
 		)
-		ON CONFLICT (id) DO UPDATE SET
-			name = EXCLUDED.name,
-			company_name = EXCLUDED.company_name,
-			currency = EXCLUDED.currency,
-			period_type = EXCLUDED.period_type,
-			volume_units = EXCLUDED.volume_units,
-			revenue_cents = EXCLUDED.revenue_cents,
-			unit_cost_cents = EXCLUDED.unit_cost_cents,
-			freight_cost_cents = EXCLUDED.freight_cost_cents,
-			returns_rebates_cents = EXCLUDED.returns_rebates_cents,
-			fixed_overhead_cents = EXCLUDED.fixed_overhead_cents,
-			fx_exposure_cents = EXCLUDED.fx_exposure_cents,
-			ar_days = EXCLUDED.ar_days,
-			ap_days = EXCLUDED.ap_days,
-			starting_cash_cents = EXCLUDED.starting_cash_cents,
-			credit_limit_cents = EXCLUDED.credit_limit_cents,
-			notes = EXCLUDED.notes,
-			updated_at = EXCLUDED.updated_at`,
-		base.ID, base.Name, base.CompanyName, base.Currency, base.PeriodType,
-		base.VolumeUnits, base.RevenueCents, base.UnitCostCents, base.FreightCostCents,
-		base.ReturnsRebatesCents, base.FixedOverheadCents, base.FXExposureCents,
-		base.ARDays, base.APDays, base.StartingCashCents, base.CreditLimitCents,
-		base.Notes, base.CreatedAt, base.UpdatedAt,
-	)
+		return err
+	})
 	if err != nil {
 		return BaselineModel{}, fmt.Errorf("persist baseline: %w", err)
 	}
 	return base, nil
 }
 
-func (s *PGStore) GetBaseline(id string) (BaselineModel, bool) {
+func (s *PGStore) GetBaseline(ctx context.Context, id string) (BaselineModel, bool) {
 	if strings.TrimSpace(id) == "" {
 		return BaselineModel{}, false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return BaselineModel{}, false
+	}
+	opCtx, cancel := pgContext(ctx)
 	defer cancel()
+
 	var b BaselineModel
-	err := s.pool.QueryRow(ctx, `
-		SELECT id, name, company_name, currency, period_type,
-		       volume_units, revenue_cents, unit_cost_cents, freight_cost_cents,
-		       returns_rebates_cents, fixed_overhead_cents, fx_exposure_cents,
-		       ar_days, ap_days, starting_cash_cents, credit_limit_cents,
-		       notes, created_at, updated_at
-		FROM sandbox_baselines
-		WHERE id = $1`, strings.TrimSpace(id)).Scan(
-		&b.ID, &b.Name, &b.CompanyName, &b.Currency, &b.PeriodType,
-		&b.VolumeUnits, &b.RevenueCents, &b.UnitCostCents, &b.FreightCostCents,
-		&b.ReturnsRebatesCents, &b.FixedOverheadCents, &b.FXExposureCents,
-		&b.ARDays, &b.APDays, &b.StartingCashCents, &b.CreditLimitCents,
-		&b.Notes, &b.CreatedAt, &b.UpdatedAt,
-	)
+	err = appstorekit.WithTenantTx(opCtx, s.pool, scope, func(txCtx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(txCtx, `
+			SELECT id, name, company_name, currency, period_type,
+			       volume_units, revenue_cents, unit_cost_cents, freight_cost_cents,
+			       returns_rebates_cents, fixed_overhead_cents, fx_exposure_cents,
+			       ar_days, ap_days, starting_cash_cents, credit_limit_cents,
+			       notes, created_at, updated_at
+			FROM sandbox_baselines
+			WHERE org_id = $1 AND space_id = $2 AND id = $3`,
+			scope.OrgID, scope.SpaceID, strings.TrimSpace(id),
+		).Scan(
+			&b.ID, &b.Name, &b.CompanyName, &b.Currency, &b.PeriodType,
+			&b.VolumeUnits, &b.RevenueCents, &b.UnitCostCents, &b.FreightCostCents,
+			&b.ReturnsRebatesCents, &b.FixedOverheadCents, &b.FXExposureCents,
+			&b.ARDays, &b.APDays, &b.StartingCashCents, &b.CreditLimitCents,
+			&b.Notes, &b.CreatedAt, &b.UpdatedAt,
+		)
+	})
 	if errors.Is(err, pgx.ErrNoRows) || err != nil {
 		return BaselineModel{}, false
 	}
 	return b, true
 }
 
-func (s *PGStore) ListBaselines(limit int) []BaselineModel {
+func (s *PGStore) ListBaselines(ctx context.Context, limit int) []BaselineModel {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return []BaselineModel{}
+	}
 	if limit <= 0 {
 		limit = 50
 	}
 	if limit > 200 {
 		limit = 200
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+	opCtx, cancel := pgContext(ctx)
 	defer cancel()
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, name, company_name, currency, period_type,
-		       volume_units, revenue_cents, unit_cost_cents, freight_cost_cents,
-		       returns_rebates_cents, fixed_overhead_cents, fx_exposure_cents,
-		       ar_days, ap_days, starting_cash_cents, credit_limit_cents,
-		       notes, created_at, updated_at
-		FROM sandbox_baselines
-		ORDER BY updated_at DESC, id DESC
-		LIMIT $1`, limit)
-	if err != nil {
-		return []BaselineModel{}
-	}
-	defer rows.Close()
+
 	out := make([]BaselineModel, 0, minInt(limit, 32))
-	for rows.Next() {
-		var b BaselineModel
-		if err := rows.Scan(
-			&b.ID, &b.Name, &b.CompanyName, &b.Currency, &b.PeriodType,
-			&b.VolumeUnits, &b.RevenueCents, &b.UnitCostCents, &b.FreightCostCents,
-			&b.ReturnsRebatesCents, &b.FixedOverheadCents, &b.FXExposureCents,
-			&b.ARDays, &b.APDays, &b.StartingCashCents, &b.CreditLimitCents,
-			&b.Notes, &b.CreatedAt, &b.UpdatedAt,
-		); err != nil {
-			continue
+	_ = appstorekit.WithTenantTx(opCtx, s.pool, scope, func(txCtx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(txCtx, `
+			SELECT id, name, company_name, currency, period_type,
+			       volume_units, revenue_cents, unit_cost_cents, freight_cost_cents,
+			       returns_rebates_cents, fixed_overhead_cents, fx_exposure_cents,
+			       ar_days, ap_days, starting_cash_cents, credit_limit_cents,
+			       notes, created_at, updated_at
+			FROM sandbox_baselines
+			WHERE org_id = $1 AND space_id = $2
+			ORDER BY updated_at DESC, id DESC
+			LIMIT $3`, scope.OrgID, scope.SpaceID, limit)
+		if err != nil {
+			return err
 		}
-		out = append(out, b)
-	}
+		defer rows.Close()
+		for rows.Next() {
+			var b BaselineModel
+			if err := rows.Scan(
+				&b.ID, &b.Name, &b.CompanyName, &b.Currency, &b.PeriodType,
+				&b.VolumeUnits, &b.RevenueCents, &b.UnitCostCents, &b.FreightCostCents,
+				&b.ReturnsRebatesCents, &b.FixedOverheadCents, &b.FXExposureCents,
+				&b.ARDays, &b.APDays, &b.StartingCashCents, &b.CreditLimitCents,
+				&b.Notes, &b.CreatedAt, &b.UpdatedAt,
+			); err != nil {
+				continue
+			}
+			out = append(out, b)
+		}
+		return rows.Err()
+	})
 	return out
 }
 
-func (s *PGStore) DeleteBaseline(id string) bool {
+func (s *PGStore) DeleteBaseline(ctx context.Context, id string) bool {
 	if strings.TrimSpace(id) == "" {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
-	defer cancel()
-	tag, err := s.pool.Exec(ctx, `DELETE FROM sandbox_baselines WHERE id = $1`, strings.TrimSpace(id))
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
 	if err != nil {
 		return false
 	}
-	return tag.RowsAffected() > 0
+	opCtx, cancel := pgContext(ctx)
+	defer cancel()
+
+	deleted := false
+	_ = appstorekit.WithTenantTx(opCtx, s.pool, scope, func(txCtx context.Context, tx pgx.Tx) error {
+		tag, err := tx.Exec(txCtx,
+			`DELETE FROM sandbox_baselines WHERE org_id = $1 AND space_id = $2 AND id = $3`,
+			scope.OrgID, scope.SpaceID, strings.TrimSpace(id),
+		)
+		if err != nil {
+			return err
+		}
+		deleted = tag.RowsAffected() > 0
+		return nil
+	})
+	return deleted
 }
 
-func (s *PGStore) SaveSnapshot(snap ScenarioSnapshot) (ScenarioSnapshot, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+func (s *PGStore) SaveSnapshot(ctx context.Context, snap ScenarioSnapshot) (ScenarioSnapshot, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return ScenarioSnapshot{}, err
+	}
+	opCtx, cancel := pgContext(ctx)
 	defer cancel()
+
 	now := s.now().UTC()
 	if strings.TrimSpace(snap.ID) == "" {
 		seq := s.snapSeq.Add(1)
@@ -337,49 +346,63 @@ func (s *PGStore) SaveSnapshot(snap ScenarioSnapshot) (ScenarioSnapshot, error) 
 	if err != nil {
 		return ScenarioSnapshot{}, fmt.Errorf("marshal snapshot result: %w", err)
 	}
-	_, err = s.pool.Exec(ctx, `
-		INSERT INTO sandbox_snapshots (
-			id, org_id, space_id, baseline_id, scenario_name, currency,
-			projected_revenue_cents, projected_profit_cents, projected_margin_bps,
-			break_even_revenue_cents, min_cash_cents, cash_out_week,
-			verdict_color, verdict_label, shock_payload, result_payload, created_at
-		) VALUES (
-			$1, '', '', $2, $3, $4,
-			$5, $6, $7,
-			$8, $9, $10,
-			$11, $12, $13, $14, $15
-		)`,
-		snap.ID, snap.BaselineID, snap.ScenarioName, normalizeCurrency(snap.Currency),
-		snap.ProjectedRevenueCents, snap.ProjectedProfitCents, snap.ProjectedMarginBps,
-		snap.BreakEvenRevenueCents, snap.MinCashCents, snap.CashOutWeek,
-		snap.VerdictColor, snap.VerdictLabel, shockRaw, resRaw, snap.CreatedAt,
-	)
+
+	err = appstorekit.WithTenantTx(opCtx, s.pool, scope, func(txCtx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(txCtx, `
+			INSERT INTO sandbox_snapshots (
+				id, org_id, space_id, baseline_id, scenario_name, currency,
+				projected_revenue_cents, projected_profit_cents, projected_margin_bps,
+				break_even_revenue_cents, min_cash_cents, cash_out_week,
+				verdict_color, verdict_label, shock_payload, result_payload, created_at
+			) VALUES (
+				$1, $2, $3, $4, $5, $6,
+				$7, $8, $9,
+				$10, $11, $12,
+				$13, $14, $15, $16, $17
+			)`,
+			snap.ID, scope.OrgID, scope.SpaceID,
+			snap.BaselineID, snap.ScenarioName, normalizeCurrency(snap.Currency),
+			snap.ProjectedRevenueCents, snap.ProjectedProfitCents, snap.ProjectedMarginBps,
+			snap.BreakEvenRevenueCents, snap.MinCashCents, snap.CashOutWeek,
+			snap.VerdictColor, snap.VerdictLabel, shockRaw, resRaw, snap.CreatedAt,
+		)
+		return err
+	})
 	if err != nil {
 		return ScenarioSnapshot{}, fmt.Errorf("persist snapshot: %w", err)
 	}
 	return snap, nil
 }
 
-func (s *PGStore) GetSnapshot(id string) (ScenarioSnapshot, bool) {
+func (s *PGStore) GetSnapshot(ctx context.Context, id string) (ScenarioSnapshot, bool) {
 	if strings.TrimSpace(id) == "" {
 		return ScenarioSnapshot{}, false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return ScenarioSnapshot{}, false
+	}
+	opCtx, cancel := pgContext(ctx)
 	defer cancel()
+
 	var sn ScenarioSnapshot
 	var shockRaw, resRaw []byte
-	err := s.pool.QueryRow(ctx, `
-		SELECT id, baseline_id, scenario_name, currency,
-		       projected_revenue_cents, projected_profit_cents, projected_margin_bps,
-		       break_even_revenue_cents, min_cash_cents, cash_out_week,
-		       verdict_color, verdict_label, shock_payload, result_payload, created_at
-		FROM sandbox_snapshots
-		WHERE id = $1`, strings.TrimSpace(id)).Scan(
-		&sn.ID, &sn.BaselineID, &sn.ScenarioName, &sn.Currency,
-		&sn.ProjectedRevenueCents, &sn.ProjectedProfitCents, &sn.ProjectedMarginBps,
-		&sn.BreakEvenRevenueCents, &sn.MinCashCents, &sn.CashOutWeek,
-		&sn.VerdictColor, &sn.VerdictLabel, &shockRaw, &resRaw, &sn.CreatedAt,
-	)
+	err = appstorekit.WithTenantTx(opCtx, s.pool, scope, func(txCtx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(txCtx, `
+			SELECT id, baseline_id, scenario_name, currency,
+			       projected_revenue_cents, projected_profit_cents, projected_margin_bps,
+			       break_even_revenue_cents, min_cash_cents, cash_out_week,
+			       verdict_color, verdict_label, shock_payload, result_payload, created_at
+			FROM sandbox_snapshots
+			WHERE org_id = $1 AND space_id = $2 AND id = $3`,
+			scope.OrgID, scope.SpaceID, strings.TrimSpace(id),
+		).Scan(
+			&sn.ID, &sn.BaselineID, &sn.ScenarioName, &sn.Currency,
+			&sn.ProjectedRevenueCents, &sn.ProjectedProfitCents, &sn.ProjectedMarginBps,
+			&sn.BreakEvenRevenueCents, &sn.MinCashCents, &sn.CashOutWeek,
+			&sn.VerdictColor, &sn.VerdictLabel, &shockRaw, &resRaw, &sn.CreatedAt,
+		)
+	})
 	if errors.Is(err, pgx.ErrNoRows) || err != nil {
 		return ScenarioSnapshot{}, false
 	}
@@ -388,65 +411,79 @@ func (s *PGStore) GetSnapshot(id string) (ScenarioSnapshot, bool) {
 	return sn, true
 }
 
-func (s *PGStore) ListSnapshots(baselineID string, limit int) []SnapshotSummary {
+func (s *PGStore) ListSnapshots(ctx context.Context, baselineID string, limit int) []SnapshotSummary {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return []SnapshotSummary{}
+	}
 	if limit <= 0 {
 		limit = 50
 	}
 	if limit > 200 {
 		limit = 200
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+	opCtx, cancel := pgContext(ctx)
 	defer cancel()
-	var (
-		rows pgx.Rows
-		err  error
-	)
-	filterBase := strings.TrimSpace(baselineID)
-	if filterBase != "" {
-		rows, err = s.pool.Query(ctx, `
-			SELECT id, baseline_id, scenario_name, currency,
-			       projected_revenue_cents, projected_profit_cents, projected_margin_bps,
-			       min_cash_cents, cash_out_week, verdict_color, verdict_label, created_at
-			FROM sandbox_snapshots
-			WHERE baseline_id = $1
-			ORDER BY created_at DESC, id DESC
-			LIMIT $2`, filterBase, limit)
-	} else {
-		rows, err = s.pool.Query(ctx, `
-			SELECT id, baseline_id, scenario_name, currency,
-			       projected_revenue_cents, projected_profit_cents, projected_margin_bps,
-			       min_cash_cents, cash_out_week, verdict_color, verdict_label, created_at
-			FROM sandbox_snapshots
-			ORDER BY created_at DESC, id DESC
-			LIMIT $1`, limit)
-	}
-	if err != nil {
-		return []SnapshotSummary{}
-	}
-	defer rows.Close()
+
 	out := make([]SnapshotSummary, 0, minInt(limit, 32))
-	for rows.Next() {
-		var sm SnapshotSummary
-		if err := rows.Scan(
-			&sm.ID, &sm.BaselineID, &sm.ScenarioName, &sm.Currency,
-			&sm.ProjectedRevenueCents, &sm.ProjectedProfitCents, &sm.ProjectedMarginBps,
-			&sm.MinCashCents, &sm.CashOutWeek, &sm.VerdictColor, &sm.VerdictLabel, &sm.CreatedAt,
-		); err != nil {
-			continue
+	filterBase := strings.TrimSpace(baselineID)
+	_ = appstorekit.WithTenantTx(opCtx, s.pool, scope, func(txCtx context.Context, tx pgx.Tx) error {
+		var (
+			rows pgx.Rows
+			err  error
+		)
+		if filterBase != "" {
+			rows, err = tx.Query(txCtx, `
+				SELECT id, baseline_id, scenario_name, currency,
+				       projected_revenue_cents, projected_profit_cents, projected_margin_bps,
+				       min_cash_cents, cash_out_week, verdict_color, verdict_label, created_at
+				FROM sandbox_snapshots
+				WHERE org_id = $1 AND space_id = $2 AND baseline_id = $3
+				ORDER BY created_at DESC, id DESC
+				LIMIT $4`, scope.OrgID, scope.SpaceID, filterBase, limit)
+		} else {
+			rows, err = tx.Query(txCtx, `
+				SELECT id, baseline_id, scenario_name, currency,
+				       projected_revenue_cents, projected_profit_cents, projected_margin_bps,
+				       min_cash_cents, cash_out_week, verdict_color, verdict_label, created_at
+				FROM sandbox_snapshots
+				WHERE org_id = $1 AND space_id = $2
+				ORDER BY created_at DESC, id DESC
+				LIMIT $3`, scope.OrgID, scope.SpaceID, limit)
 		}
-		cur := normalizeCurrency(sm.Currency)
-		sm.ProjectedRevenueDisp = FormatMoneyCents(sm.ProjectedRevenueCents, cur)
-		sm.ProjectedProfitDisp = FormatMoneyCents(sm.ProjectedProfitCents, cur)
-		sm.ProjectedMarginPct = FormatBpsPercent(sm.ProjectedMarginBps, sm.ProjectedRevenueCents > 0)
-		sm.MinCashDisp = FormatMoneyCents(sm.MinCashCents, cur)
-		out = append(out, sm)
-	}
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var sm SnapshotSummary
+			if err := rows.Scan(
+				&sm.ID, &sm.BaselineID, &sm.ScenarioName, &sm.Currency,
+				&sm.ProjectedRevenueCents, &sm.ProjectedProfitCents, &sm.ProjectedMarginBps,
+				&sm.MinCashCents, &sm.CashOutWeek, &sm.VerdictColor, &sm.VerdictLabel, &sm.CreatedAt,
+			); err != nil {
+				continue
+			}
+			cur := normalizeCurrency(sm.Currency)
+			sm.ProjectedRevenueDisp = FormatMoneyCents(sm.ProjectedRevenueCents, cur)
+			sm.ProjectedProfitDisp = FormatMoneyCents(sm.ProjectedProfitCents, cur)
+			sm.ProjectedMarginPct = FormatBpsPercent(sm.ProjectedMarginBps, sm.ProjectedRevenueCents > 0)
+			sm.MinCashDisp = FormatMoneyCents(sm.MinCashCents, cur)
+			out = append(out, sm)
+		}
+		return rows.Err()
+	})
 	return out
 }
 
-func (s *PGStore) SaveComparison(comp ComparisonResult) (ComparisonResult, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+func (s *PGStore) SaveComparison(ctx context.Context, comp ComparisonResult) (ComparisonResult, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return ComparisonResult{}, err
+	}
+	opCtx, cancel := pgContext(ctx)
 	defer cancel()
+
 	now := s.now().UTC()
 	if strings.TrimSpace(comp.ID) == "" {
 		seq := s.compSeq.Add(1)
@@ -459,14 +496,19 @@ func (s *PGStore) SaveComparison(comp ComparisonResult) (ComparisonResult, error
 	if err != nil {
 		return ComparisonResult{}, fmt.Errorf("marshal comparison: %w", err)
 	}
-	_, err = s.pool.Exec(ctx, `
-		INSERT INTO sandbox_comparisons (
-			id, org_id, space_id, baseline_id, title, recommended_name,
-			scenario_count, comparison_payload, created_at
-		) VALUES ($1, '', '', $2, $3, $4, $5, $6, $7)`,
-		comp.ID, comp.BaselineID, comp.Title, comp.RecommendedName,
-		len(comp.Items), raw, comp.CreatedAt,
-	)
+
+	err = appstorekit.WithTenantTx(opCtx, s.pool, scope, func(txCtx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(txCtx, `
+			INSERT INTO sandbox_comparisons (
+				id, org_id, space_id, baseline_id, title, recommended_name,
+				scenario_count, comparison_payload, created_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+			comp.ID, scope.OrgID, scope.SpaceID,
+			comp.BaselineID, comp.Title, comp.RecommendedName,
+			len(comp.Items), raw, comp.CreatedAt,
+		)
+		return err
+	})
 	if err != nil {
 		slog.Warn("ext-scenario-sandbox: persist comparison failed", "error", err)
 		return ComparisonResult{}, fmt.Errorf("persist comparison: %w", err)
@@ -474,17 +516,26 @@ func (s *PGStore) SaveComparison(comp ComparisonResult) (ComparisonResult, error
 	return comp, nil
 }
 
-func (s *PGStore) GetComparison(id string) (ComparisonResult, bool) {
+func (s *PGStore) GetComparison(ctx context.Context, id string) (ComparisonResult, bool) {
 	if strings.TrimSpace(id) == "" {
 		return ComparisonResult{}, false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return ComparisonResult{}, false
+	}
+	opCtx, cancel := pgContext(ctx)
 	defer cancel()
+
 	var raw []byte
-	err := s.pool.QueryRow(ctx, `
-		SELECT comparison_payload
-		FROM sandbox_comparisons
-		WHERE id = $1`, strings.TrimSpace(id)).Scan(&raw)
+	err = appstorekit.WithTenantTx(opCtx, s.pool, scope, func(txCtx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(txCtx, `
+			SELECT comparison_payload
+			FROM sandbox_comparisons
+			WHERE org_id = $1 AND space_id = $2 AND id = $3`,
+			scope.OrgID, scope.SpaceID, strings.TrimSpace(id),
+		).Scan(&raw)
+	})
 	if errors.Is(err, pgx.ErrNoRows) || err != nil {
 		return ComparisonResult{}, false
 	}
@@ -495,37 +546,46 @@ func (s *PGStore) GetComparison(id string) (ComparisonResult, bool) {
 	return out, true
 }
 
-func (s *PGStore) ListComparisons(limit int) []ComparisonSummary {
+func (s *PGStore) ListComparisons(ctx context.Context, limit int) []ComparisonSummary {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return []ComparisonSummary{}
+	}
 	if limit <= 0 {
 		limit = 20
 	}
 	if limit > 200 {
 		limit = 200
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+	opCtx, cancel := pgContext(ctx)
 	defer cancel()
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, baseline_id, title, recommended_name, scenario_count, created_at
-		FROM sandbox_comparisons
-		ORDER BY created_at DESC, id DESC
-		LIMIT $1`, limit)
-	if err != nil {
-		return []ComparisonSummary{}
-	}
-	defer rows.Close()
+
 	out := make([]ComparisonSummary, 0, minInt(limit, 32))
-	for rows.Next() {
-		var sm ComparisonSummary
-		if err := rows.Scan(&sm.ID, &sm.BaselineID, &sm.Title, &sm.RecommendedName, &sm.ScenarioCount, &sm.CreatedAt); err != nil {
-			continue
+	_ = appstorekit.WithTenantTx(opCtx, s.pool, scope, func(txCtx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(txCtx, `
+			SELECT id, baseline_id, title, recommended_name, scenario_count, created_at
+			FROM sandbox_comparisons
+			WHERE org_id = $1 AND space_id = $2
+			ORDER BY created_at DESC, id DESC
+			LIMIT $3`, scope.OrgID, scope.SpaceID, limit)
+		if err != nil {
+			return err
 		}
-		out = append(out, sm)
-	}
+		defer rows.Close()
+		for rows.Next() {
+			var sm ComparisonSummary
+			if err := rows.Scan(&sm.ID, &sm.BaselineID, &sm.Title, &sm.RecommendedName, &sm.ScenarioCount, &sm.CreatedAt); err != nil {
+				continue
+			}
+			out = append(out, sm)
+		}
+		return rows.Err()
+	})
 	return out
 }
 
 func (s *PGStore) Stats() StorageStats {
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+	ctx, cancel := pgContext(context.Background())
 	defer cancel()
 	var st StorageStats
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM sandbox_baselines`).Scan(&st.BaselineCount)

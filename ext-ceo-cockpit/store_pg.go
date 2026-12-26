@@ -5,12 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/fdbase/plugins/internal/appstorekit"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -18,11 +17,10 @@ import (
 const pgOpTimeout = 5 * time.Second
 
 // PGStore persists cockpit settings, analysis runs, and morning brief snapshots
-// exclusively inside isolated PostgreSQL 17 schema `app_ceo_cockpit`.
+// exclusively inside isolated PostgreSQL 17 schema `app_ceo_cockpit` with FORCE RLS.
 type PGStore struct {
 	pool     *pgxpool.Pool
-	mu       sync.RWMutex
-	cached   CockpitThresholds
+	defaults CockpitThresholds
 	now      func() time.Time
 	seq      atomic.Uint64
 	briefSeq atomic.Uint64
@@ -30,104 +28,32 @@ type PGStore struct {
 
 var _ CockpitStorage = (*PGStore)(nil)
 
-// NewPGStore connects using FDBASE_PLUGIN_DATABASE_URL (or FDBASE_APP_DSN), pins
-// `search_path=app_ceo_cockpit`, applies embedded SQL migrations, and seeds default settings.
+// NewPGStore connects via appstorekit.OpenPool (bounded pool, pinned search_path=app_ceo_cockpit)
+// and applies embedded SQL migrations with advisory locking.
 func NewPGStore(ctx context.Context, databaseURL string, defaults CockpitThresholds, now func() time.Time) (*PGStore, error) {
-	dsn := strings.TrimSpace(databaseURL)
-	if dsn == "" {
-		return nil, errors.New("ext-ceo-cockpit: FDBASE_PLUGIN_DATABASE_URL is empty")
-	}
 	if now == nil {
 		now = time.Now
 	}
 	norm := defaults.normalized()
 
-	cfg, err := pgxpool.ParseConfig(dsn)
+	pool, err := appstorekit.OpenPool(ctx, databaseURL, AppCockpitSchemaName)
 	if err != nil {
-		return nil, fmt.Errorf("ext-ceo-cockpit: parse database url: %w", err)
-	}
-	if cfg.ConnConfig.RuntimeParams == nil {
-		cfg.ConnConfig.RuntimeParams = make(map[string]string)
-	}
-	cfg.ConnConfig.RuntimeParams["search_path"] = AppCockpitSchemaName
-	cfg.MaxConns = 16
-	cfg.MinConns = 1
-
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		return nil, fmt.Errorf("ext-ceo-cockpit: open pgxpool: %w", err)
-	}
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("ext-ceo-cockpit: ping pg17 app_ceo_cockpit: %w", err)
+		return nil, fmt.Errorf("ext-ceo-cockpit: %w", err)
 	}
 	if err := RunPGMigrations(ctx, pool); err != nil {
 		pool.Close()
 		return nil, err
 	}
 
-	s := &PGStore{
-		pool:   pool,
-		cached: norm,
-		now:    now,
-	}
-	if err := s.ensureAndLoadSettings(ctx, norm); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("ext-ceo-cockpit: init settings: %w", err)
-	}
-	return s, nil
-}
-
-func (s *PGStore) ensureAndLoadSettings(ctx context.Context, defaults CockpitThresholds) error {
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO cockpit_settings (
-			id, default_currency, low_margin_threshold_bps, stagnant_days_threshold,
-			high_risk_overdue_days, consecutive_loss_min_orders, max_history_records, updated_at
-		) VALUES ('default', $1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (id) DO NOTHING`,
-		defaults.DefaultCurrency,
-		defaults.LowMarginThresholdBps,
-		defaults.StagnantDaysThreshold,
-		defaults.HighRiskOverdueDays,
-		defaults.ConsecutiveLossMinOrders,
-		defaults.MaxHistoryRecords,
-		s.now().UTC(),
-	)
-	if err != nil {
-		return err
-	}
-	loaded, err := s.loadSettings(ctx)
-	if err != nil {
-		return err
-	}
-	s.mu.Lock()
-	s.cached = loaded
-	s.mu.Unlock()
-	return nil
-}
-
-func (s *PGStore) loadSettings(ctx context.Context) (CockpitThresholds, error) {
-	var t CockpitThresholds
-	err := s.pool.QueryRow(ctx, `
-		SELECT default_currency, low_margin_threshold_bps, stagnant_days_threshold,
-		       high_risk_overdue_days, consecutive_loss_min_orders, max_history_records
-		FROM cockpit_settings
-		WHERE id = 'default'`).Scan(
-		&t.DefaultCurrency,
-		&t.LowMarginThresholdBps,
-		&t.StagnantDaysThreshold,
-		&t.HighRiskOverdueDays,
-		&t.ConsecutiveLossMinOrders,
-		&t.MaxHistoryRecords,
-	)
-	if err != nil {
-		return CockpitThresholds{}, err
-	}
-	return t.normalized(), nil
+	return &PGStore{
+		pool:     pool,
+		defaults: norm,
+		now:      now,
+	}, nil
 }
 
 // StorageMode identifies this store as the isolated PostgreSQL 17 backend.
-func (s *PGStore) StorageMode() string { return "pg17" }
+func (s *PGStore) StorageMode() string { return appstorekit.StorageModePG17 }
 
 // Close cleanly releases the underlying pgxpool.
 func (s *PGStore) Close() {
@@ -136,229 +62,371 @@ func (s *PGStore) Close() {
 	}
 }
 
-// Thresholds reads the active thresholds from PG17 (falling back to cached copy on transient errors).
-func (s *PGStore) Thresholds() CockpitThresholds {
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
-	defer cancel()
-	if loaded, err := s.loadSettings(ctx); err == nil {
-		s.mu.Lock()
-		s.cached = loaded
-		s.mu.Unlock()
-		return loaded
+func withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.cached
+	return context.WithTimeout(ctx, pgOpTimeout)
 }
 
-// UpdateThresholds atomically validates and persists a partial threshold update.
-func (s *PGStore) UpdateThresholds(patch ThresholdPatch) (CockpitThresholds, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+func (s *PGStore) loadSettingsTx(ctx context.Context, tx pgx.Tx, scope appstorekit.TenantScope) (CockpitThresholds, bool, error) {
+	var t CockpitThresholds
+	err := tx.QueryRow(ctx, `
+		SELECT default_currency, low_margin_threshold_bps, stagnant_days_threshold,
+		       high_risk_overdue_days, consecutive_loss_min_orders, max_history_records
+		FROM cockpit_settings
+		WHERE org_id = $1 AND space_id = $2
+		LIMIT 1`, scope.OrgID, scope.SpaceID).Scan(
+		&t.DefaultCurrency,
+		&t.LowMarginThresholdBps,
+		&t.StagnantDaysThreshold,
+		&t.HighRiskOverdueDays,
+		&t.ConsecutiveLossMinOrders,
+		&t.MaxHistoryRecords,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return s.defaults, false, nil
+	}
+	if err != nil {
+		return CockpitThresholds{}, false, err
+	}
+	return t.normalized(), true, nil
+}
+
+// Thresholds reads the active tenant-scoped thresholds from PG17 (falling back to defaults if not yet customized).
+func (s *PGStore) Thresholds(ctx context.Context, scope appstorekit.TenantScope) (CockpitThresholds, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return CockpitThresholds{}, err
+	}
+	opCtx, cancel := withTimeout(ctx)
 	defer cancel()
 
-	cur := s.Thresholds()
-	next, err := applyThresholdPatch(cur, patch)
+	var result CockpitThresholds
+	err := appstorekit.WithTenantTx(opCtx, s.pool, norm, func(txCtx context.Context, tx pgx.Tx) error {
+		loaded, _, err := s.loadSettingsTx(txCtx, tx, norm)
+		if err != nil {
+			return err
+		}
+		result = loaded
+		return nil
+	})
+	if err != nil {
+		return CockpitThresholds{}, fmt.Errorf("load cockpit settings: %w", err)
+	}
+	return result, nil
+}
+
+// UpdateThresholds atomically validates and persists a per-tenant partial threshold update.
+func (s *PGStore) UpdateThresholds(ctx context.Context, scope appstorekit.TenantScope, patch ThresholdPatch) (CockpitThresholds, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return CockpitThresholds{}, err
+	}
+	opCtx, cancel := withTimeout(ctx)
+	defer cancel()
+
+	var updated CockpitThresholds
+	err := appstorekit.WithTenantTx(opCtx, s.pool, norm, func(txCtx context.Context, tx pgx.Tx) error {
+		cur, _, err := s.loadSettingsTx(txCtx, tx, norm)
+		if err != nil {
+			return err
+		}
+		next, err := applyThresholdPatch(cur, patch)
+		if err != nil {
+			return err
+		}
+		rowID := tenantSettingsID(norm)
+		_, err = tx.Exec(txCtx, `
+			INSERT INTO cockpit_settings (
+				id, org_id, space_id, default_currency, low_margin_threshold_bps, stagnant_days_threshold,
+				high_risk_overdue_days, consecutive_loss_min_orders, max_history_records, updated_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			ON CONFLICT (id) DO UPDATE SET
+				default_currency = EXCLUDED.default_currency,
+				low_margin_threshold_bps = EXCLUDED.low_margin_threshold_bps,
+				stagnant_days_threshold = EXCLUDED.stagnant_days_threshold,
+				high_risk_overdue_days = EXCLUDED.high_risk_overdue_days,
+				consecutive_loss_min_orders = EXCLUDED.consecutive_loss_min_orders,
+				max_history_records = EXCLUDED.max_history_records,
+				updated_at = EXCLUDED.updated_at
+			WHERE cockpit_settings.org_id = EXCLUDED.org_id AND cockpit_settings.space_id = EXCLUDED.space_id`,
+			rowID,
+			norm.OrgID,
+			norm.SpaceID,
+			next.DefaultCurrency,
+			next.LowMarginThresholdBps,
+			next.StagnantDaysThreshold,
+			next.HighRiskOverdueDays,
+			next.ConsecutiveLossMinOrders,
+			next.MaxHistoryRecords,
+			s.now().UTC(),
+		)
+		if err != nil {
+			return fmt.Errorf("persist cockpit settings: %w", err)
+		}
+		updated = next
+		return nil
+	})
 	if err != nil {
 		return CockpitThresholds{}, err
 	}
-	_, err = s.pool.Exec(ctx, `
-		INSERT INTO cockpit_settings (
-			id, default_currency, low_margin_threshold_bps, stagnant_days_threshold,
-			high_risk_overdue_days, consecutive_loss_min_orders, max_history_records, updated_at
-		) VALUES ('default', $1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (id) DO UPDATE SET
-			default_currency = EXCLUDED.default_currency,
-			low_margin_threshold_bps = EXCLUDED.low_margin_threshold_bps,
-			stagnant_days_threshold = EXCLUDED.stagnant_days_threshold,
-			high_risk_overdue_days = EXCLUDED.high_risk_overdue_days,
-			consecutive_loss_min_orders = EXCLUDED.consecutive_loss_min_orders,
-			max_history_records = EXCLUDED.max_history_records,
-			updated_at = EXCLUDED.updated_at`,
-		next.DefaultCurrency,
-		next.LowMarginThresholdBps,
-		next.StagnantDaysThreshold,
-		next.HighRiskOverdueDays,
-		next.ConsecutiveLossMinOrders,
-		next.MaxHistoryRecords,
-		s.now().UTC(),
-	)
-	if err != nil {
-		return CockpitThresholds{}, fmt.Errorf("persist cockpit settings: %w", err)
-	}
-	s.mu.Lock()
-	s.cached = next
-	s.mu.Unlock()
-	return next, nil
+	return updated, nil
 }
 
-// RecordAnalysis inserts an immutable analysis audit row into cockpit_analysis_runs.
-func (s *PGStore) RecordAnalysis(toolName, asOfDate, healthSignal, summary string) AnalysisRecord {
+// RecordAnalysis inserts an immutable tenant-scoped analysis audit row into cockpit_analysis_runs.
+func (s *PGStore) RecordAnalysis(ctx context.Context, scope appstorekit.TenantScope, toolName, asOfDate, healthSignal, summary string) (AnalysisRecord, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return AnalysisRecord{}, err
+	}
 	now := s.now().UTC()
 	seq := s.seq.Add(1)
 	rec := AnalysisRecord{
 		ID:           fmt.Sprintf("run-%d-%06d", now.UnixNano(), seq),
+		OrgID:        norm.OrgID,
+		SpaceID:      norm.SpaceID,
 		ToolName:     toolName,
 		AsOfDate:     asOfDate,
 		HealthSignal: normalizeHealthSignal(healthSignal),
 		Summary:      summary,
 		CreatedAt:    now,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+	opCtx, cancel := withTimeout(ctx)
 	defer cancel()
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO cockpit_analysis_runs (
-			id, org_id, space_id, tool_name, as_of_date, health_signal, summary, payload, created_at
-		) VALUES ($1, '', '', $2, $3, $4, $5, '{}'::jsonb, $6)`,
-		rec.ID, rec.ToolName, rec.AsOfDate, rec.HealthSignal, rec.Summary, rec.CreatedAt,
-	)
+
+	err := appstorekit.WithTenantTx(opCtx, s.pool, norm, func(txCtx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(txCtx, `
+			INSERT INTO cockpit_analysis_runs (
+				id, org_id, space_id, tool_name, as_of_date, health_signal, summary, payload, created_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, '{}'::jsonb, $8)`,
+			rec.ID, norm.OrgID, norm.SpaceID, rec.ToolName, rec.AsOfDate, rec.HealthSignal, rec.Summary, rec.CreatedAt,
+		)
+		return err
+	})
 	if err != nil {
-		slog.Warn("ext-ceo-cockpit: persist analysis run failed", "tool", toolName, "error", err)
+		return rec, fmt.Errorf("persist analysis run: %w", err)
 	}
-	return rec
+	return rec, nil
 }
 
-// SaveLatestBrief persists a full morning brief snapshot into cockpit_brief_snapshots.
-func (s *PGStore) SaveLatestBrief(brief *MorningBriefResult) {
+// SaveLatestBrief persists a full tenant-scoped morning brief snapshot into cockpit_brief_snapshots.
+func (s *PGStore) SaveLatestBrief(ctx context.Context, scope appstorekit.TenantScope, brief *MorningBriefResult) error {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return err
+	}
 	if brief == nil {
-		return
+		return nil
 	}
 	raw, err := json.Marshal(brief)
 	if err != nil {
-		slog.Warn("ext-ceo-cockpit: marshal morning brief failed", "error", err)
-		return
+		return fmt.Errorf("marshal morning brief: %w", err)
 	}
 	now := s.now().UTC()
 	seq := s.briefSeq.Add(1)
 	id := fmt.Sprintf("brf-%d-%06d", now.UnixNano(), seq)
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+	opCtx, cancel := withTimeout(ctx)
 	defer cancel()
-	_, err = s.pool.Exec(ctx, `
-		INSERT INTO cockpit_brief_snapshots (
-			id, org_id, space_id, as_of_date, company_name, currency, health_signal, headline, brief_payload, created_at
-		) VALUES ($1, '', '', $2, $3, $4, $5, $6, $7, $8)`,
-		id,
-		brief.AsOfDate,
-		brief.CompanyName,
-		normalizeCurrency(brief.Currency),
-		normalizeHealthSignal(brief.HealthSignal),
-		brief.Headline,
-		raw,
-		now,
-	)
-	if err != nil {
-		slog.Warn("ext-ceo-cockpit: persist morning brief snapshot failed", "error", err)
-	}
+
+	return appstorekit.WithTenantTx(opCtx, s.pool, norm, func(txCtx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(txCtx, `
+			INSERT INTO cockpit_brief_snapshots (
+				id, org_id, space_id, as_of_date, company_name, currency, health_signal, headline, brief_payload, created_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+			id,
+			norm.OrgID,
+			norm.SpaceID,
+			brief.AsOfDate,
+			brief.CompanyName,
+			normalizeCurrency(brief.Currency),
+			normalizeHealthSignal(brief.HealthSignal),
+			brief.Headline,
+			raw,
+			now,
+		)
+		return err
+	})
 }
 
-// LatestBrief fetches the most recent morning brief snapshot from PG17.
-func (s *PGStore) LatestBrief() (*MorningBriefResult, bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+// LatestBrief fetches the tenant's most recent morning brief snapshot from PG17.
+func (s *PGStore) LatestBrief(ctx context.Context, scope appstorekit.TenantScope) (*MorningBriefResult, bool, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return nil, false, err
+	}
+	opCtx, cancel := withTimeout(ctx)
 	defer cancel()
+
 	var raw []byte
-	err := s.pool.QueryRow(ctx, `
-		SELECT brief_payload
-		FROM cockpit_brief_snapshots
-		ORDER BY created_at DESC, id DESC
-		LIMIT 1`).Scan(&raw)
-	if errors.Is(err, pgx.ErrNoRows) || err != nil {
-		return nil, false
+	found := false
+	err := appstorekit.WithTenantTx(opCtx, s.pool, norm, func(txCtx context.Context, tx pgx.Tx) error {
+		err := tx.QueryRow(txCtx, `
+			SELECT brief_payload
+			FROM cockpit_brief_snapshots
+			WHERE org_id = $1 AND space_id = $2
+			ORDER BY created_at DESC, id DESC
+			LIMIT 1`, norm.OrgID, norm.SpaceID).Scan(&raw)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		found = true
+		return nil
+	})
+	if err != nil || !found {
+		return nil, false, err
 	}
 	var out MorningBriefResult
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, false
+		return nil, false, err
 	}
-	return &out, true
+	return &out, true, nil
 }
 
-// GetBrief fetches a specific morning brief snapshot by ID from PG17.
-func (s *PGStore) GetBrief(id string) (*MorningBriefResult, bool) {
+// GetBrief fetches a specific tenant-scoped morning brief snapshot by ID from PG17.
+func (s *PGStore) GetBrief(ctx context.Context, scope appstorekit.TenantScope, id string) (*MorningBriefResult, bool, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return nil, false, err
+	}
 	if strings.TrimSpace(id) == "" {
-		return nil, false
+		return nil, false, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+	opCtx, cancel := withTimeout(ctx)
 	defer cancel()
+
 	var raw []byte
-	err := s.pool.QueryRow(ctx, `
-		SELECT brief_payload
-		FROM cockpit_brief_snapshots
-		WHERE id = $1`, id).Scan(&raw)
-	if errors.Is(err, pgx.ErrNoRows) || err != nil {
-		return nil, false
+	found := false
+	err := appstorekit.WithTenantTx(opCtx, s.pool, norm, func(txCtx context.Context, tx pgx.Tx) error {
+		err := tx.QueryRow(txCtx, `
+			SELECT brief_payload
+			FROM cockpit_brief_snapshots
+			WHERE org_id = $1 AND space_id = $2 AND id = $3`, norm.OrgID, norm.SpaceID, id).Scan(&raw)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		found = true
+		return nil
+	})
+	if err != nil || !found {
+		return nil, false, err
 	}
 	var out MorningBriefResult
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, false
+		return nil, false, err
 	}
-	return &out, true
+	return &out, true, nil
 }
 
-// ListBriefs returns recent morning brief summaries (newest first).
-func (s *PGStore) ListBriefs(limit int) []BriefSummary {
+// ListBriefs returns the tenant's recent morning brief summaries (newest first).
+func (s *PGStore) ListBriefs(ctx context.Context, scope appstorekit.TenantScope, limit int) ([]BriefSummary, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return nil, err
+	}
 	if limit <= 0 {
 		limit = 20
 	}
 	if limit > 200 {
 		limit = 200
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+	opCtx, cancel := withTimeout(ctx)
 	defer cancel()
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, as_of_date, company_name, currency, health_signal, headline, created_at
-		FROM cockpit_brief_snapshots
-		ORDER BY created_at DESC, id DESC
-		LIMIT $1`, limit)
-	if err != nil {
-		return []BriefSummary{}
-	}
-	defer rows.Close()
+
 	out := make([]BriefSummary, 0, minInt(limit, 32))
-	for rows.Next() {
-		var b BriefSummary
-		if err := rows.Scan(&b.ID, &b.AsOfDate, &b.CompanyName, &b.Currency, &b.HealthSignal, &b.Headline, &b.CreatedAt); err != nil {
-			continue
+	err := appstorekit.WithTenantTx(opCtx, s.pool, norm, func(txCtx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(txCtx, `
+			SELECT id, org_id, space_id, as_of_date, company_name, currency, health_signal, headline, created_at
+			FROM cockpit_brief_snapshots
+			WHERE org_id = $1 AND space_id = $2
+			ORDER BY created_at DESC, id DESC
+			LIMIT $3`, norm.OrgID, norm.SpaceID, limit)
+		if err != nil {
+			return err
 		}
-		out = append(out, b)
+		defer rows.Close()
+		for rows.Next() {
+			var b BriefSummary
+			if err := rows.Scan(&b.ID, &b.OrgID, &b.SpaceID, &b.AsOfDate, &b.CompanyName, &b.Currency, &b.HealthSignal, &b.Headline, &b.CreatedAt); err != nil {
+				continue
+			}
+			out = append(out, b)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return []BriefSummary{}, err
 	}
-	return out
+	return out, nil
 }
 
-// History returns recent analysis runs (newest first).
-func (s *PGStore) History(limit int) []AnalysisRecord {
+// History returns the tenant's recent analysis runs (newest first).
+func (s *PGStore) History(ctx context.Context, scope appstorekit.TenantScope, limit int) ([]AnalysisRecord, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return nil, err
+	}
 	if limit <= 0 {
 		limit = 50
 	}
 	if limit > 500 {
 		limit = 500
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+	opCtx, cancel := withTimeout(ctx)
 	defer cancel()
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, tool_name, as_of_date, health_signal, summary, created_at
-		FROM cockpit_analysis_runs
-		ORDER BY created_at DESC, id DESC
-		LIMIT $1`, limit)
-	if err != nil {
-		return []AnalysisRecord{}
-	}
-	defer rows.Close()
+
 	out := make([]AnalysisRecord, 0, minInt(limit, 64))
-	for rows.Next() {
-		var r AnalysisRecord
-		if err := rows.Scan(&r.ID, &r.ToolName, &r.AsOfDate, &r.HealthSignal, &r.Summary, &r.CreatedAt); err != nil {
-			continue
+	err := appstorekit.WithTenantTx(opCtx, s.pool, norm, func(txCtx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(txCtx, `
+			SELECT id, org_id, space_id, tool_name, as_of_date, health_signal, summary, created_at
+			FROM cockpit_analysis_runs
+			WHERE org_id = $1 AND space_id = $2
+			ORDER BY created_at DESC, id DESC
+			LIMIT $3`, norm.OrgID, norm.SpaceID, limit)
+		if err != nil {
+			return err
 		}
-		out = append(out, r)
+		defer rows.Close()
+		for rows.Next() {
+			var r AnalysisRecord
+			if err := rows.Scan(&r.ID, &r.OrgID, &r.SpaceID, &r.ToolName, &r.AsOfDate, &r.HealthSignal, &r.Summary, &r.CreatedAt); err != nil {
+				continue
+			}
+			out = append(out, r)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return []AnalysisRecord{}, err
 	}
-	return out
+	return out, nil
 }
 
-// Stats returns total analysis runs and whether at least one morning brief exists.
-func (s *PGStore) Stats() (int, bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
+// Stats returns tenant-scoped analysis run count and whether at least one morning brief exists.
+func (s *PGStore) Stats(ctx context.Context, scope appstorekit.TenantScope) (int, bool, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return 0, false, err
+	}
+	opCtx, cancel := withTimeout(ctx)
 	defer cancel()
+
 	var count int
-	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM cockpit_analysis_runs`).Scan(&count)
 	var hasBrief bool
-	_ = s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM cockpit_brief_snapshots)`).Scan(&hasBrief)
-	return count, hasBrief
+	err := appstorekit.WithTenantTx(opCtx, s.pool, norm, func(txCtx context.Context, tx pgx.Tx) error {
+		if err := tx.QueryRow(txCtx, `SELECT COUNT(*) FROM cockpit_analysis_runs WHERE org_id = $1 AND space_id = $2`, norm.OrgID, norm.SpaceID).Scan(&count); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(txCtx, `SELECT EXISTS(SELECT 1 FROM cockpit_brief_snapshots WHERE org_id = $1 AND space_id = $2)`, norm.OrgID, norm.SpaceID).Scan(&hasBrief); err != nil {
+			return err
+		}
+		return nil
+	})
+	return count, hasBrief, err
 }

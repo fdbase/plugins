@@ -1,19 +1,28 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
-// MatrixStore is a concurrency-safe in-memory store for matrix tasks.
+type tenantMatrixKey struct {
+	OrgID    string
+	SpaceID  string
+	MatrixID string
+}
+
+// MatrixStore is a concurrency-safe, tenant-partitioned in-memory store for matrix tasks.
 type MatrixStore struct {
 	mu       sync.RWMutex
 	maxTasks int
-	tasks    map[string]*MatrixTask
-	order    []string
+	tasks    map[tenantMatrixKey]*MatrixTask
+	order    []tenantMatrixKey
 	now      func() time.Time
 }
 
@@ -29,63 +38,92 @@ func NewMatrixStore(maxTasks int, now func() time.Time) *MatrixStore {
 	}
 	return &MatrixStore{
 		maxTasks: maxTasks,
-		tasks:    make(map[string]*MatrixTask),
+		tasks:    make(map[tenantMatrixKey]*MatrixTask),
 		now:      now,
 	}
 }
 
 // StorageMode identifies this backend as in-memory.
-func (s *MatrixStore) StorageMode() string { return "memory" }
+func (s *MatrixStore) StorageMode() string { return appstorekit.StorageModeMemory }
 
 // Close is a no-op for the in-memory backend.
 func (s *MatrixStore) Close() {}
 
-// Put stores a deep copy of task, evicting the oldest entry if capacity is exceeded.
-func (s *MatrixStore) Put(task *MatrixTask) error {
+func makeTenantMatrixKey(scope appstorekit.TenantScope, matrixID string) (tenantMatrixKey, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return tenantMatrixKey{}, err
+	}
+	return tenantMatrixKey{
+		OrgID:    norm.OrgID,
+		SpaceID:  norm.SpaceID,
+		MatrixID: strings.TrimSpace(matrixID),
+	}, nil
+}
+
+// Put stores a deep copy of task under (org_id, space_id, matrix_id), evicting the oldest entry if capacity is exceeded.
+func (s *MatrixStore) Put(_ context.Context, scope appstorekit.TenantScope, task *MatrixTask) error {
 	if task == nil {
 		return nil
+	}
+	key, err := makeTenantMatrixKey(scope, task.MatrixID)
+	if err != nil {
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	cp := task.Clone()
-	if _, exists := s.tasks[cp.MatrixID]; !exists {
+	cp.OrgID = key.OrgID
+	cp.SpaceID = key.SpaceID
+	if _, exists := s.tasks[key]; !exists {
 		for len(s.order) >= s.maxTasks && len(s.order) > 0 {
 			oldest := s.order[0]
 			s.order = s.order[1:]
 			delete(s.tasks, oldest)
 		}
-		s.order = append(s.order, cp.MatrixID)
+		s.order = append(s.order, key)
 	}
-	s.tasks[cp.MatrixID] = cp
+	s.tasks[key] = cp
 	return nil
 }
 
-// Get returns a deep copy of the task so callers cannot mutate shared state.
-func (s *MatrixStore) Get(matrixID string) (*MatrixTask, bool) {
+// Get returns a deep copy of the task scoped strictly to (org_id, space_id).
+func (s *MatrixStore) Get(_ context.Context, scope appstorekit.TenantScope, matrixID string) (*MatrixTask, bool) {
+	key, err := makeTenantMatrixKey(scope, matrixID)
+	if err != nil || key.MatrixID == "" {
+		return nil, false
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	t, ok := s.tasks[strings.TrimSpace(matrixID)]
+	t, ok := s.tasks[key]
 	if !ok {
 		return nil, false
 	}
 	return t.Clone(), true
 }
 
-// Count returns the number of stored matrix tasks.
+// Count returns the total number of stored matrix tasks across all tenants (health telemetry only).
 func (s *MatrixStore) Count() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.tasks)
 }
 
-// List returns lightweight summaries sorted by UpdatedAt descending.
-func (s *MatrixStore) List() []MatrixSummary {
+// List returns lightweight summaries strictly scoped to (org_id, space_id), sorted by UpdatedAt descending.
+func (s *MatrixStore) List(_ context.Context, scope appstorekit.TenantScope) []MatrixSummary {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return []MatrixSummary{}
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	out := make([]MatrixSummary, 0, len(s.tasks))
-	for _, t := range s.tasks {
+	for k, t := range s.tasks {
+		if k.OrgID != norm.OrgID || k.SpaceID != norm.SpaceID {
+			continue
+		}
 		highRisk := 0
 		for _, r := range t.Rows {
 			if r.RiskLevel == RiskHigh {
@@ -112,12 +150,16 @@ func (s *MatrixStore) List() []MatrixSummary {
 	return out
 }
 
-// SaveAudit atomically stores the latest audit report and refreshes each row's risk level.
-func (s *MatrixStore) SaveAudit(matrixID string, report *AuditReport) error {
+// SaveAudit atomically stores the latest audit report and refreshes each row's risk level for the tenant's matrix.
+func (s *MatrixStore) SaveAudit(_ context.Context, scope appstorekit.TenantScope, matrixID string, report *AuditReport) error {
+	key, err := makeTenantMatrixKey(scope, matrixID)
+	if err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	t, ok := s.tasks[strings.TrimSpace(matrixID)]
+	t, ok := s.tasks[key]
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrMatrixNotFound, matrixID)
 	}
@@ -134,12 +176,16 @@ func (s *MatrixStore) SaveAudit(matrixID string, report *AuditReport) error {
 	return nil
 }
 
-// UpdateCell updates a single cell in a stored matrix and recalculates extraction stats.
-func (s *MatrixStore) UpdateCell(in UpdateCellInput) (*CellValue, error) {
+// UpdateCell updates a single cell in a tenant's stored matrix and recalculates extraction stats.
+func (s *MatrixStore) UpdateCell(_ context.Context, scope appstorekit.TenantScope, in UpdateCellInput) (*CellValue, error) {
+	key, err := makeTenantMatrixKey(scope, in.MatrixID)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	t, ok := s.tasks[strings.TrimSpace(in.MatrixID)]
+	t, ok := s.tasks[key]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrMatrixNotFound, in.MatrixID)
 	}

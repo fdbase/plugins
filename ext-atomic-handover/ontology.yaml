@@ -1,0 +1,120 @@
+schemaVersion: fdbase.ontology/v1
+namespace: atomic_handover
+description: Atomic Employee Handover ontology powered by ext-atomic-handover (wire_provider), exposing tenant-isolated handover plans, tracked live assets, and compiled customer playbooks with HITL-governed execution and rollback actions.
+
+objectTypes:
+  - id: handover_plan
+    displayName:
+      en: Handover Plan
+      zh-CN: 员工交接计划
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-atomic-handover
+      resourceType: plan
+    primaryKey: plan_id
+    titleProperty: plan_id
+    properties:
+      - { key: plan_id, displayName: { en: Plan ID, zh-CN: 交接计划 ID }, type: text, required: true, unique: true }
+      - { key: handover_type, displayName: { en: Handover Type, zh-CN: 交接类型 }, type: single_select, enumValues: ["offboarding", "transfer"], required: true, default: "offboarding" }
+      - { key: status, displayName: { en: Status, zh-CN: 计划状态 }, type: single_select, enumValues: ["draft", "blocked", "executed", "rolled_back"], required: true, default: "draft" }
+      - { key: from_employee_id, displayName: { en: Departing Employee ID, zh-CN: 离职/转岗人 ID }, type: text, required: true, indexed: true }
+      - { key: from_employee_name, displayName: { en: Departing Employee Name, zh-CN: 离职/转岗人 }, type: text }
+      - { key: to_employee_id, displayName: { en: Successor ID, zh-CN: 接任人 ID }, type: text, indexed: true }
+      - { key: to_employee_name, displayName: { en: Successor Name, zh-CN: 接任人 }, type: text }
+      - { key: created_by, displayName: { en: Created By, zh-CN: 创建人 }, type: text }
+      - { key: reason, displayName: { en: Reason, zh-CN: 交接/回滚原因 }, type: text }
+      - { key: effective_date, displayName: { en: Effective Date, zh-CN: 生效日期 }, type: date }
+      - { key: total_assets, displayName: { en: Total Assets, zh-CN: 资产总数 }, type: integer, default: 0 }
+      - { key: blocker_count, displayName: { en: Blockers, zh-CN: 阻断项数 }, type: integer, default: 0 }
+      - { key: warning_count, displayName: { en: Warnings, zh-CN: 提醒项数 }, type: integer, default: 0 }
+      - { key: plan_hash, displayName: { en: Plan Hash, zh-CN: 计划摘要哈希 }, type: text }
+    policies:
+      rowFilter: "principal.role in ['owner', 'admin', 'fde', 'member', 'viewer']"
+
+  - id: handover_live_asset
+    displayName:
+      en: Tracked Business Asset
+      zh-CN: 交接托管业务资产
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-atomic-handover
+      resourceType: live_asset
+    primaryKey: asset_id
+    titleProperty: title
+    properties:
+      - { key: asset_id, displayName: { en: Asset ID, zh-CN: 资产 ID }, type: text, required: true, unique: true }
+      - { key: asset_type, displayName: { en: Asset Type, zh-CN: 资产类型 }, type: single_select, enumValues: ["customer", "order", "receivable", "reconciliation_page", "approval", "ai_assistant"], required: true }
+      - { key: title, displayName: { en: Title, zh-CN: 资产名称 }, type: text, required: true }
+      - { key: current_owner_id, displayName: { en: Current Owner, zh-CN: 当前归属人 }, type: text, required: true, indexed: true }
+      - { key: status, displayName: { en: Status, zh-CN: 状态 }, type: text }
+      - { key: customer_id, displayName: { en: Customer ID, zh-CN: 关联客户 ID }, type: text, indexed: true }
+      - { key: customer_name, displayName: { en: Customer Name, zh-CN: 关联客户 }, type: text }
+      - { key: amount_cents, displayName: { en: Amount (Cents), zh-CN: 涉及金额(分) }, type: currency }
+      - { key: currency, displayName: { en: Currency, zh-CN: 币种 }, type: text, default: "CNY" }
+      - { key: last_plan_id, displayName: { en: Last Plan ID, zh-CN: 最近交接计划 }, type: text, indexed: true }
+    policies:
+      rowFilter: "principal.role in ['owner', 'admin', 'fde', 'member', 'viewer']"
+
+  - id: handover_playbook
+    displayName:
+      en: Customer Handover Playbook
+      zh-CN: 客户交接手册
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-atomic-handover
+      resourceType: playbook
+    primaryKey: playbook_id
+    titleProperty: plan_id
+    properties:
+      - { key: playbook_id, displayName: { en: Playbook ID, zh-CN: 手册 ID }, type: text, required: true, unique: true }
+      - { key: plan_id, displayName: { en: Plan ID, zh-CN: 关联交接计划 }, type: text, required: true, indexed: true }
+      - { key: reference_date, displayName: { en: Reference Date, zh-CN: 基准日期 }, type: date }
+      - { key: customer_count, displayName: { en: Customer Count, zh-CN: 覆盖客户数 }, type: integer, default: 0 }
+      - { key: total_sources_cited, displayName: { en: Sources Cited, zh-CN: 引用来源数 }, type: integer, default: 0 }
+      - { key: content_sha256, displayName: { en: Content SHA-256, zh-CN: 内容摘要 }, type: text }
+    policies:
+      rowFilter: "principal.role in ['owner', 'admin', 'fde', 'member', 'viewer']"
+
+linkTypes:
+  - { id: plan_live_assets, displayName: { en: Plan Tracked Assets, zh-CN: 计划关联资产 }, from: handover_plan, to: handover_live_asset, cardinality: one_to_many, join: { fromProperty: plan_id, toProperty: last_plan_id } }
+  - { id: plan_playbook, displayName: { en: Plan Playbook, zh-CN: 计划客户手册 }, from: handover_plan, to: handover_playbook, cardinality: one_to_one, join: { fromProperty: plan_id, toProperty: plan_id } }
+
+actionTypes:
+  - id: execute_handover_plan
+    displayName:
+      en: Execute Atomic Handover Plan
+      zh-CN: 执行原子交接计划
+    riskLevel: L2
+    parameters:
+      - { name: plan, type: object_ref, objectType: handover_plan, required: true }
+      - { name: note, type: text }
+    validations:
+      - { expr: "target.plan.status == 'draft' and target.plan.blocker_count == 0", message: "Only unblocked draft handover plans can be executed" }
+    hitl:
+      alwaysRequire: true
+      approverRoles: [owner, admin]
+    effects:
+      - kind: mutate_object
+        target: plan
+        patch:
+          status: "executed"
+
+  - id: rollback_handover_plan
+    displayName:
+      en: Rollback Executed Handover Plan
+      zh-CN: 一键回滚已执行交接
+    riskLevel: L2
+    parameters:
+      - { name: plan, type: object_ref, objectType: handover_plan, required: true }
+      - { name: reason, type: text, required: true }
+    validations:
+      - { expr: "target.plan.status == 'executed'", message: "Only executed handover plans can be rolled back" }
+    hitl:
+      alwaysRequire: true
+      approverRoles: [owner, admin]
+    effects:
+      - kind: mutate_object
+        target: plan
+        patch:
+          status: "rolled_back"
+          reason: "${params.reason}"

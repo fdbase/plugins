@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 var (
@@ -31,14 +33,14 @@ type StoreConfig struct {
 // DraftStorage is the dual-mode persistence contract for ext-ambient-capture
 // (isolated PostgreSQL 17 app_ambient_capture schema or local memory/atomic-JSON fallback).
 type DraftStorage interface {
-	Ingest(in IngestInput) (*IngestOutput, error)
-	Get(id string) (*OrderDraft, error)
-	List(in ListDraftsInput) *ListDraftsOutput
-	Update(id string, patch *DraftPatch) (*OrderDraft, error)
-	Confirm(in ConfirmDraftInput) (*ConfirmDraftOutput, error)
-	Reject(in RejectDraftInput) (*RejectDraftOutput, error)
-	RenderQuote(in RenderQuoteInput) (*QuoteArtifacts, error)
-	WeeklyReport(in WeeklyReportInput) (*WeeklyReport, error)
+	Ingest(scope appstorekit.TenantScope, in IngestInput) (*IngestOutput, error)
+	Get(scope appstorekit.TenantScope, id string) (*OrderDraft, error)
+	List(scope appstorekit.TenantScope, in ListDraftsInput) (*ListDraftsOutput, error)
+	Update(scope appstorekit.TenantScope, id string, patch *DraftPatch) (*OrderDraft, error)
+	Confirm(scope appstorekit.TenantScope, in ConfirmDraftInput) (*ConfirmDraftOutput, error)
+	Reject(scope appstorekit.TenantScope, in RejectDraftInput) (*RejectDraftOutput, error)
+	RenderQuote(scope appstorekit.TenantScope, in RenderQuoteInput) (*QuoteArtifacts, error)
+	WeeklyReport(scope appstorekit.TenantScope, in WeeklyReportInput) (*WeeklyReport, error)
 	Stats() (total, pending, confirmed, rejected int)
 	Mode() string
 	Close()

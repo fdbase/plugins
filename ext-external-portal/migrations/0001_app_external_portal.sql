@@ -4,6 +4,8 @@
 
 CREATE TABLE IF NOT EXISTS portal_links (
     portal_id          TEXT PRIMARY KEY,
+    org_id             TEXT NOT NULL DEFAULT '',
+    space_id           TEXT NOT NULL DEFAULT '',
     token_id           TEXT NOT NULL UNIQUE,
     doc_id             TEXT NOT NULL DEFAULT '',
     doc_no             TEXT NOT NULL,
@@ -41,6 +43,8 @@ CREATE INDEX IF NOT EXISTS idx_portal_links_doc_no
 
 CREATE TABLE IF NOT EXISTS portal_disputes (
     id              TEXT PRIMARY KEY,
+    org_id          TEXT NOT NULL DEFAULT '',
+    space_id        TEXT NOT NULL DEFAULT '',
     portal_id       TEXT NOT NULL REFERENCES portal_links(portal_id) ON DELETE CASCADE,
     line_id         TEXT NOT NULL,
     author          TEXT NOT NULL,
@@ -61,6 +65,8 @@ CREATE INDEX IF NOT EXISTS idx_portal_disputes_status_created
 
 CREATE TABLE IF NOT EXISTS portal_external_comments (
     id          TEXT PRIMARY KEY,
+    org_id      TEXT NOT NULL DEFAULT '',
+    space_id    TEXT NOT NULL DEFAULT '',
     portal_id   TEXT NOT NULL REFERENCES portal_links(portal_id) ON DELETE CASCADE,
     side        TEXT NOT NULL,
     author      TEXT NOT NULL,
@@ -78,6 +84,8 @@ CREATE INDEX IF NOT EXISTS idx_portal_external_comments_portal_created
 -- External guest endpoints and proof exporters NEVER query this table.
 CREATE TABLE IF NOT EXISTS portal_internal_whispers (
     id         TEXT PRIMARY KEY,
+    org_id     TEXT NOT NULL DEFAULT '',
+    space_id   TEXT NOT NULL DEFAULT '',
     portal_id  TEXT NOT NULL REFERENCES portal_links(portal_id) ON DELETE CASCADE,
     author     TEXT NOT NULL,
     message    TEXT NOT NULL,

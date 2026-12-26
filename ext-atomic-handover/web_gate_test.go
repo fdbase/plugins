@@ -16,6 +16,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 func TestWebStaticAssetsServing_AndSecurityAndToneUIGates(t *testing.T) {
@@ -184,10 +185,6 @@ func TestMigrationsSQLLint_AndL2ManifestContract(t *testing.T) {
 	}
 	var allSQL strings.Builder
 	for _, m := range migrations {
-		upper := strings.ToUpper(m.SQL)
-		if strings.Contains(upper, "CREATE SCHEMA") {
-			t.Fatalf("migration %s must not contain CREATE SCHEMA", m.Name)
-		}
 		if strings.Contains(strings.ToLower(m.SQL), "public.") {
 			t.Fatalf("migration %s must not reference public schema", m.Name)
 		}
@@ -211,6 +208,9 @@ func TestMigrationsSQLLint_AndL2ManifestContract(t *testing.T) {
 			t.Fatalf("migrations SQL missing required DDL token %q", required)
 		}
 	}
+	if err := appstorekit.AuditRLSMigrations(AppHandoverSchemaName, migrations, AppHandoverTableNames); err != nil {
+		t.Fatalf("AuditRLSMigrations failed: %v", err)
+	}
 
 	// Verify L2 ManifestV2 contract
 	plug, err := NewPlugin(Config{})
@@ -229,7 +229,7 @@ func TestMigrationsSQLLint_AndL2ManifestContract(t *testing.T) {
 	for _, tok := range m.Provides {
 		hasProvides[tok] = true
 	}
-	for _, req := range []string{"http.invoke", "http.assets", "fdb.tool.provider"} {
+	for _, req := range []string{"cap.wire.ontology_provider/v1", "http.invoke", "http.assets", "fdb.tool.provider"} {
 		if !hasProvides[req] {
 			t.Fatalf("manifest provides missing %q", req)
 		}
@@ -260,7 +260,7 @@ func TestHTTPPrefixStripping_PlaybookAndAuditRoutes_PermsAndSecretScrubbing(t *t
 	}
 	defer plug.Close()
 
-	principal := extsdk.Principal{UserID: "hr_lead"}
+	principal := testHandoverPrincipal("hr_lead", extsdk.RoleAdmin)
 
 	// 1. Prefixed GET /api/v1/ext/routes/ext-atomic-handover/healthz
 	hRes := invokeHTTP(t, plug, http.MethodGet, routeAPIPrefix+"/healthz", nil, principal)

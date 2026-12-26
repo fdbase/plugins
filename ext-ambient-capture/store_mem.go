@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 type persistedSnapshot struct {
@@ -17,17 +19,31 @@ type persistedSnapshot struct {
 	Drafts  []*OrderDraft `json:"drafts"`
 }
 
-// DraftStore manages order drafts with full concurrency safety and optional atomic JSON persistence.
+// DraftStore manages order drafts with full concurrency safety, strict (org_id, space_id)
+// tenant isolation, and optional atomic JSON persistence.
 type DraftStore struct {
 	mu      sync.RWMutex
 	cfg     StoreConfig
 	seq     uint64
 	drafts  map[string]*OrderDraft
 	order   []string          // insertion order of draft IDs
-	idemIdx map[string]string // idempotency_key -> draft_id
+	idemIdx map[string]string // tenantIdemKey(scope, idempotency_key) -> draft_id
 }
 
 var _ DraftStorage = (*DraftStore)(nil)
+
+func tenantIdemKey(scope appstorekit.TenantScope, idemKey string) string {
+	norm := scope.Normalized()
+	return norm.OrgID + "\x00" + norm.SpaceID + "\x00" + idemKey
+}
+
+func draftBelongsToTenant(d *OrderDraft, scope appstorekit.TenantScope) bool {
+	if d == nil {
+		return false
+	}
+	norm := scope.Normalized()
+	return d.OrgID == norm.OrgID && d.SpaceID == norm.SpaceID
+}
 
 // validateStorePath rejects null/control bytes, parent-directory traversal segments, and bare root/current paths.
 func validateStorePath(raw string) (string, error) {
@@ -100,7 +116,8 @@ func (s *DraftStore) loadFromDisk() error {
 		s.drafts[cp.ID] = cp
 		s.order = append(s.order, cp.ID)
 		if cp.IdempotencyKey != "" {
-			s.idemIdx[cp.IdempotencyKey] = cp.ID
+			key := tenantIdemKey(appstorekit.TenantScope{OrgID: cp.OrgID, SpaceID: cp.SpaceID}, cp.IdempotencyKey)
+			s.idemIdx[key] = cp.ID
 		}
 	}
 	return nil
@@ -163,8 +180,12 @@ func (s *DraftStore) persistLocked() error {
 	return nil
 }
 
-// Ingest parses unstructured input, runs redline pre-checks, and stores a pending draft.
-func (s *DraftStore) Ingest(in IngestInput) (*IngestOutput, error) {
+// Ingest parses unstructured input, runs redline pre-checks, and stores a tenant-scoped pending draft.
+func (s *DraftStore) Ingest(scope appstorekit.TenantScope, in IngestInput) (*IngestOutput, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return nil, err
+	}
 	now := s.cfg.Now().UTC()
 	defCurr := normalizeCurrency(in.DefaultCurr, s.cfg.DefaultCurrency)
 	minMargin := s.cfg.MinMarginPct
@@ -172,12 +193,16 @@ func (s *DraftStore) Ingest(in IngestInput) (*IngestOutput, error) {
 		minMargin = *in.MinMarginPct
 	}
 	idemKey := strings.TrimSpace(in.IdempotencyKey)
+	scopedIdemKey := ""
+	if idemKey != "" {
+		scopedIdemKey = tenantIdemKey(norm, idemKey)
+	}
 
 	// Fast idempotency check under read lock before parsing.
-	if idemKey != "" {
+	if scopedIdemKey != "" {
 		s.mu.RLock()
-		if existingID, ok := s.idemIdx[idemKey]; ok {
-			if existing, ok2 := s.drafts[existingID]; ok2 {
+		if existingID, ok := s.idemIdx[scopedIdemKey]; ok {
+			if existing, ok2 := s.drafts[existingID]; ok2 && draftBelongsToTenant(existing, norm) {
 				out := &IngestOutput{Draft: existing.Clone(), Idempotent: true}
 				s.mu.RUnlock()
 				return out, nil
@@ -195,9 +220,9 @@ func (s *DraftStore) Ingest(in IngestInput) (*IngestOutput, error) {
 	defer s.mu.Unlock()
 
 	// Re-check idempotency under write lock to prevent concurrent duplicates.
-	if idemKey != "" {
-		if existingID, ok := s.idemIdx[idemKey]; ok {
-			if existing, ok2 := s.drafts[existingID]; ok2 {
+	if scopedIdemKey != "" {
+		if existingID, ok := s.idemIdx[scopedIdemKey]; ok {
+			if existing, ok2 := s.drafts[existingID]; ok2 && draftBelongsToTenant(existing, norm) {
 				return &IngestOutput{Draft: existing.Clone(), Idempotent: true}, nil
 			}
 		}
@@ -214,6 +239,8 @@ func (s *DraftStore) Ingest(in IngestInput) (*IngestOutput, error) {
 
 	draft := &OrderDraft{
 		ID:                id,
+		OrgID:             norm.OrgID,
+		SpaceID:           norm.SpaceID,
 		QuoteNo:           quoteNo,
 		IdempotencyKey:    idemKey,
 		Status:            DraftStatusPending,
@@ -243,15 +270,15 @@ func (s *DraftStore) Ingest(in IngestInput) (*IngestOutput, error) {
 
 	s.drafts[id] = draft
 	s.order = append(s.order, id)
-	if idemKey != "" {
-		s.idemIdx[idemKey] = id
+	if scopedIdemKey != "" {
+		s.idemIdx[scopedIdemKey] = id
 	}
 	if err := s.persistLocked(); err != nil {
 		// Roll back in-memory state if persistence failed.
 		delete(s.drafts, id)
 		s.order = s.order[:len(s.order)-1]
-		if idemKey != "" {
-			delete(s.idemIdx, idemKey)
+		if scopedIdemKey != "" {
+			delete(s.idemIdx, scopedIdemKey)
 		}
 		s.seq--
 		return nil, err
@@ -259,8 +286,12 @@ func (s *DraftStore) Ingest(in IngestInput) (*IngestOutput, error) {
 	return &IngestOutput{Draft: draft.Clone()}, nil
 }
 
-// Get returns a deep copy of a single draft by ID.
-func (s *DraftStore) Get(id string) (*OrderDraft, error) {
+// Get returns a deep copy of a single tenant-owned draft by ID.
+func (s *DraftStore) Get(scope appstorekit.TenantScope, id string) (*OrderDraft, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return nil, err
+	}
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return nil, ErrDraftNotFound
@@ -268,14 +299,18 @@ func (s *DraftStore) Get(id string) (*OrderDraft, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	d, ok := s.drafts[id]
-	if !ok {
+	if !ok || !draftBelongsToTenant(d, norm) {
 		return nil, ErrDraftNotFound
 	}
 	return d.Clone(), nil
 }
 
-// Update edits a pending draft in place and re-runs redline pre-checks before confirmation.
-func (s *DraftStore) Update(id string, patch *DraftPatch) (*OrderDraft, error) {
+// Update edits a pending tenant-owned draft in place and re-runs redline pre-checks before confirmation.
+func (s *DraftStore) Update(scope appstorekit.TenantScope, id string, patch *DraftPatch) (*OrderDraft, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return nil, err
+	}
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return nil, ErrDraftNotFound
@@ -288,7 +323,7 @@ func (s *DraftStore) Update(id string, patch *DraftPatch) (*OrderDraft, error) {
 	defer s.mu.Unlock()
 
 	orig, ok := s.drafts[id]
-	if !ok {
+	if !ok || !draftBelongsToTenant(orig, norm) {
 		return nil, ErrDraftNotFound
 	}
 	if orig.Status != DraftStatusPending {
@@ -308,8 +343,12 @@ func (s *DraftStore) Update(id string, patch *DraftPatch) (*OrderDraft, error) {
 	return cand.Clone(), nil
 }
 
-// List filters and returns drafts in reverse chronological (newest first) order.
-func (s *DraftStore) List(in ListDraftsInput) *ListDraftsOutput {
+// List filters and returns tenant-owned drafts in reverse chronological (newest first) order.
+func (s *DraftStore) List(scope appstorekit.TenantScope, in ListDraftsInput) (*ListDraftsOutput, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -327,7 +366,7 @@ func (s *DraftStore) List(in ListDraftsInput) *ListDraftsOutput {
 	// Iterate newest first.
 	for i := len(s.order) - 1; i >= 0; i-- {
 		d := s.drafts[s.order[i]]
-		if d == nil {
+		if !draftBelongsToTenant(d, norm) {
 			continue
 		}
 		switch d.Status {
@@ -372,12 +411,16 @@ func (s *DraftStore) List(in ListDraftsInput) *ListDraftsOutput {
 		Rejected:  rejected,
 		Returned:  len(matched),
 		Drafts:    matched,
-	}
+	}, nil
 }
 
-// Confirm transitions a pending draft to confirmed (idempotently), applies optional patches,
+// Confirm transitions a pending tenant-owned draft to confirmed (idempotently), applies optional patches,
 // and immediately generates Quote MD/HTML, Reconciliation JSON, and Weekly Report.
-func (s *DraftStore) Confirm(in ConfirmDraftInput) (*ConfirmDraftOutput, error) {
+func (s *DraftStore) Confirm(scope appstorekit.TenantScope, in ConfirmDraftInput) (*ConfirmDraftOutput, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return nil, err
+	}
 	id := strings.TrimSpace(in.DraftID)
 	if id == "" {
 		return nil, errors.New("draft_id is required")
@@ -387,7 +430,7 @@ func (s *DraftStore) Confirm(in ConfirmDraftInput) (*ConfirmDraftOutput, error) 
 	defer s.mu.Unlock()
 
 	orig, ok := s.drafts[id]
-	if !ok {
+	if !ok || !draftBelongsToTenant(orig, norm) {
 		return nil, ErrDraftNotFound
 	}
 
@@ -438,12 +481,12 @@ func (s *DraftStore) Confirm(in ConfirmDraftInput) (*ConfirmDraftOutput, error) 
 	// Generate artifact 2: Structured Reconciliation JSON.
 	rec := BuildReconciliationRecord(cand, now)
 
-	// Generate artifact 3: Updated personal weekly report including this newly confirmed order.
+	// Generate artifact 3: Updated personal weekly report scoped strictly to this tenant.
 	allDrafts := make([]*OrderDraft, 0, len(s.order))
 	for _, did := range s.order {
 		if did == id {
 			allDrafts = append(allDrafts, cand)
-		} else if d := s.drafts[did]; d != nil {
+		} else if d := s.drafts[did]; draftBelongsToTenant(d, norm) {
 			allDrafts = append(allDrafts, d)
 		}
 	}
@@ -472,8 +515,12 @@ func (s *DraftStore) Confirm(in ConfirmDraftInput) (*ConfirmDraftOutput, error) 
 	}, nil
 }
 
-// Reject transitions a pending draft to rejected (idempotently) with a recorded reason.
-func (s *DraftStore) Reject(in RejectDraftInput) (*RejectDraftOutput, error) {
+// Reject transitions a pending tenant-owned draft to rejected (idempotently) with a recorded reason.
+func (s *DraftStore) Reject(scope appstorekit.TenantScope, in RejectDraftInput) (*RejectDraftOutput, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return nil, err
+	}
 	id := strings.TrimSpace(in.DraftID)
 	if id == "" {
 		return nil, errors.New("draft_id is required")
@@ -483,7 +530,7 @@ func (s *DraftStore) Reject(in RejectDraftInput) (*RejectDraftOutput, error) {
 	defer s.mu.Unlock()
 
 	orig, ok := s.drafts[id]
-	if !ok {
+	if !ok || !draftBelongsToTenant(orig, norm) {
 		return nil, ErrDraftNotFound
 	}
 	if orig.Status == DraftStatusRejected {
@@ -521,9 +568,9 @@ func (s *DraftStore) Reject(in RejectDraftInput) (*RejectDraftOutput, error) {
 	return &RejectDraftOutput{Draft: cand.Clone()}, nil
 }
 
-// RenderQuote renders a quotation/confirmation sheet for any existing draft.
-func (s *DraftStore) RenderQuote(in RenderQuoteInput) (*QuoteArtifacts, error) {
-	d, err := s.Get(in.DraftID)
+// RenderQuote renders a quotation/confirmation sheet for any existing tenant-owned draft.
+func (s *DraftStore) RenderQuote(scope appstorekit.TenantScope, in RenderQuoteInput) (*QuoteArtifacts, error) {
+	d, err := s.Get(scope, in.DraftID)
 	if err != nil {
 		return nil, err
 	}
@@ -534,12 +581,16 @@ func (s *DraftStore) RenderQuote(in RenderQuoteInput) (*QuoteArtifacts, error) {
 	return &q, nil
 }
 
-// WeeklyReport aggregates orders for a target ISO week and optional owner.
-func (s *DraftStore) WeeklyReport(in WeeklyReportInput) (*WeeklyReport, error) {
+// WeeklyReport aggregates tenant-owned orders for a target ISO week and optional owner.
+func (s *DraftStore) WeeklyReport(scope appstorekit.TenantScope, in WeeklyReportInput) (*WeeklyReport, error) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	all := make([]*OrderDraft, 0, len(s.order))
 	for _, id := range s.order {
-		if d := s.drafts[id]; d != nil {
+		if d := s.drafts[id]; draftBelongsToTenant(d, norm) {
 			all = append(all, d.Clone())
 		}
 	}
@@ -553,7 +604,7 @@ func (s *DraftStore) WeeklyReport(in WeeklyReportInput) (*WeeklyReport, error) {
 	return &rep, nil
 }
 
-// Stats returns live counts of drafts by status for health checks.
+// Stats returns aggregate counts for operational health probes (memory store only).
 func (s *DraftStore) Stats() (total, pending, confirmed, rejected int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

@@ -7,7 +7,8 @@ import (
 
 const (
 	defaultPortalSlug     = "ext-external-portal"
-	defaultPublicBaseURL  = "http://127.0.0.1:8080/api/v1/ext/ext-external-portal"
+	defaultPublicBaseURL  = "http://127.0.0.1:8080/public/ext/ext-external-portal"
+	publicPortalPrefix    = "/public/ext/ext-external-portal"
 	defaultTTLHours       = 168
 	maxTTLHours           = 8760
 	minSigningSecretBytes = 16
@@ -64,9 +65,13 @@ type PortalSummary struct {
 }
 
 // PortalTokenClaims holds signed, non-confidential metadata embedded inside an HMAC-SHA256 portal token.
+// OrgID and SpaceID are cryptographically bound into the HMAC payload so guest routes execute
+// strictly inside the originating tenant's PG17 RLS transaction without a host user session.
 type PortalTokenClaims struct {
 	PortalID    string `json:"pid"`
 	TokenID     string `json:"tid"`
+	OrgID       string `json:"oid"`
+	SpaceID     string `json:"sid"`
 	DocNo       string `json:"doc_no"`
 	PartnerRole string `json:"role"`
 	IssuedAt    int64  `json:"iat"`
@@ -142,6 +147,8 @@ type SignoffRecord struct {
 // PortalRecord is the full internal state for a reconciliation portal link.
 type PortalRecord struct {
 	PortalID          string            `json:"portal_id"`
+	OrgID             string            `json:"org_id,omitempty"`
+	SpaceID           string            `json:"space_id,omitempty"`
 	TokenID           string            `json:"token_id"`
 	DocID             string            `json:"doc_id,omitempty"`
 	DocNo             string            `json:"doc_no"`

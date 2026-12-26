@@ -17,6 +17,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 const maxGuestBodyBytes = 1 << 20 // 1 MiB
@@ -44,13 +45,14 @@ type Config struct {
 // Plugin serves the External Partner Portal tools, internal Tone UI workbench,
 // and guest reconciliation HTTP endpoints over FDBase ext/wire v2.
 type Plugin struct {
-	cfg       Config
-	manifest  *extsdk.ManifestV2
-	client    *wireclient.Client
-	signer    *PortalTokenSigner
-	store     PortalStorage
-	now       func() time.Time
-	closeOnce sync.Once
+	cfg        Config
+	manifest   *extsdk.ManifestV2
+	client     *wireclient.Client
+	signer     *PortalTokenSigner
+	store      PortalStorage
+	now        func() time.Time
+	settingsMu sync.RWMutex
+	closeOnce  sync.Once
 }
 
 // NewPlugin validates the embedded manifest and configuration, initializes the signer and
@@ -355,20 +357,59 @@ func (p *Plugin) scrub(msg string) string {
 	return scrubSecrets(msg, p.cfg.SigningSecret, p.cfg.Token, p.cfg.DatabaseURL)
 }
 
-func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
+func resolvePortalToolPrincipal(ctx context.Context, inv extsdk.ToolInvocation) extsdk.Principal {
+	principal := inv.Principal
+	if strings.TrimSpace(principal.UserID) == "" && !principal.IsPublicChannelPrincipal() {
+		if ctxP, ok := extsdk.PrincipalFromContext(ctx); ok {
+			principal = ctxP
+		}
+	}
+	if strings.TrimSpace(principal.SpaceSlug) == "" && strings.TrimSpace(inv.SpaceSlug) != "" {
+		principal.SpaceSlug = strings.TrimSpace(inv.SpaceSlug)
+	}
+	if strings.EqualFold(strings.TrimSpace(inv.ConversationVisibility), "public") && !principal.IsPublicChannelPrincipal() {
+		principal = extsdk.DerivePublicChannelPrincipal(principal, principal.SpaceSlug, nil)
+	}
+	return principal
+}
+
+func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
+	principal := resolvePortalToolPrincipal(ctx, inv)
+
+	var write bool
+	switch inv.ToolName {
+	case ToolPortalCreateLink, ToolPortalRevokeLink, ToolPortalAddInternalWhisper:
+		write = true
+	case ToolPortalGetStatus, ToolPortalListDisputes, ToolPortalExportProof:
+		write = false
+	default:
+		return nil, &wireclient.RPCError{
+			Code:    wireclient.CodeMethodNotFound,
+			Message: fmt.Sprintf("unknown portal tool %q", inv.ToolName),
+		}
+	}
+
+	if err := requireInternalPrincipal(principal, write); err != nil {
+		return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
+	}
+	tenantCtx, scope, err := appstorekit.WithPrincipalAndTenant(ctx, principal)
+	if err != nil {
+		return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
+	}
+
 	switch inv.ToolName {
 	case ToolPortalCreateLink:
-		return p.handleCreateLink(inv.Arguments)
+		return p.handleCreateLink(tenantCtx, scope, principal, inv.Arguments)
 	case ToolPortalRevokeLink:
-		return p.handleRevokeLink(inv.Arguments)
+		return p.handleRevokeLink(tenantCtx, scope, principal, inv.Arguments)
 	case ToolPortalGetStatus:
-		return p.handleGetStatus(inv.Arguments)
+		return p.handleGetStatus(tenantCtx, scope, inv.Arguments)
 	case ToolPortalAddInternalWhisper:
-		return p.handleAddInternalWhisper(inv.Arguments)
+		return p.handleAddInternalWhisper(tenantCtx, scope, principal, inv.Arguments)
 	case ToolPortalListDisputes:
-		return p.handleListDisputes(inv.Arguments)
+		return p.handleListDisputes(tenantCtx, scope, inv.Arguments)
 	case ToolPortalExportProof:
-		return p.handleExportProof(inv.Arguments)
+		return p.handleExportProof(tenantCtx, scope, inv.Arguments)
 	default:
 		return nil, &wireclient.RPCError{
 			Code:    wireclient.CodeMethodNotFound,
@@ -377,11 +418,22 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 	}
 }
 
+func (p *Plugin) currentPublicBaseURL() string {
+	p.settingsMu.RLock()
+	defer p.settingsMu.RUnlock()
+	return p.cfg.PublicBaseURL
+}
+
 func (p *Plugin) createLinkPayload(rec *PortalRecord, tokenStr string) map[string]any {
-	portalURL := fmt.Sprintf("%s/portal?token=%s", p.cfg.PublicBaseURL, url.QueryEscape(tokenStr))
-	apiURL := fmt.Sprintf("%s/api/portal", p.cfg.PublicBaseURL)
+	baseURL := p.currentPublicBaseURL()
+	escapedToken := url.QueryEscape(tokenStr)
+	portalURL := fmt.Sprintf("%s/portal?token=%s", baseURL, escapedToken)
+	publicPath := fmt.Sprintf("%s/portal?token=%s", publicPortalPrefix, escapedToken)
+	apiURL := fmt.Sprintf("%s/api/portal", baseURL)
 	return map[string]any{
 		"portal_id":          rec.PortalID,
+		"org_id":             rec.OrgID,
+		"space_id":           rec.SpaceID,
 		"doc_id":             rec.DocID,
 		"doc_no":             rec.DocNo,
 		"doc_type":           rec.DocType,
@@ -391,6 +443,7 @@ func (p *Plugin) createLinkPayload(rec *PortalRecord, tokenStr string) map[strin
 		"status":             rec.Status,
 		"token":              tokenStr,
 		"portal_url":         portalURL,
+		"public_path":        publicPath,
 		"api_url":            apiURL,
 		"expires_at":         rec.ExpiresAt,
 		"content_hash":       rec.ContentHash,
@@ -400,14 +453,17 @@ func (p *Plugin) createLinkPayload(rec *PortalRecord, tokenStr string) map[strin
 	}
 }
 
-func (p *Plugin) handleCreateLink(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleCreateLink(ctx context.Context, scope appstorekit.TenantScope, principal extsdk.Principal, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in CreatePortalParams
 	dec := json.NewDecoder(bytes.NewReader(rawArgs))
 	dec.UseNumber()
 	if err := dec.Decode(&in); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: p.scrub(err.Error())}
 	}
-	rec, tokenStr, err := p.store.CreatePortal(in)
+	if strings.TrimSpace(in.CreatedBy) == "" {
+		in.CreatedBy = principal.UserID
+	}
+	rec, tokenStr, err := p.store.CreatePortal(ctx, scope, in)
 	if err != nil {
 		return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
 	}
@@ -419,7 +475,7 @@ func (p *Plugin) handleCreateLink(rawArgs json.RawMessage) (*extsdk.ToolResult, 
 	return &extsdk.ToolResult{Content: summary, Data: data}, nil
 }
 
-func (p *Plugin) handleRevokeLink(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleRevokeLink(ctx context.Context, scope appstorekit.TenantScope, principal extsdk.Principal, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in struct {
 		PortalID  string `json:"portal_id"`
 		RevokedBy string `json:"revoked_by,omitempty"`
@@ -428,7 +484,11 @@ func (p *Plugin) handleRevokeLink(rawArgs json.RawMessage) (*extsdk.ToolResult, 
 	if err := json.Unmarshal(rawArgs, &in); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: p.scrub(err.Error())}
 	}
-	rec, err := p.store.RevokePortal(in.PortalID, in.RevokedBy, in.Reason)
+	revokedBy := strings.TrimSpace(in.RevokedBy)
+	if revokedBy == "" {
+		revokedBy = principal.UserID
+	}
+	rec, err := p.store.RevokePortal(ctx, scope, in.PortalID, revokedBy, in.Reason)
 	if err != nil {
 		return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
 	}
@@ -446,14 +506,14 @@ func (p *Plugin) handleRevokeLink(rawArgs json.RawMessage) (*extsdk.ToolResult, 
 	}, nil
 }
 
-func (p *Plugin) handleGetStatus(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleGetStatus(ctx context.Context, scope appstorekit.TenantScope, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in struct {
 		PortalID string `json:"portal_id"`
 	}
 	if err := json.Unmarshal(rawArgs, &in); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: p.scrub(err.Error())}
 	}
-	rec, err := p.store.GetInternalStatus(in.PortalID)
+	rec, err := p.store.GetInternalStatus(ctx, scope, in.PortalID)
 	if err != nil {
 		return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
 	}
@@ -463,7 +523,7 @@ func (p *Plugin) handleGetStatus(rawArgs json.RawMessage) (*extsdk.ToolResult, e
 	return &extsdk.ToolResult{Content: summary, Data: data}, nil
 }
 
-func (p *Plugin) handleAddInternalWhisper(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleAddInternalWhisper(ctx context.Context, scope appstorekit.TenantScope, principal extsdk.Principal, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in struct {
 		PortalID string `json:"portal_id"`
 		Author   string `json:"author,omitempty"`
@@ -472,7 +532,11 @@ func (p *Plugin) handleAddInternalWhisper(rawArgs json.RawMessage) (*extsdk.Tool
 	if err := json.Unmarshal(rawArgs, &in); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: p.scrub(err.Error())}
 	}
-	w, err := p.store.AddInternalWhisper(in.PortalID, in.Author, in.Message)
+	author := strings.TrimSpace(in.Author)
+	if author == "" {
+		author = principal.UserID
+	}
+	w, err := p.store.AddInternalWhisper(ctx, scope, in.PortalID, author, in.Message)
 	if err != nil {
 		return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
 	}
@@ -486,7 +550,7 @@ func (p *Plugin) handleAddInternalWhisper(rawArgs json.RawMessage) (*extsdk.Tool
 	}, nil
 }
 
-func (p *Plugin) handleListDisputes(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleListDisputes(ctx context.Context, scope appstorekit.TenantScope, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in struct {
 		PortalID string `json:"portal_id,omitempty"`
 		Status   string `json:"status,omitempty"`
@@ -496,7 +560,7 @@ func (p *Plugin) handleListDisputes(rawArgs json.RawMessage) (*extsdk.ToolResult
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: p.scrub(err.Error())}
 		}
 	}
-	items, err := p.store.ListDisputes(in.PortalID, in.Status)
+	items, err := p.store.ListDisputes(ctx, scope, in.PortalID, in.Status)
 	if err != nil {
 		return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
 	}
@@ -510,7 +574,7 @@ func (p *Plugin) handleListDisputes(rawArgs json.RawMessage) (*extsdk.ToolResult
 	}, nil
 }
 
-func (p *Plugin) handleExportProof(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleExportProof(ctx context.Context, scope appstorekit.TenantScope, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in struct {
 		PortalID      string `json:"portal_id"`
 		AllowUnsigned bool   `json:"allow_unsigned,omitempty"`
@@ -518,7 +582,7 @@ func (p *Plugin) handleExportProof(rawArgs json.RawMessage) (*extsdk.ToolResult,
 	if err := json.Unmarshal(rawArgs, &in); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: p.scrub(err.Error())}
 	}
-	bundle, err := p.store.ExportProof(in.PortalID, in.AllowUnsigned)
+	bundle, err := p.store.ExportProof(ctx, scope, in.PortalID, in.AllowUnsigned)
 	if err != nil {
 		return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
 	}
@@ -530,17 +594,17 @@ func (p *Plugin) handleExportProof(rawArgs json.RawMessage) (*extsdk.ToolResult,
 }
 
 func requireInternalPrincipal(principal extsdk.Principal, write bool) error {
-	if strings.TrimSpace(principal.UserID) == "" {
-		return ErrUnauthorized
+	if principal.IsPublicChannelPrincipal() {
+		return appstorekit.ErrPublicChannelWriteDenied
 	}
 	role := strings.ToLower(strings.TrimSpace(principal.Role))
-	if principal.IsPublicChannelPrincipal() || role == "channel_public" || role == "guest" {
-		return ErrForbidden
+	if role == "channel_public" || role == "guest" {
+		return appstorekit.ErrForbidden
 	}
-	if write && role != "" && !principal.HasMinRole(extsdk.RoleMember) {
-		return ErrForbidden
+	if write {
+		return appstorekit.RequireWriteAccess(principal, "space:write")
 	}
-	return nil
+	return appstorekit.RequireReadAccess(principal)
 }
 
 func (p *Plugin) internalJSONError(err error) wireclient.HTTPInvokeResult {
@@ -548,10 +612,12 @@ func (p *Plugin) internalJSONError(err error) wireclient.HTTPInvokeResult {
 	var code string
 	var msg string
 	switch {
-	case errors.Is(err, ErrUnauthorized):
+	case errors.Is(err, ErrUnauthorized), errors.Is(err, appstorekit.ErrUnauthenticated):
 		status, code, msg = http.StatusUnauthorized, "UNAUTHORIZED", "登录状态已失效，请刷新工作台后重试"
-	case errors.Is(err, ErrForbidden):
+	case errors.Is(err, ErrForbidden), errors.Is(err, appstorekit.ErrForbidden), errors.Is(err, appstorekit.ErrPublicChannelWriteDenied):
 		status, code, msg = http.StatusForbidden, "FORBIDDEN", "当前账号没有执行该内部管理操作的权限"
+	case errors.Is(err, appstorekit.ErrMissingTenantScope):
+		status, code, msg = http.StatusForbidden, "MISSING_TENANT_SCOPE", "缺少有效的组织或空间隔离上下文"
 	case errors.Is(err, ErrPortalNotFound), errors.Is(err, ErrDisputeNotFound):
 		status, code, msg = http.StatusNotFound, "NOT_FOUND", "未找到目标对账单据或争议记录"
 	case errors.Is(err, ErrPortalUnsigned):
@@ -575,7 +641,7 @@ func (p *Plugin) internalJSONError(err error) wireclient.HTTPInvokeResult {
 // 1. Embedded Tone UI v1.3 internal workbench static assets (`/apps/ext-external-portal/*`),
 // 2. Guest login-free reconciliation HTML & APIs (`/portal`, `/api/portal`, `/api/disputes`, `/api/comments`, `/api/signoff`),
 // 3. Authenticated internal workbench REST APIs (`/portals`, `/portals/{id}`, `/disputes`, etc.).
-func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
+func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 	rawPath := strings.TrimSpace(req.Path)
 	if rawPath == "" {
@@ -608,18 +674,18 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		return transparentBytesResponse(http.StatusOK, ct, data, map[string]string{"Cache-Control": cc}), nil
 	}
 
-	// 2. Strip host route prefixes (accept both host-stripped and full paths).
-	strippedPath := rawPathNoQuery
-	for _, prefix := range []string{
-		"/api/v1/ext/routes/ext-external-portal",
-		"/api/v1/ext/ext-external-portal",
-	} {
-		if strippedPath == prefix || strings.HasPrefix(strippedPath, prefix+"/") {
-			strippedPath = strings.TrimPrefix(strippedPath, prefix)
-			break
-		}
+	// 2. Strip host route prefixes (accept /public/ext/ext-external-portal/*, /api/v1/ext/routes/ext-external-portal/*,
+	// /api/v1/ext/ext-external-portal/*, and host-stripped relative paths).
+	cleanPath, isPublicPrefix := stripPortalRoutePrefix(rawPathNoQuery)
+	if isPublicPrefix && !isPublicGuestRoute(cleanPath) {
+		return wireclient.JSONResponse(http.StatusForbidden, map[string]any{
+			"error": map[string]string{
+				"code":    "PUBLIC_ROUTE_FORBIDDEN",
+				"message": "该路径不支持外部免登录公开访问",
+			},
+		}), nil
 	}
-	cleanPath := normalizeHTTPPath(strippedPath)
+
 	segs := splitPathSegments(cleanPath)
 	q, _ := url.ParseQuery(req.Query)
 
@@ -640,9 +706,79 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			"active_portals": p.store.ActiveCount(),
 		}), nil
 
-	// --- Existing Guest Routes (Token-Authenticated, Zero Host Session) ---
+	// --- Mobile L1 Tone IR Summary ---
+	case cleanPath == "/mobile/summary":
+		if method != http.MethodGet {
+			return wireclient.JSONResponse(http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}), nil
+		}
+		return p.handleMobileSummary(ctx, req.Principal, q), nil
+
+	// --- Runtime Settings (Read: Authenticated Member/Viewer, Update: Admin/Owner Only) ---
+	case cleanPath == "/settings":
+		if method == http.MethodGet {
+			if err := requireInternalPrincipal(req.Principal, false); err != nil {
+				return p.internalJSONError(err), nil
+			}
+			if _, err := appstorekit.RequireTenant(req.Principal); err != nil {
+				return p.internalJSONError(err), nil
+			}
+			p.settingsMu.RLock()
+			resp := map[string]any{
+				"public_base_url":    p.cfg.PublicBaseURL,
+				"public_base_path":   publicPortalPrefix,
+				"default_ttl_hours":  p.cfg.DefaultTTLHours,
+				"extra_strip_fields": append([]string(nil), p.cfg.ExtraStripFields...),
+			}
+			p.settingsMu.RUnlock()
+			return wireclient.JSONResponse(http.StatusOK, resp), nil
+		}
+		if method == http.MethodPut || method == http.MethodPatch {
+			if err := appstorekit.RequireAdminAccess(req.Principal, "space:admin"); err != nil {
+				return p.internalJSONError(err), nil
+			}
+			if _, err := appstorekit.RequireTenant(req.Principal); err != nil {
+				return p.internalJSONError(err), nil
+			}
+			var in struct {
+				PublicBaseURL    *string  `json:"public_base_url,omitempty"`
+				DefaultTTLHours  *int     `json:"default_ttl_hours,omitempty"`
+				ExtraStripFields []string `json:"extra_strip_fields,omitempty"`
+			}
+			if err := json.Unmarshal(req.Body, &in); err != nil {
+				return p.internalJSONError(fmt.Errorf("%w: invalid settings payload", ErrInvalidInput)), nil
+			}
+			p.settingsMu.Lock()
+			if in.PublicBaseURL != nil {
+				trimmed := strings.TrimRight(strings.TrimSpace(*in.PublicBaseURL), "/")
+				if trimmed == "" {
+					p.settingsMu.Unlock()
+					return p.internalJSONError(fmt.Errorf("%w: public_base_url cannot be empty", ErrInvalidInput)), nil
+				}
+				p.cfg.PublicBaseURL = trimmed
+			}
+			if in.DefaultTTLHours != nil {
+				if *in.DefaultTTLHours < 1 || *in.DefaultTTLHours > maxTTLHours {
+					p.settingsMu.Unlock()
+					return p.internalJSONError(fmt.Errorf("%w: default_ttl_hours must be between 1 and %d", ErrInvalidInput, maxTTLHours)), nil
+				}
+				p.cfg.DefaultTTLHours = *in.DefaultTTLHours
+			}
+			if in.ExtraStripFields != nil {
+				p.cfg.ExtraStripFields = append([]string(nil), in.ExtraStripFields...)
+			}
+			resp := map[string]any{
+				"public_base_url":    p.cfg.PublicBaseURL,
+				"public_base_path":   publicPortalPrefix,
+				"default_ttl_hours":  p.cfg.DefaultTTLHours,
+				"extra_strip_fields": append([]string(nil), p.cfg.ExtraStripFields...),
+			}
+			p.settingsMu.Unlock()
+			return wireclient.JSONResponse(http.StatusOK, resp), nil
+		}
+
+	// --- Public Guest Routes (HMAC Tenant-Bound Token Authenticated, Zero Host Session) ---
 	case (cleanPath == "/portal" || cleanPath == "/p" || cleanPath == "/view") && method == http.MethodGet:
-		view, err := p.store.GetExternalView(token, sourceIP)
+		view, err := p.store.GetExternalView(ctx, token, sourceIP)
 		if err != nil {
 			code, title, msg := mapGuestError(err)
 			return htmlWireResponse(code, RenderPortalErrorHTML(code, title, msg)), nil
@@ -654,7 +790,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		return htmlWireResponse(http.StatusOK, htmlBody), nil
 
 	case (cleanPath == "/api/portal" || cleanPath == "/api/document") && method == http.MethodGet:
-		view, err := p.store.GetExternalView(token, sourceIP)
+		view, err := p.store.GetExternalView(ctx, token, sourceIP)
 		if err != nil {
 			return guestJSONError(err, p.cfg.SigningSecret, p.cfg.Token, p.cfg.DatabaseURL), nil
 		}
@@ -665,7 +801,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if err := json.Unmarshal(req.Body, &in); err != nil {
 			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid dispute JSON payload"}), nil
 		}
-		dispute, status, err := p.store.SubmitDispute(token, in, sourceIP)
+		dispute, status, err := p.store.SubmitDispute(ctx, token, in, sourceIP)
 		if err != nil {
 			return guestJSONError(err, p.cfg.SigningSecret, p.cfg.Token, p.cfg.DatabaseURL), nil
 		}
@@ -679,7 +815,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if err := json.Unmarshal(req.Body, &in); err != nil {
 			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid comment JSON payload"}), nil
 		}
-		comment, err := p.store.AddExternalComment(token, in, sourceIP)
+		comment, err := p.store.AddExternalComment(ctx, token, in, sourceIP)
 		if err != nil {
 			return guestJSONError(err, p.cfg.SigningSecret, p.cfg.Token, p.cfg.DatabaseURL), nil
 		}
@@ -692,7 +828,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if err := json.Unmarshal(req.Body, &in); err != nil {
 			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid signoff JSON payload"}), nil
 		}
-		signoff, err := p.store.SignoffPortal(token, in, sourceIP, userAgent)
+		signoff, err := p.store.SignoffPortal(ctx, token, in, sourceIP, userAgent)
 		if err != nil {
 			return guestJSONError(err, p.cfg.SigningSecret, p.cfg.Token, p.cfg.DatabaseURL), nil
 		}
@@ -702,13 +838,17 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			"signoff": signoff,
 		}), nil
 
-	// --- Internal Workbench REST Routes (Require Authenticated Internal Principal) ---
+	// --- Internal Workbench REST Routes (Require Authenticated Internal Principal + Tenant Scope) ---
 	case len(segs) == 1 && segs[0] == "portals":
 		if method == http.MethodGet {
 			if err := requireInternalPrincipal(req.Principal, false); err != nil {
 				return p.internalJSONError(err), nil
 			}
-			allPortals, err := p.store.ListPortals("", "", "")
+			tenantCtx, scope, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+			if err != nil {
+				return p.internalJSONError(err), nil
+			}
+			allPortals, err := p.store.ListPortals(tenantCtx, scope, "", "", "")
 			if err != nil {
 				return p.internalJSONError(err), nil
 			}
@@ -736,6 +876,10 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			if err := requireInternalPrincipal(req.Principal, true); err != nil {
 				return p.internalJSONError(err), nil
 			}
+			tenantCtx, scope, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+			if err != nil {
+				return p.internalJSONError(err), nil
+			}
 			var in CreatePortalParams
 			dec := json.NewDecoder(bytes.NewReader(req.Body))
 			dec.UseNumber()
@@ -745,7 +889,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			if strings.TrimSpace(in.CreatedBy) == "" {
 				in.CreatedBy = req.Principal.UserID
 			}
-			rec, tokenStr, err := p.store.CreatePortal(in)
+			rec, tokenStr, err := p.store.CreatePortal(tenantCtx, scope, in)
 			if err != nil {
 				return p.internalJSONError(err), nil
 			}
@@ -758,7 +902,11 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if err := requireInternalPrincipal(req.Principal, false); err != nil {
 			return p.internalJSONError(err), nil
 		}
-		rec, err := p.store.GetInternalStatus(segs[1])
+		tenantCtx, scope, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
+			return p.internalJSONError(err), nil
+		}
+		rec, err := p.store.GetInternalStatus(tenantCtx, scope, segs[1])
 		if err != nil {
 			return p.internalJSONError(err), nil
 		}
@@ -766,6 +914,10 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 
 	case len(segs) == 3 && segs[0] == "portals" && segs[2] == "revoke" && method == http.MethodPost:
 		if err := requireInternalPrincipal(req.Principal, true); err != nil {
+			return p.internalJSONError(err), nil
+		}
+		tenantCtx, scope, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
 			return p.internalJSONError(err), nil
 		}
 		var in struct {
@@ -781,7 +933,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if revokedBy == "" {
 			revokedBy = req.Principal.UserID
 		}
-		rec, err := p.store.RevokePortal(segs[1], revokedBy, in.Reason)
+		rec, err := p.store.RevokePortal(tenantCtx, scope, segs[1], revokedBy, in.Reason)
 		if err != nil {
 			return p.internalJSONError(err), nil
 		}
@@ -789,6 +941,10 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 
 	case len(segs) == 3 && segs[0] == "portals" && segs[2] == "whispers" && method == http.MethodPost:
 		if err := requireInternalPrincipal(req.Principal, true); err != nil {
+			return p.internalJSONError(err), nil
+		}
+		tenantCtx, scope, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
 			return p.internalJSONError(err), nil
 		}
 		var in struct {
@@ -802,7 +958,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if author == "" {
 			author = req.Principal.UserID
 		}
-		w, err := p.store.AddInternalWhisper(segs[1], author, in.Message)
+		w, err := p.store.AddInternalWhisper(tenantCtx, scope, segs[1], author, in.Message)
 		if err != nil {
 			return p.internalJSONError(err), nil
 		}
@@ -815,8 +971,12 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if err := requireInternalPrincipal(req.Principal, false); err != nil {
 			return p.internalJSONError(err), nil
 		}
+		tenantCtx, scope, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
+			return p.internalJSONError(err), nil
+		}
 		allowUnsigned := strings.EqualFold(q.Get("allow_unsigned"), "true") || q.Get("allow_unsigned") == "1"
-		bundle, err := p.store.ExportProof(segs[1], allowUnsigned)
+		bundle, err := p.store.ExportProof(tenantCtx, scope, segs[1], allowUnsigned)
 		if err != nil {
 			return p.internalJSONError(err), nil
 		}
@@ -826,7 +986,11 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if err := requireInternalPrincipal(req.Principal, false); err != nil {
 			return p.internalJSONError(err), nil
 		}
-		items, err := p.store.ListDisputes(q.Get("portal_id"), q.Get("status"))
+		tenantCtx, scope, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
+			return p.internalJSONError(err), nil
+		}
+		items, err := p.store.ListDisputes(tenantCtx, scope, q.Get("portal_id"), q.Get("status"))
 		if err != nil {
 			return p.internalJSONError(err), nil
 		}
@@ -837,6 +1001,10 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 
 	case len(segs) == 5 && segs[0] == "portals" && segs[2] == "disputes" && segs[4] == "resolve" && method == http.MethodPost:
 		if err := requireInternalPrincipal(req.Principal, true); err != nil {
+			return p.internalJSONError(err), nil
+		}
+		tenantCtx, scope, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
 			return p.internalJSONError(err), nil
 		}
 		var in struct {
@@ -857,7 +1025,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if note == "" {
 			note = strings.TrimSpace(in.Note)
 		}
-		d, err := p.store.ResolveDispute(segs[1], segs[3], resolvedBy, note)
+		d, err := p.store.ResolveDispute(tenantCtx, scope, segs[1], segs[3], resolvedBy, note)
 		if err != nil {
 			return p.internalJSONError(err), nil
 		}

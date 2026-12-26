@@ -1,0 +1,112 @@
+schemaVersion: fdbase.ontology/v1
+namespace: approval_flow
+description: Enterprise Approval Flow ontology powered by ext-approval-flow (wire_provider) with templates, conditional multi-stage requests, and tamper-evident SHA-256 hash-chained audit entries.
+
+objectTypes:
+  - id: approval_template
+    displayName:
+      en: Approval Template
+      zh-CN: 审批流程模板
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-approval-flow
+      resourceType: template
+    primaryKey: template_id
+    titleProperty: name
+    properties:
+      - { key: template_id, displayName: { en: Template ID, zh-CN: 模板 ID }, type: text, required: true, unique: true }
+      - { key: code, displayName: { en: Code, zh-CN: 模板编码 }, type: text, required: true, indexed: true }
+      - { key: name, displayName: { en: Name, zh-CN: 模板名称 }, type: text, required: true }
+      - { key: category, displayName: { en: Category, zh-CN: 业务分类 }, type: single_select, enumValues: ["discount", "procurement", "contract", "expense", "leave", "high_risk", "general"], required: true, default: "general" }
+      - { key: allow_self_approve, displayName: { en: Allow Self Approve, zh-CN: 允许自批 }, type: boolean, default: false }
+      - { key: default_currency, displayName: { en: Default Currency, zh-CN: 默认币种 }, type: text, default: "CNY" }
+      - { key: is_builtin, displayName: { en: Built-in, zh-CN: 内置模板 }, type: boolean, default: false }
+      - { key: active, displayName: { en: Active, zh-CN: 启用状态 }, type: boolean, default: true }
+      - { key: version, displayName: { en: Version, zh-CN: 版本号 }, type: integer, default: 1 }
+    policies:
+      rowFilter: "object.is_builtin == true or principal.role in ['owner', 'admin', 'member', 'viewer']"
+
+  - id: approval_request
+    displayName:
+      en: Approval Request
+      zh-CN: 审批申请单
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-approval-flow
+      resourceType: request
+    primaryKey: request_id
+    titleProperty: title
+    properties:
+      - { key: request_id, displayName: { en: Request ID, zh-CN: 申请单 ID }, type: text, required: true, unique: true }
+      - { key: request_no, displayName: { en: Request No, zh-CN: 审批单号 }, type: text, required: true, unique: true, indexed: true }
+      - { key: template_id, displayName: { en: Template ID, zh-CN: 流程模板 ID }, type: text, required: true, indexed: true }
+      - { key: template_code, displayName: { en: Template Code, zh-CN: 模板编码 }, type: text, required: true }
+      - { key: category, displayName: { en: Category, zh-CN: 业务分类 }, type: text, required: true, indexed: true }
+      - { key: title, displayName: { en: Title, zh-CN: 审批标题 }, type: text, required: true }
+      - { key: applicant, displayName: { en: Applicant, zh-CN: 发起人 }, type: text, required: true, indexed: true }
+      - { key: department, displayName: { en: Department, zh-CN: 部门 }, type: text, indexed: true }
+      - { key: currency, displayName: { en: Currency, zh-CN: 币种 }, type: text, default: "CNY" }
+      - { key: amount_cents, displayName: { en: Amount (Cents), zh-CN: 金额（分） }, type: currency, sensitivity: confidential }
+      - { key: margin_bps, displayName: { en: Margin (bps), zh-CN: 毛利率（基点） }, type: integer, sensitivity: confidential }
+      - { key: urgency, displayName: { en: Urgency, zh-CN: 紧急程度 }, type: single_select, enumValues: ["normal", "high", "urgent"], default: "normal" }
+      - { key: status, displayName: { en: Status, zh-CN: 审批状态 }, type: single_select, enumValues: ["pending", "approved", "rejected", "returned", "cancelled"], required: true, default: "pending" }
+      - { key: current_stage_index, displayName: { en: Current Stage Index, zh-CN: 当前节点序号 }, type: integer, default: 0 }
+      - { key: sla_overdue, displayName: { en: SLA Overdue, zh-CN: 超时预警 }, type: boolean, default: false }
+      - { key: l1_approval_id, displayName: { en: L1 HITL Approval ID, zh-CN: L1 审批关联 ID }, type: text }
+    policies:
+      rowFilter: "principal.role in ['owner', 'admin'] or object.applicant == principal.user_id or principal.role in ['member', 'viewer']"
+      propertyMasks:
+        - { property: margin_bps, allowWhen: "principal.role in ['owner', 'admin', 'member']", maskValue: null }
+
+  - id: approval_audit_entry
+    displayName:
+      en: Approval Audit Entry
+      zh-CN: 审批审计链记录
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-approval-flow
+      resourceType: audit_entry
+    primaryKey: entry_id
+    titleProperty: action
+    properties:
+      - { key: entry_id, displayName: { en: Entry ID, zh-CN: 审计记录 ID }, type: text, required: true, unique: true }
+      - { key: seq, displayName: { en: Sequence, zh-CN: 序号 }, type: integer, required: true, indexed: true }
+      - { key: request_id, displayName: { en: Request ID, zh-CN: 申请单 ID }, type: text, required: true, indexed: true }
+      - { key: request_no, displayName: { en: Request No, zh-CN: 审批单号 }, type: text, required: true }
+      - { key: actor, displayName: { en: Actor, zh-CN: 操作人 }, type: text, required: true, indexed: true }
+      - { key: action, displayName: { en: Action, zh-CN: 动作 }, type: single_select, enumValues: ["submit", "approve", "reject", "return", "delegate", "cancel", "remind", "resubmit"], required: true }
+      - { key: from_status, displayName: { en: From Status, zh-CN: 原状态 }, type: text }
+      - { key: to_status, displayName: { en: To Status, zh-CN: 新状态 }, type: text }
+      - { key: prev_hash, displayName: { en: Previous Hash, zh-CN: 前序哈希 }, type: text, required: true }
+      - { key: entry_hash, displayName: { en: Entry Hash, zh-CN: 摘要哈希 }, type: text, required: true }
+    policies:
+      rowFilter: "principal.role in ['owner', 'admin', 'member']"
+
+linkTypes:
+  - { id: template_requests, displayName: { en: Template Requests, zh-CN: 模板对应申请单 }, from: approval_template, to: approval_request, cardinality: one_to_many, join: { fromProperty: template_id, toProperty: template_id } }
+  - { id: request_audit_entries, displayName: { en: Request Audit Trail, zh-CN: 申请单审计链 }, from: approval_request, to: approval_audit_entry, cardinality: one_to_many, join: { fromProperty: request_id, toProperty: request_id } }
+
+actionTypes:
+  - id: decide_approval
+    displayName:
+      en: Decide Approval Request
+      zh-CN: 执行审批决策
+    riskLevel: L1
+    parameters:
+      - { name: request, type: object_ref, objectType: approval_request, required: true }
+      - { name: target_status, type: text, required: true }
+      - { name: reason, type: text }
+    validations:
+      - { expr: "params.target_status in ['approved', 'rejected', 'returned', 'cancelled']", message: "target_status must be approved, rejected, returned, or cancelled" }
+      - { expr: "target.request.status == 'pending'", message: "Approval request must be pending" }
+    effects:
+      - kind: mutate_object
+        target: request
+        patch:
+          status: "${params.target_status}"
+      - kind: emit_event
+        type: ext.approval_flow.request.decided
+        payload:
+          request_id: "${params.request}"
+          status: "${params.target_status}"
+          reason: "${params.reason}"

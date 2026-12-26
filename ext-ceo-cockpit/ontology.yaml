@@ -1,0 +1,89 @@
+schemaVersion: fdbase.ontology/v1
+namespace: ceo_cockpit
+description: Executive Profit Cockpit ontology powered by ext-ceo-cockpit (wire_provider), exposing tenant-isolated morning briefs, analysis audit runs, and cockpit threshold settings.
+
+objectTypes:
+  - id: cockpit_brief_snapshot
+    displayName:
+      en: Morning Brief Snapshot
+      zh-CN: 老板经营晨报快照
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-ceo-cockpit
+      resourceType: brief_snapshot
+    primaryKey: id
+    titleProperty: headline
+    properties:
+      - { key: id, displayName: { en: Snapshot ID, zh-CN: 快照 ID }, type: text, required: true, unique: true }
+      - { key: as_of_date, displayName: { en: As-Of Date, zh-CN: 统计基准日 }, type: date, required: true, indexed: true }
+      - { key: company_name, displayName: { en: Company Name, zh-CN: 企业名称 }, type: text }
+      - { key: currency, displayName: { en: Currency, zh-CN: 币种 }, type: text, default: "CNY" }
+      - { key: health_signal, displayName: { en: Health Signal, zh-CN: 经营健康灯号 }, type: single_select, enumValues: ["green", "yellow", "red"], required: true, default: "green" }
+      - { key: headline, displayName: { en: Executive Headline, zh-CN: 核心结论 }, type: text, required: true }
+      - { key: created_at, displayName: { en: Created At, zh-CN: 生成时间 }, type: text }
+    policies:
+      rowFilter: "principal.role in ['owner', 'admin', 'fde', 'member', 'viewer']"
+
+  - id: cockpit_analysis_run
+    displayName:
+      en: Cockpit Analysis Run
+      zh-CN: 经营核算记录
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-ceo-cockpit
+      resourceType: analysis_run
+    primaryKey: id
+    titleProperty: summary
+    properties:
+      - { key: id, displayName: { en: Run ID, zh-CN: 记录 ID }, type: text, required: true, unique: true }
+      - { key: tool_name, displayName: { en: Tool Name, zh-CN: 核算模块 }, type: text, required: true, indexed: true }
+      - { key: as_of_date, displayName: { en: As-Of Date, zh-CN: 统计基准日 }, type: date }
+      - { key: health_signal, displayName: { en: Health Signal, zh-CN: 风险灯号 }, type: single_select, enumValues: ["green", "yellow", "red"], required: true, default: "green" }
+      - { key: summary, displayName: { en: Summary, zh-CN: 核算摘要 }, type: text, required: true }
+      - { key: created_at, displayName: { en: Created At, zh-CN: 执行时间 }, type: text }
+    policies:
+      rowFilter: "principal.role in ['owner', 'admin', 'fde', 'member', 'viewer']"
+
+  - id: cockpit_settings
+    displayName:
+      en: Cockpit Alert Thresholds
+      zh-CN: 驾驶舱预警阈值配置
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-ceo-cockpit
+      resourceType: settings
+    primaryKey: id
+    titleProperty: default_currency
+    properties:
+      - { key: id, displayName: { en: Tenant Key, zh-CN: 租户配置主键 }, type: text, required: true, unique: true }
+      - { key: default_currency, displayName: { en: Default Currency, zh-CN: 默认结算币种 }, type: text, required: true, default: "CNY" }
+      - { key: low_margin_threshold_bps, displayName: { en: Low Margin Threshold (bps), zh-CN: 低毛利警戒线(万分比) }, type: integer, required: true, default: 1500 }
+      - { key: stagnant_days_threshold, displayName: { en: Stagnant Days Threshold, zh-CN: 呆滞库存判定天数 }, type: integer, required: true, default: 90 }
+      - { key: high_risk_overdue_days, displayName: { en: High-Risk Overdue Days, zh-CN: 高危逾期天数 }, type: integer, required: true, default: 60 }
+      - { key: consecutive_loss_min_orders, displayName: { en: Consecutive Loss Min Orders, zh-CN: 连续亏损触发单数 }, type: integer, required: true, default: 2 }
+      - { key: max_history_records, displayName: { en: Max History Records, zh-CN: 历史记录保留上限 }, type: integer, required: true, default: 200 }
+    policies:
+      rowFilter: "principal.role in ['owner', 'admin', 'fde', 'member', 'viewer']"
+
+actionTypes:
+  - id: update_cockpit_thresholds
+    displayName:
+      en: Update Cockpit Thresholds
+      zh-CN: 调整驾驶舱预警阈值
+    riskLevel: L2
+    parameters:
+      - { name: settings, type: object_ref, objectType: cockpit_settings, required: true }
+      - { name: low_margin_threshold_bps, type: integer, required: true }
+      - { name: high_risk_overdue_days, type: integer, required: true }
+    validations:
+      - { expr: "params.low_margin_threshold_bps >= 0 and params.low_margin_threshold_bps <= 10000", message: "low_margin_threshold_bps must be between 0 and 10000" }
+      - { expr: "params.high_risk_overdue_days >= 1 and params.high_risk_overdue_days <= 365", message: "high_risk_overdue_days must be between 1 and 365" }
+    hitl:
+      alwaysRequire: true
+      approverRoles: [owner, admin]
+    effects:
+      - kind: mutate_object
+        target: settings
+        patch:
+          low_margin_threshold_bps: "${params.low_margin_threshold_bps}"
+          high_risk_overdue_days: "${params.high_risk_overdue_days}"

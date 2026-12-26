@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -12,6 +13,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/fdbase/plugins/internal/appstorekit"
+	"github.com/fdbase/plugins/internal/wireenv"
 )
 
 // Version is injected at release build time via -ldflags "-X main.Version=...".
@@ -22,15 +26,6 @@ func envOrDefault(key, fallback string) string {
 		return v
 	}
 	return fallback
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if s := strings.TrimSpace(v); s != "" {
-			return s
-		}
-	}
-	return ""
 }
 
 func envIntOrDefault(key string, fallback int) int {
@@ -59,54 +54,144 @@ func splitCSV(raw string) []string {
 	return out
 }
 
-func main() {
-	var (
-		transport        = flag.String("transport", envOrDefault("FDBASE_WIRE_TRANSPORT", "unix_socket"), "wire v2 transport: unix_socket | reverse_ws | streamable_http")
-		sockPath         = flag.String("socket", os.Getenv("FDBASE_WIRE_SOCKET"), "host Unix Domain Socket path")
-		endpoint         = flag.String("endpoint", firstNonEmpty(os.Getenv("FDBASE_WIRE_URL"), os.Getenv("FDBASE_WIRE_ENDPOINT"), "ws://127.0.0.1:8080/api/v1/ext/wire/ws"), "host Reverse WS or Streamable HTTP endpoint")
-		token            = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
-		dbURL            = flag.String("database-url", firstNonEmpty(os.Getenv("FDBASE_PLUGIN_DATABASE_URL"), os.Getenv("FDBASE_APP_DSN")), "isolated PostgreSQL 17 app_external_portal database URL (memory/file fallback when empty)")
-		heartbeat        = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
-		signingSecret    = flag.String("signing-secret", os.Getenv("PORTAL_SIGNING_SECRET"), "HMAC-SHA256 signing secret (>= 16 bytes; random ephemeral key if omitted)")
-		publicBaseURL    = flag.String("public-base-url", envOrDefault("PORTAL_PUBLIC_BASE_URL", defaultPublicBaseURL), "Base URL used to build shareable partner reconciliation links")
-		defaultTTL       = flag.Int("default-ttl-hours", envIntOrDefault("PORTAL_DEFAULT_TTL_HOURS", defaultTTLHours), "Default link validity in hours")
-		dataDir          = flag.String("data-dir", envOrDefault("PORTAL_DATA_DIR", ""), "Optional local directory for atomic JSON state persistence when database-url is empty")
-		extraStripFields = flag.String("extra-strip-fields", envOrDefault("PORTAL_EXTRA_STRIP_FIELDS", ""), "Optional comma-separated extra confidential fields to strip")
-		listenAddr       = flag.String("listen", envOrDefault("PORTAL_LISTEN_ADDR", ""), "Optional standalone HTTP listen address for direct guest portal access")
-	)
-	flag.Parse()
+type portalBootConfig struct {
+	Wire             wireenv.Config
+	DB               appstorekit.DBConfig
+	Token            string
+	Heartbeat        time.Duration
+	SigningSecret    string
+	PublicBaseURL    string
+	DefaultTTLHours  int
+	DataDir          string
+	ExtraStripFields []string
+	ListenAddr       string
+}
 
-	plug, err := NewPlugin(Config{
+func parsePortalBootFlags(fs *flag.FlagSet, args []string, getenv func(string) string) (portalBootConfig, error) {
+	if fs == nil {
+		fs = flag.NewFlagSet("ext-external-portal", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+	}
+	envLookup := getenv
+	if envLookup == nil {
+		envLookup = os.Getenv
+	}
+	envStr := func(key, fallback string) string {
+		if v := strings.TrimSpace(envLookup(key)); v != "" {
+			return v
+		}
+		return fallback
+	}
+	envInt := func(key string, fallback int) int {
+		raw := strings.TrimSpace(envLookup(key))
+		if raw == "" {
+			return fallback
+		}
+		v, err := strconv.Atoi(raw)
+		if err != nil {
+			return fallback
+		}
+		return v
+	}
+
+	wireFlags := wireenv.RegisterFlags(fs, wireenv.TransportUnixSocket)
+	dbFlags := appstorekit.RegisterDBFlags(fs, AppExternalPortalSchemaName)
+	var (
+		token            = fs.String("token", envLookup("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
+		heartbeat        = fs.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
+		signingSecret    = fs.String("signing-secret", envLookup("PORTAL_SIGNING_SECRET"), "HMAC-SHA256 signing secret (>= 16 bytes; random ephemeral key if omitted)")
+		publicBaseURL    = fs.String("public-base-url", envStr("PORTAL_PUBLIC_BASE_URL", defaultPublicBaseURL), "Base URL used to build shareable partner reconciliation links")
+		defaultTTL       = fs.Int("default-ttl-hours", envInt("PORTAL_DEFAULT_TTL_HOURS", defaultTTLHours), "Default link validity in hours")
+		dataDir          = fs.String("data-dir", envStr("PORTAL_DATA_DIR", ""), "Optional local directory for atomic JSON state persistence in --dev-ephemeral mode")
+		extraStripFields = fs.String("extra-strip-fields", envStr("PORTAL_EXTRA_STRIP_FIELDS", ""), "Optional comma-separated extra confidential fields to strip")
+		listenAddr       = fs.String("listen", envStr("PORTAL_LISTEN_ADDR", ""), "Optional standalone HTTP listen address for direct guest portal access")
+	)
+	if err := fs.Parse(args); err != nil {
+		return portalBootConfig{}, err
+	}
+
+	var (
+		dbCfg appstorekit.DBConfig
+		err   error
+	)
+	if getenv == nil {
+		dbCfg, err = dbFlags.Resolve()
+	} else {
+		var flagDSN string
+		var ephemeral bool
+		fs.Visit(func(fl *flag.Flag) {
+			switch fl.Name {
+			case "database-url":
+				flagDSN = fl.Value.String()
+			case "dev-ephemeral", "memory":
+				if fl.Value.String() == "true" {
+					ephemeral = true
+				}
+			}
+		})
+		dbCfg, err = appstorekit.ResolveStorageConfigWithEnv(flagDSN, ephemeral, getenv)
+	}
+	if err != nil {
+		return portalBootConfig{}, err
+	}
+
+	return portalBootConfig{
+		Wire:             wireFlags.Resolve(),
+		DB:               dbCfg,
+		Token:            *token,
+		Heartbeat:        *heartbeat,
+		SigningSecret:    *signingSecret,
+		PublicBaseURL:    *publicBaseURL,
+		DefaultTTLHours:  *defaultTTL,
+		DataDir:          *dataDir,
+		ExtraStripFields: splitCSV(*extraStripFields),
+		ListenAddr:       *listenAddr,
+	}, nil
+}
+
+func main() {
+	boot, err := parsePortalBootFlags(flag.CommandLine, os.Args[1:], nil)
+	if err != nil {
+		slog.Error("ext-external-portal startup refused (fail-closed storage configuration)", "error", scrubSecrets(err.Error()))
+		os.Exit(1)
+	}
+
+	cfg := Config{
 		Slug:              defaultPortalSlug,
 		Version:           Version,
-		Transport:         *transport,
-		Endpoint:          *endpoint,
-		SocketPath:        *sockPath,
-		Token:             *token,
-		DatabaseURL:       *dbURL,
-		HeartbeatInterval: *heartbeat,
-		SigningSecret:     *signingSecret,
-		PublicBaseURL:     *publicBaseURL,
-		DefaultTTLHours:   *defaultTTL,
-		DataDir:           *dataDir,
-		ExtraStripFields:  splitCSV(*extraStripFields),
-	})
+		Transport:         boot.Wire.Transport,
+		Endpoint:          boot.Wire.Endpoint,
+		SocketPath:        boot.Wire.SocketPath,
+		Token:             boot.Token,
+		HeartbeatInterval: boot.Heartbeat,
+		SigningSecret:     boot.SigningSecret,
+		PublicBaseURL:     boot.PublicBaseURL,
+		DefaultTTLHours:   boot.DefaultTTLHours,
+		ExtraStripFields:  boot.ExtraStripFields,
+	}
+	if boot.DB.Mode == appstorekit.StorageModePG17 {
+		cfg.DatabaseURL = boot.DB.DatabaseURL
+	} else {
+		cfg.DataDir = boot.DataDir
+	}
+
+	plug, err := NewPlugin(cfg)
 	if err != nil {
-		slog.Error("init ext-external-portal failed", "error", scrubSecrets(err.Error(), *token, *signingSecret, *dbURL))
+		slog.Error("init ext-external-portal failed", "error", scrubSecrets(err.Error(), boot.Token, boot.SigningSecret, boot.DB.DatabaseURL))
 		os.Exit(1)
 	}
 	defer plug.Close()
 
-	if plug.StorageMode() == "pg17" {
-		slog.Info("ext-external-portal connected to isolated PostgreSQL 17 schema", "schema", AppExternalPortalSchemaName)
+	if plug.StorageMode() == appstorekit.StorageModePG17 {
+		slog.Info("ext-external-portal connected to isolated PostgreSQL 17 schema", "schema", AppExternalPortalSchemaName, "max_conns", boot.DB.MaxConns)
 	} else {
-		slog.Warn("FDBASE_PLUGIN_DATABASE_URL not set; running ext-external-portal with fallback store", "mode", plug.StorageMode())
+		slog.Warn("running ext-external-portal in explicit --dev-ephemeral in-memory mode; data will not persist across restarts unless data-dir is set", "mode", plug.StorageMode())
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if addr := strings.TrimSpace(*listenAddr); addr != "" {
+	if addr := strings.TrimSpace(boot.ListenAddr); addr != "" {
 		srv := &http.Server{
 			Addr:              addr,
 			Handler:           plug.PortalHandler(),
@@ -121,13 +206,13 @@ func main() {
 		go func() {
 			slog.Info("ext-external-portal standalone HTTP listening", "addr", addr)
 			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				slog.Error("standalone HTTP server error", "error", scrubSecrets(err.Error(), *token, *signingSecret, *dbURL))
+				slog.Error("standalone HTTP server error", "error", scrubSecrets(err.Error(), boot.Token, boot.SigningSecret, boot.DB.DatabaseURL))
 			}
 		}()
 	}
 
 	if err := plug.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-		slog.Error("ext-external-portal exited with error", "error", scrubSecrets(err.Error(), *token, *signingSecret, *dbURL))
+		slog.Error("ext-external-portal exited with error", "error", scrubSecrets(err.Error(), boot.Token, boot.SigningSecret, boot.DB.DatabaseURL))
 		os.Exit(1)
 	}
 }

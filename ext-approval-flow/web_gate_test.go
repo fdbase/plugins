@@ -14,6 +14,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 func testMemberPrincipal(userID string) extsdk.Principal {
@@ -224,9 +225,6 @@ func TestMigrationsSQLLintAndL2ManifestContract(t *testing.T) {
 	}
 	sqlText := migs[0].SQL
 	lowerSQL := strings.ToLower(sqlText)
-	if strings.Contains(lowerSQL, "create schema") {
-		t.Fatalf("migration must NEVER contain CREATE SCHEMA")
-	}
 	if strings.Contains(lowerSQL, "public.") {
 		t.Fatalf("migration must NEVER reference public schema")
 	}
@@ -240,6 +238,9 @@ func TestMigrationsSQLLintAndL2ManifestContract(t *testing.T) {
 		if !strings.Contains(sqlText, "CREATE TABLE IF NOT EXISTS "+tbl) {
 			t.Fatalf("migration missing idempotent table %s", tbl)
 		}
+	}
+	if err := appstorekit.AuditRLSMigrations(AppApprovalFlowSchemaName, migs, AppApprovalFlowTableNames); err != nil {
+		t.Fatalf("AuditRLSMigrations failed: %v", err)
 	}
 
 	plug := newTestPlugin(t, nil)

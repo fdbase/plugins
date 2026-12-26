@@ -75,6 +75,7 @@
   },
   "provides": [
     "cap.ceo.cockpit/v1",
+    "cap.wire.ontology_provider/v1",
     "http.invoke",
     "http.assets",
     "fdb.tool.provider",
@@ -165,7 +166,9 @@
         "nav_key": "ext-ceo-cockpit",
         "route_slugs": [
           "ext-ceo-cockpit"
-        ]
+        ],
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-ceo-cockpit/mobile/summary"
       }
     },
     {
@@ -194,7 +197,8 @@
           "web",
           "desktop"
         ],
-        "mobile_fallback": "summary_card",
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-ceo-cockpit/mobile/summary",
         "api_base": "/api/v1/ext/routes/ext-ceo-cockpit",
         "static_base": "/apps/ext-ceo-cockpit"
       }

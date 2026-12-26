@@ -1,29 +1,39 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
-// MemStore provides a concurrency-safe in-memory LedgerStore fallback when no PG17 DSN is configured.
-type MemStore struct {
-	mu       sync.RWMutex
+type ledgerTenantBucket struct {
 	settings LedgerSettings
-	pricing  map[string]PricingRule
+	pricing  map[string]PricingRule // tenant-specific overrides on top of shared read-only built-in catalog
 	events   []UsageEvent
 	byIdem   map[string]int // idempotency_key -> index in events
 	budgets  map[string]BudgetPolicy
-	now      func() time.Time
-	seq      atomic.Uint64
+}
+
+// MemStore provides a concurrency-safe, strictly tenant-partitioned in-memory LedgerStore
+// for explicit --dev-ephemeral / test mode.
+type MemStore struct {
+	mu             sync.RWMutex
+	defaultSetting LedgerSettings
+	builtinPricing map[string]PricingRule
+	tenants        map[string]*ledgerTenantBucket
+	now            func() time.Time
+	seq            atomic.Uint64
 }
 
 var _ LedgerStore = (*MemStore)(nil)
 
-// NewMemStore initializes an in-memory store seeded with default settings and model pricing catalog.
+// NewMemStore initializes a tenant-partitioned in-memory store with shared read-only built-in pricing.
 func NewMemStore(defaults LedgerSettings, now func() time.Time) *MemStore {
 	if now == nil {
 		now = time.Now
@@ -32,19 +42,17 @@ func NewMemStore(defaults LedgerSettings, now func() time.Time) *MemStore {
 	norm := defaults.normalized()
 	norm.UpdatedAt = ts
 
-	pricing := make(map[string]PricingRule)
+	builtin := make(map[string]PricingRule)
 	for _, r := range DefaultPricingCatalog() {
 		r.UpdatedAt = ts
-		pricing[r.Model] = r
+		builtin[r.Model] = r
 	}
 
 	return &MemStore{
-		settings: norm,
-		pricing:  pricing,
-		events:   make([]UsageEvent, 0, 128),
-		byIdem:   make(map[string]int),
-		budgets:  make(map[string]BudgetPolicy),
-		now:      now,
+		defaultSetting: norm,
+		builtinPricing: builtin,
+		tenants:        make(map[string]*ledgerTenantBucket),
+		now:            now,
 	}
 }
 
@@ -52,55 +60,107 @@ func (s *MemStore) StorageMode() string { return "memory" }
 
 func (s *MemStore) Close() {}
 
-func (s *MemStore) Settings() LedgerSettings {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.settings
+func (s *MemStore) tenantKey(ctx context.Context) (string, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return "", err
+	}
+	return scope.OrgID + "\x00" + scope.SpaceID, nil
 }
 
-func (s *MemStore) UpdateSettings(patch SettingsPatch) (LedgerSettings, error) {
+func (s *MemStore) bucketLocked(key string) *ledgerTenantBucket {
+	b, ok := s.tenants[key]
+	if !ok {
+		b = &ledgerTenantBucket{
+			settings: s.defaultSetting,
+			pricing:  make(map[string]PricingRule),
+			events:   make([]UsageEvent, 0, 64),
+			byIdem:   make(map[string]int),
+			budgets:  make(map[string]BudgetPolicy),
+		}
+		s.tenants[key] = b
+	}
+	return b
+}
+
+func (s *MemStore) Settings(ctx context.Context) LedgerSettings {
+	key, err := s.tenantKey(ctx)
+	if err != nil {
+		return s.defaultSetting
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if b, ok := s.tenants[key]; ok {
+		return b.settings
+	}
+	return s.defaultSetting
+}
+
+func (s *MemStore) UpdateSettings(ctx context.Context, patch SettingsPatch) (LedgerSettings, error) {
+	key, err := s.tenantKey(ctx)
+	if err != nil {
+		return LedgerSettings{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next, err := applySettingsPatch(s.settings, patch)
+	b := s.bucketLocked(key)
+	next, err := applySettingsPatch(b.settings, patch)
 	if err != nil {
 		return LedgerSettings{}, err
 	}
 	next.UpdatedAt = s.now().UTC()
-	s.settings = next
+	b.settings = next
 	return next, nil
 }
 
-func (s *MemStore) PricingCatalog() map[string]PricingRule {
+func (s *MemStore) PricingCatalog(ctx context.Context) map[string]PricingRule {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make(map[string]PricingRule, len(s.pricing))
-	for k, v := range s.pricing {
+	out := make(map[string]PricingRule, len(s.builtinPricing))
+	for k, v := range s.builtinPricing {
 		out[k] = v
+	}
+	if key, err := s.tenantKey(ctx); err == nil {
+		if b, ok := s.tenants[key]; ok {
+			for k, v := range b.pricing {
+				out[k] = v
+			}
+		}
 	}
 	return out
 }
 
-func (s *MemStore) UpsertPricingRule(rule PricingRule) (PricingRule, error) {
+func (s *MemStore) UpsertPricingRule(ctx context.Context, rule PricingRule) (PricingRule, error) {
+	key, err := s.tenantKey(ctx)
+	if err != nil {
+		return PricingRule{}, err
+	}
 	valid, err := ValidatePricingRule(rule)
 	if err != nil {
 		return PricingRule{}, err
 	}
 	valid.UpdatedAt = s.now().UTC()
 	s.mu.Lock()
-	s.pricing[valid.Model] = valid
+	b := s.bucketLocked(key)
+	b.pricing[valid.Model] = valid
 	s.mu.Unlock()
 	return valid, nil
 }
 
-// RecordUsage appends a usage event atomically, deduplicating on non-empty idempotency_key.
-// Returns (storedEvent, deduplicated, error).
-func (s *MemStore) RecordUsage(ev UsageEvent) (UsageEvent, bool, error) {
+// RecordUsage appends a usage event atomically within the tenant partition,
+// deduplicating on non-empty idempotency_key.
+func (s *MemStore) RecordUsage(ctx context.Context, ev UsageEvent) (UsageEvent, bool, error) {
+	key, err := s.tenantKey(ctx)
+	if err != nil {
+		return UsageEvent{}, false, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	b := s.bucketLocked(key)
 
 	if ev.IdempotencyKey != "" {
-		if idx, exists := s.byIdem[ev.IdempotencyKey]; exists {
-			return s.events[idx], true, nil
+		if idx, exists := b.byIdem[ev.IdempotencyKey]; exists {
+			return b.events[idx], true, nil
 		}
 	}
 
@@ -112,16 +172,24 @@ func (s *MemStore) RecordUsage(ev UsageEvent) (UsageEvent, bool, error) {
 	if ev.CreatedAt.IsZero() {
 		ev.CreatedAt = ts
 	}
-	s.events = append(s.events, ev)
+	b.events = append(b.events, ev)
 	if ev.IdempotencyKey != "" {
-		s.byIdem[ev.IdempotencyKey] = len(s.events) - 1
+		b.byIdem[ev.IdempotencyKey] = len(b.events) - 1
 	}
 	return ev, false, nil
 }
 
-func (s *MemStore) ListUsage(filter UsageFilter) ([]UsageEvent, error) {
+func (s *MemStore) ListUsage(ctx context.Context, filter UsageFilter) ([]UsageEvent, error) {
+	key, err := s.tenantKey(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	b, ok := s.tenants[key]
+	if !ok {
+		return []UsageEvent{}, nil
+	}
 
 	limit := filter.Limit
 	if limit <= 0 {
@@ -131,9 +199,9 @@ func (s *MemStore) ListUsage(filter UsageFilter) ([]UsageEvent, error) {
 		limit = 2000
 	}
 
-	out := make([]UsageEvent, 0, minInt(len(s.events), limit))
-	for i := len(s.events) - 1; i >= 0; i-- {
-		ev := s.events[i]
+	out := make([]UsageEvent, 0, minInt(len(b.events), limit))
+	for i := len(b.events) - 1; i >= 0; i-- {
+		ev := b.events[i]
 		if !matchesUsageFilter(ev, filter) {
 			continue
 		}
@@ -151,11 +219,19 @@ func (s *MemStore) ListUsage(filter UsageFilter) ([]UsageEvent, error) {
 	return out, nil
 }
 
-func (s *MemStore) ListUsageByPeriod(periodMonth string) ([]UsageEvent, error) {
+func (s *MemStore) ListUsageByPeriod(ctx context.Context, periodMonth string) ([]UsageEvent, error) {
+	key, err := s.tenantKey(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]UsageEvent, 0, len(s.events))
-	for _, ev := range s.events {
+	b, ok := s.tenants[key]
+	if !ok {
+		return []UsageEvent{}, nil
+	}
+	out := make([]UsageEvent, 0, len(b.events))
+	for _, ev := range b.events {
 		if ev.PeriodMonth == periodMonth {
 			out = append(out, ev)
 		}
@@ -188,20 +264,33 @@ func matchesUsageFilter(ev UsageEvent, f UsageFilter) bool {
 	return true
 }
 
-func (s *MemStore) UpsertBudget(policy BudgetPolicy) (BudgetPolicy, error) {
+func (s *MemStore) UpsertBudget(ctx context.Context, policy BudgetPolicy) (BudgetPolicy, error) {
+	key, err := s.tenantKey(ctx)
+	if err != nil {
+		return BudgetPolicy{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	b := s.bucketLocked(key)
 	policy.UpdatedAt = s.now().UTC()
-	s.budgets[policy.ID] = policy
+	b.budgets[policy.ID] = policy
 	return policy, nil
 }
 
-func (s *MemStore) ListBudgets() ([]BudgetPolicy, error) {
+func (s *MemStore) ListBudgets(ctx context.Context) ([]BudgetPolicy, error) {
+	key, err := s.tenantKey(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]BudgetPolicy, 0, len(s.budgets))
-	for _, b := range s.budgets {
-		out = append(out, b)
+	b, ok := s.tenants[key]
+	if !ok {
+		return []BudgetPolicy{}, nil
+	}
+	out := make([]BudgetPolicy, 0, len(b.budgets))
+	for _, item := range b.budgets {
+		out = append(out, item)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].ScopeType != out[j].ScopeType {
@@ -215,18 +304,31 @@ func (s *MemStore) ListBudgets() ([]BudgetPolicy, error) {
 	return out, nil
 }
 
-func (s *MemStore) DeleteBudget(id string) (bool, error) {
+func (s *MemStore) DeleteBudget(ctx context.Context, id string) (bool, error) {
+	key, err := s.tenantKey(ctx)
+	if err != nil {
+		return false, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.budgets[id]; !ok {
+	b, ok := s.tenants[key]
+	if !ok {
 		return false, nil
 	}
-	delete(s.budgets, id)
+	if _, exists := b.budgets[id]; !exists {
+		return false, nil
+	}
+	delete(b.budgets, id)
 	return true, nil
 }
 
 func (s *MemStore) Stats() (int, int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return len(s.events), len(s.budgets)
+	var evCount, bCount int
+	for _, b := range s.tenants {
+		evCount += len(b.events)
+		bCount += len(b.budgets)
+	}
+	return evCount, bCount
 }

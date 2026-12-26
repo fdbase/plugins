@@ -1,27 +1,29 @@
 package main
 
-// LedgerStore abstracts isolated PostgreSQL 17 (`app_ai_ledger`) and in-memory persistence.
+import "context"
+
+// LedgerStore abstracts tenant-scoped isolated PostgreSQL 17 (`app_ai_ledger`) and in-memory persistence.
 type LedgerStore interface {
 	StorageMode() string
 	Close()
 
 	// Settings
-	Settings() LedgerSettings
-	UpdateSettings(patch SettingsPatch) (LedgerSettings, error)
+	Settings(ctx context.Context) LedgerSettings
+	UpdateSettings(ctx context.Context, patch SettingsPatch) (LedgerSettings, error)
 
 	// Pricing Catalog
-	PricingCatalog() map[string]PricingRule
-	UpsertPricingRule(rule PricingRule) (PricingRule, error)
+	PricingCatalog(ctx context.Context) map[string]PricingRule
+	UpsertPricingRule(ctx context.Context, rule PricingRule) (PricingRule, error)
 
-	// Usage Events (with idempotency_key deduplication)
-	RecordUsage(ev UsageEvent) (UsageEvent, bool, error)
-	ListUsage(filter UsageFilter) ([]UsageEvent, error)
-	ListUsageByPeriod(periodMonth string) ([]UsageEvent, error)
+	// Usage Events (with tenant-scoped idempotency_key deduplication)
+	RecordUsage(ctx context.Context, ev UsageEvent) (UsageEvent, bool, error)
+	ListUsage(ctx context.Context, filter UsageFilter) ([]UsageEvent, error)
+	ListUsageByPeriod(ctx context.Context, periodMonth string) ([]UsageEvent, error)
 
 	// Budget Policies
-	UpsertBudget(policy BudgetPolicy) (BudgetPolicy, error)
-	ListBudgets() ([]BudgetPolicy, error)
-	DeleteBudget(id string) (bool, error)
+	UpsertBudget(ctx context.Context, policy BudgetPolicy) (BudgetPolicy, error)
+	ListBudgets(ctx context.Context) ([]BudgetPolicy, error)
+	DeleteBudget(ctx context.Context, id string) (bool, error)
 
 	// Health / Telemetry counts
 	Stats() (eventCount int, budgetCount int)

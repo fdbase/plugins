@@ -17,7 +17,27 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
+
+func testMatrixMemberPrincipal(userID, orgID, spaceSlug string) extsdk.Principal {
+	return extsdk.Principal{
+		UserID:     userID,
+		OrgID:      orgID,
+		Role:       extsdk.RoleMember,
+		SpaceSlug:  spaceSlug,
+		SpaceRoles: map[string]string{spaceSlug: "write"},
+		Scopes:     []string{"space:read", "space:write"},
+	}
+}
+
+func testMatrixCtx(p extsdk.Principal) context.Context {
+	ctx, _, err := appstorekit.WithPrincipalAndTenant(context.Background(), p)
+	if err != nil {
+		panic(err)
+	}
+	return ctx
+}
 
 func TestManifestComplianceAndToolList(t *testing.T) {
 	plug, err := NewPlugin(Config{})
@@ -304,7 +324,9 @@ func TestCompareAndAudit_MinMaxOutliersInconsistenciesAndRedLines(t *testing.T) 
 		},
 	}
 
-	if _, err := plug.CreateAndExtract(context.Background(), createIn); err != nil {
+	member := testMatrixMemberPrincipal("usr_audit", "org_demo", "sp_procurement")
+	memberCtx := testMatrixCtx(member)
+	if _, err := plug.CreateAndExtract(memberCtx, createIn); err != nil {
 		t.Fatalf("CreateAndExtract: %v", err)
 	}
 
@@ -399,7 +421,9 @@ func TestUpdateCell_AndExportFormats_CSV_JSON_Markdown(t *testing.T) {
 	}
 	defer plug.Close()
 
-	_, err = plug.CreateAndExtract(context.Background(), CreateAndExtractInput{
+	member := testMatrixMemberPrincipal("usr_export", "org_demo", "sp_procurement")
+	memberCtx := testMatrixCtx(member)
+	_, err = plug.CreateAndExtract(memberCtx, CreateAndExtractInput{
 		MatrixID:  "mtx_export",
 		Name:      "合同审阅对照表",
 		AutoAudit: true,
@@ -448,7 +472,7 @@ func TestUpdateCell_AndExportFormats_CSV_JSON_Markdown(t *testing.T) {
 	}
 
 	// Re-run audit so exports include latest findings.
-	if _, err := plug.CompareAndAuditMatrix(CompareAndAuditInput{MatrixID: "mtx_export"}); err != nil {
+	if _, err := plug.CompareAndAuditMatrix(memberCtx, CompareAndAuditInput{MatrixID: "mtx_export"}); err != nil {
 		t.Fatalf("CompareAndAuditMatrix: %v", err)
 	}
 
@@ -522,7 +546,9 @@ func TestHTTPInvoke_QueryAuditAndExport(t *testing.T) {
 	}
 	defer plug.Close()
 
-	_, err = plug.CreateAndExtract(context.Background(), CreateAndExtractInput{
+	member := testMatrixMemberPrincipal("usr_http", "org_demo", "sp_procurement")
+	memberCtx := testMatrixCtx(member)
+	_, err = plug.CreateAndExtract(memberCtx, CreateAndExtractInput{
 		MatrixID: "mtx_http",
 		Name:     "HTTP Test Matrix",
 		Columns: []ColumnSpec{
@@ -547,19 +573,19 @@ func TestHTTPInvoke_QueryAuditAndExport(t *testing.T) {
 	}
 
 	// GET /matrices
-	rList := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{Method: http.MethodGet, Path: "/matrices"})
+	rList := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{Method: http.MethodGet, Path: "/matrices", Principal: member})
 	if rList.StatusCode != http.StatusOK || !strings.Contains(string(rList.Body), "mtx_http") {
 		t.Fatalf("GET /matrices unexpected: status=%d body=%s", rList.StatusCode, string(rList.Body))
 	}
 
 	// GET /matrices/mtx_http
-	rGet := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{Method: http.MethodGet, Path: "/matrices/mtx_http"})
+	rGet := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{Method: http.MethodGet, Path: "/matrices/mtx_http", Principal: member})
 	if rGet.StatusCode != http.StatusOK {
 		t.Fatalf("GET /matrices/mtx_http status=%d", rGet.StatusCode)
 	}
 
 	// GET /matrices/mtx_http/audit (computes on-demand default audit)
-	rAudit := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{Method: http.MethodGet, Path: "/matrices/mtx_http/audit"})
+	rAudit := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{Method: http.MethodGet, Path: "/matrices/mtx_http/audit", Principal: member})
 	if rAudit.StatusCode != http.StatusOK {
 		t.Fatalf("GET /matrices/mtx_http/audit status=%d body=%s", rAudit.StatusCode, string(rAudit.Body))
 	}
@@ -578,9 +604,10 @@ func TestHTTPInvoke_QueryAuditAndExport(t *testing.T) {
 		},
 	})
 	rPostAudit := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Method: http.MethodPost,
-		Path:   "/matrices/mtx_http/audit",
-		Body:   customBody,
+		Method:    http.MethodPost,
+		Path:      "/matrices/mtx_http/audit",
+		Body:      customBody,
+		Principal: member,
 	})
 	if rPostAudit.StatusCode != http.StatusOK {
 		t.Fatalf("POST audit status=%d body=%s", rPostAudit.StatusCode, string(rPostAudit.Body))
@@ -588,9 +615,10 @@ func TestHTTPInvoke_QueryAuditAndExport(t *testing.T) {
 
 	// GET /matrices/mtx_http/export?format=csv
 	rExport := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Method: http.MethodGet,
-		Path:   "/matrices/mtx_http/export",
-		Query:  "format=csv&include_provenance=true",
+		Method:    http.MethodGet,
+		Path:      "/matrices/mtx_http/export",
+		Query:     "format=csv&include_provenance=true",
+		Principal: member,
 	})
 	if rExport.StatusCode != http.StatusOK {
 		t.Fatalf("GET export status=%d body=%s", rExport.StatusCode, string(rExport.Body))
@@ -604,11 +632,11 @@ func TestHTTPInvoke_QueryAuditAndExport(t *testing.T) {
 	}
 
 	// Error cases: 404 unknown ID, 400 path traversal, 404 unknown route.
-	r404 := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{Method: http.MethodGet, Path: "/matrices/does-not-exist"})
+	r404 := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{Method: http.MethodGet, Path: "/matrices/does-not-exist", Principal: member})
 	if r404.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 for missing matrix, got %d", r404.StatusCode)
 	}
-	r400 := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{Method: http.MethodGet, Path: "/matrices/..bad"})
+	r400 := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{Method: http.MethodGet, Path: "/matrices/..bad", Principal: member})
 	if r400.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid matrix id, got %d", r400.StatusCode)
 	}
@@ -625,8 +653,11 @@ func TestConcurrentAccess_WorkerPool_AndGuardrails_Race(t *testing.T) {
 	}
 	defer plug.Close()
 
+	member := testMatrixMemberPrincipal("usr_race", "org_demo", "sp_procurement")
+	ctx := testMatrixCtx(member)
+
 	// Guardrails: invalid regex & max_documents exceeded.
-	if _, err := plug.CreateAndExtract(context.Background(), CreateAndExtractInput{
+	if _, err := plug.CreateAndExtract(ctx, CreateAndExtractInput{
 		Columns:   []ColumnSpec{{Key: "bad", Type: "regex", Pattern: "[invalid"}},
 		Documents: []DocumentInput{{DocID: "d1", Content: "abc"}},
 	}); err == nil {
@@ -634,7 +665,6 @@ func TestConcurrentAccess_WorkerPool_AndGuardrails_Race(t *testing.T) {
 	}
 
 	// Concurrent creation, reads, cell updates, audits, and exports under -race.
-	ctx := context.Background()
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
@@ -668,17 +698,17 @@ func TestConcurrentAccess_WorkerPool_AndGuardrails_Race(t *testing.T) {
 			}
 
 			// Concurrent reads/audits/updates/exports may hit evicted tasks once > MaxTasks, which is safe.
-			_, _ = plug.GetMatrix(id)
-			_, _ = plug.CompareAndAuditMatrix(CompareAndAuditInput{MatrixID: id})
-			_, _ = plug.UpdateMatrixCell(UpdateCellInput{
+			_, _ = plug.GetMatrix(ctx, id)
+			_, _ = plug.CompareAndAuditMatrix(ctx, CompareAndAuditInput{MatrixID: id})
+			_, _ = plug.UpdateMatrixCell(ctx, UpdateCellInput{
 				MatrixID:  id,
 				DocID:     "doc-0",
 				ColumnKey: "party_b",
 				Value:     "已复核供应商",
 			})
-			_, _ = plug.ExportMatrixTask(ExportInput{MatrixID: id, Format: "csv"})
-			_, _ = plug.ExportMatrixTask(ExportInput{MatrixID: id, Format: "markdown"})
-			_ = invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{Method: http.MethodGet, Path: "/matrices"})
+			_, _ = plug.ExportMatrixTask(ctx, ExportInput{MatrixID: id, Format: "csv"})
+			_, _ = plug.ExportMatrixTask(ctx, ExportInput{MatrixID: id, Format: "markdown"})
+			_ = invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{Method: http.MethodGet, Path: "/matrices", Principal: member})
 		}(i)
 	}
 	wg.Wait()
@@ -696,8 +726,11 @@ func TestEdgeCases_MultiCurrency_RuleOperators_AndCancellation(t *testing.T) {
 	}
 	defer plug.Close()
 
+	member := testMatrixMemberPrincipal("usr_edge", "org_demo", "sp_procurement")
+	memberCtx := testMatrixCtx(member)
+
 	// 1. Canceled context respected by worker pool.
-	canceledCtx, cancel := context.WithCancel(context.Background())
+	canceledCtx, cancel := context.WithCancel(memberCtx)
 	cancel()
 	if _, err := plug.CreateAndExtract(canceledCtx, CreateAndExtractInput{
 		Columns:   []ColumnSpec{{Key: "amt", Type: "amount"}},
@@ -707,7 +740,7 @@ func TestEdgeCases_MultiCurrency_RuleOperators_AndCancellation(t *testing.T) {
 	}
 
 	// 2. Multi-currency customs forms & invoices + 3-doc outlier detection + all rule operators.
-	task, err := plug.CreateAndExtract(context.Background(), CreateAndExtractInput{
+	task, err := plug.CreateAndExtract(memberCtx, CreateAndExtractInput{
 		MatrixID: "mtx_customs",
 		Name:     "报关单与发票核对",
 		Columns: []ColumnSpec{
@@ -729,7 +762,7 @@ func TestEdgeCases_MultiCurrency_RuleOperators_AndCancellation(t *testing.T) {
 	assertCellNumber(t, task.Rows[2], "amount", 29500, "HKD", 1)
 
 	includeDefaults := false
-	report, err := plug.CompareAndAuditMatrix(CompareAndAuditInput{
+	report, err := plug.CompareAndAuditMatrix(memberCtx, CompareAndAuditInput{
 		MatrixID:            "mtx_customs",
 		IncludeDefaultRules: &includeDefaults,
 		Rules: []RedLineRule{
@@ -752,7 +785,7 @@ func TestEdgeCases_MultiCurrency_RuleOperators_AndCancellation(t *testing.T) {
 
 	// 3. Export with md alias and include_provenance=false, include_audit=false.
 	f := false
-	mdRes, err := plug.ExportMatrixTask(ExportInput{
+	mdRes, err := plug.ExportMatrixTask(memberCtx, ExportInput{
 		MatrixID:          "mtx_customs",
 		Format:            "md",
 		IncludeProvenance: &f,
@@ -768,9 +801,15 @@ func TestEdgeCases_MultiCurrency_RuleOperators_AndCancellation(t *testing.T) {
 
 func invokeWireTool(t *testing.T, plug *Plugin, ctx context.Context, toolName string, args json.RawMessage) extsdk.ToolResult {
 	t.Helper()
+	return invokeWireToolAs(t, plug, ctx, testMatrixMemberPrincipal("usr_tool", "org_demo", "sp_procurement"), toolName, args)
+}
+
+func invokeWireToolAs(t *testing.T, plug *Plugin, ctx context.Context, principal extsdk.Principal, toolName string, args json.RawMessage) extsdk.ToolResult {
+	t.Helper()
 	invBytes, err := json.Marshal(extsdk.ToolInvocation{
 		ToolName:  toolName,
 		Arguments: args,
+		Principal: principal,
 	})
 	if err != nil {
 		t.Fatalf("marshal invocation: %v", err)

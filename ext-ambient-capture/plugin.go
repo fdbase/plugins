@@ -12,6 +12,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 const (
@@ -375,9 +376,31 @@ func (p *Plugin) Dispatch(ctx context.Context, method string, params json.RawMes
 	return p.client.Dispatch(ctx, method, params)
 }
 
+func authorizeCaptureRead(p extsdk.Principal) (appstorekit.TenantScope, error) {
+	if err := appstorekit.RequireReadAccess(p); err != nil {
+		return appstorekit.TenantScope{}, err
+	}
+	return appstorekit.RequireTenant(p)
+}
+
+func authorizeCaptureWrite(p extsdk.Principal) (appstorekit.TenantScope, error) {
+	if err := appstorekit.RequireWriteAccess(p); err != nil {
+		return appstorekit.TenantScope{}, err
+	}
+	return appstorekit.RequireTenant(p)
+}
+
 func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
+	principal := inv.Principal
+	if extsdk.IsPublicChannelVisibility(inv.ConversationVisibility) && !principal.IsPublicChannelPrincipal() {
+		principal = extsdk.DerivePublicChannelPrincipal(principal, inv.SpaceSlug, nil)
+	}
 	switch inv.ToolName {
 	case ToolCaptureIngest:
+		scope, err := authorizeCaptureWrite(principal)
+		if err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
 		var in IngestInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
@@ -388,7 +411,10 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 				IsError: true,
 			}, nil
 		}
-		out, err := p.store.Ingest(in)
+		if strings.TrimSpace(in.Owner) == "" && strings.TrimSpace(principal.UserID) != "" {
+			in.Owner = principal.UserID
+		}
+		out, err := p.store.Ingest(scope, in)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
@@ -398,24 +424,38 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		return &extsdk.ToolResult{Content: summary, Data: data}, nil
 
 	case ToolCaptureListDrafts:
+		scope, err := authorizeCaptureRead(principal)
+		if err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
 		var in ListDraftsInput
 		if len(inv.Arguments) > 0 {
 			if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 				return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 			}
 		}
-		out := p.store.List(in)
+		out, err := p.store.List(scope, in)
+		if err != nil {
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
+		}
 		data, _ := json.Marshal(out)
 		summary := fmt.Sprintf("共匹配 %d 条草稿（待确认 %d / 已确认 %d / 已驳回 %d）。",
 			out.Total, out.Pending, out.Confirmed, out.Rejected)
 		return &extsdk.ToolResult{Content: summary, Data: data}, nil
 
 	case ToolCaptureConfirmDraft:
+		scope, err := authorizeCaptureWrite(principal)
+		if err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
 		var in ConfirmDraftInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
-		out, err := p.store.Confirm(in)
+		if strings.TrimSpace(in.ConfirmedBy) == "" && strings.TrimSpace(principal.UserID) != "" {
+			in.ConfirmedBy = principal.UserID
+		}
+		out, err := p.store.Confirm(scope, in)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
@@ -425,11 +465,18 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		return &extsdk.ToolResult{Content: summary, Data: data}, nil
 
 	case ToolCaptureRejectDraft:
+		scope, err := authorizeCaptureWrite(principal)
+		if err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
 		var in RejectDraftInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
-		out, err := p.store.Reject(in)
+		if strings.TrimSpace(in.RejectedBy) == "" && strings.TrimSpace(principal.UserID) != "" {
+			in.RejectedBy = principal.UserID
+		}
+		out, err := p.store.Reject(scope, in)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
@@ -438,11 +485,15 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		return &extsdk.ToolResult{Content: summary, Data: data}, nil
 
 	case ToolCaptureRenderQuote:
+		scope, err := authorizeCaptureRead(principal)
+		if err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
 		var in RenderQuoteInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
-		out, err := p.store.RenderQuote(in)
+		out, err := p.store.RenderQuote(scope, in)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
@@ -451,13 +502,17 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		return &extsdk.ToolResult{Content: summary, Data: data}, nil
 
 	case ToolCaptureWeeklyReport:
+		scope, err := authorizeCaptureRead(principal)
+		if err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
 		var in WeeklyReportInput
 		if len(inv.Arguments) > 0 {
 			if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 				return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 			}
 		}
-		out, err := p.store.WeeklyReport(in)
+		out, err := p.store.WeeklyReport(scope, in)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
@@ -476,6 +531,12 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 func httpErrorResponse(err error, secrets ...string) wireclient.HTTPInvokeResult {
 	status := http.StatusBadRequest
 	switch {
+	case errors.Is(err, appstorekit.ErrUnauthenticated):
+		status = http.StatusUnauthorized
+	case errors.Is(err, appstorekit.ErrForbidden),
+		errors.Is(err, appstorekit.ErrPublicChannelWriteDenied),
+		errors.Is(err, appstorekit.ErrMissingTenantScope):
+		status = http.StatusForbidden
 	case errors.Is(err, ErrDraftNotFound):
 		status = http.StatusNotFound
 	case errors.Is(err, ErrInvalidTransition):

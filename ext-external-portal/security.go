@@ -63,10 +63,17 @@ func NewPortalTokenSigner(secret string, now func() time.Time) (*PortalTokenSign
 	}, nil
 }
 
-// Sign encodes claims as base64url(json).base64url(hmac-sha256) with explicit expiry.
+// Sign encodes claims as base64url(json).base64url(hmac-sha256) with explicit expiry and tenant binding.
 func (s *PortalTokenSigner) Sign(claims PortalTokenClaims, ttl time.Duration) (string, PortalTokenClaims, error) {
-	if strings.TrimSpace(claims.PortalID) == "" || strings.TrimSpace(claims.TokenID) == "" {
+	claims.PortalID = strings.TrimSpace(claims.PortalID)
+	claims.TokenID = strings.TrimSpace(claims.TokenID)
+	claims.OrgID = strings.TrimSpace(claims.OrgID)
+	claims.SpaceID = strings.TrimSpace(claims.SpaceID)
+	if claims.PortalID == "" || claims.TokenID == "" {
 		return "", PortalTokenClaims{}, fmt.Errorf("%w: portal_id and token_id are required", ErrInvalidInput)
+	}
+	if claims.OrgID == "" || claims.SpaceID == "" {
+		return "", PortalTokenClaims{}, fmt.Errorf("%w: org_id and space_id are required in portal token claims", ErrInvalidInput)
 	}
 	if ttl <= 0 {
 		ttl = time.Duration(defaultTTLHours) * time.Hour
@@ -119,7 +126,8 @@ func (s *PortalTokenSigner) Verify(tokenStr string) (PortalTokenClaims, error) {
 	if err := json.Unmarshal(rawPayload, &claims); err != nil {
 		return PortalTokenClaims{}, ErrTokenMalformed
 	}
-	if strings.TrimSpace(claims.PortalID) == "" || strings.TrimSpace(claims.TokenID) == "" {
+	if strings.TrimSpace(claims.PortalID) == "" || strings.TrimSpace(claims.TokenID) == "" ||
+		strings.TrimSpace(claims.OrgID) == "" || strings.TrimSpace(claims.SpaceID) == "" {
 		return PortalTokenClaims{}, ErrTokenMalformed
 	}
 	if claims.ExpiresAt <= s.now().UTC().Unix() {

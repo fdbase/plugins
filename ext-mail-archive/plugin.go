@@ -36,6 +36,7 @@ import (
 	"github.com/fdbase/plugins/ext-mail-archive/security"
 	"github.com/fdbase/plugins/ext-mail-archive/storage"
 	"github.com/fdbase/plugins/ext-mail-archive/ui"
+	"github.com/fdbase/plugins/internal/appstorekit"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -321,7 +322,7 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 	store := cfg.Store
 	if strings.TrimSpace(cfg.DatabaseURL) != "" {
 		initCtx, cancel := context.WithTimeout(context.Background(), pgOpTimeout)
-		pool, pErr := pgxpool.New(initCtx, cfg.DatabaseURL)
+		pool, pErr := appstorekit.OpenPool(initCtx, cfg.DatabaseURL, migrations.SchemaName)
 		if pErr != nil {
 			cancel()
 			return nil, fmt.Errorf("connect %s pg17 pool: %w", migrations.SchemaName, pErr)

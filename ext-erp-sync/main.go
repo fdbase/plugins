@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/fdbase/plugins/internal/appstorekit"
 	"github.com/fdbase/plugins/internal/wireenv"
 )
 
@@ -19,13 +20,19 @@ var Version = DefaultPluginVersion
 
 func main() {
 	wireFlags := wireenv.RegisterFlags(flag.CommandLine, wireenv.TransportUnixSocket)
+	dbFlags := appstorekit.RegisterDBFlags(flag.CommandLine, AppERPSyncSchemaName)
 	var (
 		token     = flag.String("token", os.Getenv("FDBASE_PLUGIN_TOKEN"), "X-FDBase-Plugin-Token bearer secret")
-		dbURL     = flag.String("database-url", firstNonEmpty(os.Getenv("FDBASE_PLUGIN_DATABASE_URL"), os.Getenv("FDBASE_APP_DSN")), "isolated PostgreSQL 17 app_erp_sync database URL (memory mode when empty)")
 		heartbeat = flag.Duration("heartbeat", 15*time.Second, "plugin.health heartbeat interval")
 	)
 	flag.Parse()
 	wireCfg := wireFlags.Resolve()
+
+	dbCfg, err := dbFlags.Resolve()
+	if err != nil {
+		slog.Error("ext-erp-sync startup refused (fail-closed database check)", "error", err)
+		os.Exit(1)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -52,12 +59,13 @@ func main() {
 		SocketPath:        wireCfg.SocketPath,
 		Endpoint:          wireCfg.Endpoint,
 		Token:             *token,
-		DatabaseURL:       *dbURL,
+		DatabaseURL:       dbCfg.DatabaseURL,
+		DevEphemeral:      dbCfg.DevEphemeral,
 		HeartbeatInterval: *heartbeat,
 		DefaultCreds:      defaultCreds,
 	})
 	if err != nil {
-		slog.Error("init ext-erp-sync plugin failed", "error", ScrubSecrets(err.Error(), *dbURL, *token))
+		slog.Error("init ext-erp-sync plugin failed", "error", ScrubSecrets(err.Error(), dbCfg.DatabaseURL, *token))
 		os.Exit(1)
 	}
 	defer plugin.Close()
@@ -67,19 +75,11 @@ func main() {
 		"transport", wireCfg.Transport,
 		"schema", AppERPSyncSchemaName,
 		"storage_mode", plugin.StorageMode(),
+		"max_conns", dbCfg.MaxConns,
 	)
 
 	if err := plugin.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-		slog.Error("ext-erp-sync exited with error", "error", ScrubSecrets(err.Error(), *dbURL, *token))
+		slog.Error("ext-erp-sync exited with error", "error", ScrubSecrets(err.Error(), dbCfg.DatabaseURL, *token))
 		os.Exit(1)
 	}
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if trimmed := strings.TrimSpace(v); trimmed != "" {
-			return trimmed
-		}
-	}
-	return ""
 }

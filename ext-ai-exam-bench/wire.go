@@ -12,6 +12,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 const (
@@ -151,7 +152,7 @@ func transparentBytesResponse(status int, contentType string, data []byte, extra
 
 // --- HTTP Invoke Router (`/apps/ext-ai-exam-bench/*` + `/api/v1/ext/routes/ext-ai-exam-bench/*`) ---
 
-func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
+func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 	rawPath := strings.TrimSpace(req.Path)
 	if rawPath == "" {
@@ -193,8 +194,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 	}
 	q, _ := url.ParseQuery(req.Query)
 
-	switch {
-	case cleanPath == "/healthz" && method == http.MethodGet:
+	if cleanPath == "/healthz" && method == http.MethodGet {
 		suites, runs, passed, blocked, hold := p.store.Stats()
 		return wireclient.JSONResponse(http.StatusOK, map[string]any{
 			"healthy":      true,
@@ -209,9 +209,44 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			"blocked":      blocked,
 			"hold":         hold,
 		}), nil
+	}
 
+	if cleanPath == "/mobile/summary" && method == http.MethodGet {
+		return p.handleMobileSummary(ctx, req.Principal), nil
+	}
+
+	requireReadCtx := func() (context.Context, *wireclient.HTTPInvokeResult) {
+		if err := appstorekit.RequireReadAccess(req.Principal); err != nil {
+			res := examAuthErrorResponse(err)
+			return nil, &res
+		}
+		tctx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
+			res := examAuthErrorResponse(err)
+			return nil, &res
+		}
+		return tctx, nil
+	}
+	requireWriteCtx := func() (context.Context, *wireclient.HTTPInvokeResult) {
+		if err := appstorekit.RequireWriteAccess(req.Principal); err != nil {
+			res := examAuthErrorResponse(err)
+			return nil, &res
+		}
+		tctx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
+			res := examAuthErrorResponse(err)
+			return nil, &res
+		}
+		return tctx, nil
+	}
+
+	switch {
 	case cleanPath == "/suites" && method == http.MethodGet:
-		suites, err := p.store.ListSuites()
+		tctx, errRes := requireReadCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
+		suites, err := p.store.ListSuites(tctx)
 		if err != nil {
 			return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
 		}
@@ -221,6 +256,10 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		}), nil
 
 	case cleanPath == "/suites" && method == http.MethodPost:
+		tctx, errRes := requireWriteCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
 		var in UpsertSuiteInput
 		if err := json.Unmarshal(req.Body, &in); err != nil {
 			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid suite payload"}), nil
@@ -228,27 +267,35 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if strings.TrimSpace(in.CreatedBy) == "" && strings.TrimSpace(req.Principal.UserID) != "" {
 			in.CreatedBy = req.Principal.UserID
 		}
-		suite, err := p.store.UpsertSuite(in)
+		suite, err := p.store.UpsertSuite(tctx, in)
 		if err != nil {
 			return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
 		}
 		return wireclient.JSONResponse(http.StatusCreated, suite), nil
 
 	case strings.HasPrefix(cleanPath, "/suites/") && method == http.MethodGet:
+		tctx, errRes := requireReadCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
 		suiteID := strings.TrimSpace(strings.TrimPrefix(cleanPath, "/suites/"))
 		if suiteID == "" || strings.Contains(suiteID, "/") || strings.Contains(suiteID, "..") {
 			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid suite_id"}), nil
 		}
-		suite, err := p.store.GetSuite(suiteID)
+		suite, err := p.store.GetSuite(tctx, suiteID)
 		if err != nil {
 			return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
 		}
 		return wireclient.JSONResponse(http.StatusOK, suite), nil
 
 	case cleanPath == "/runs" && method == http.MethodGet:
+		tctx, errRes := requireReadCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
 		limit, _ := strconv.Atoi(q.Get("limit"))
 		offset, _ := strconv.Atoi(q.Get("offset"))
-		out, err := p.store.ListRuns(ListRunsInput{
+		out, err := p.store.ListRuns(tctx, ListRunsInput{
 			SuiteID:       q.Get("suite_id"),
 			Verdict:       q.Get("verdict"),
 			CandidateName: q.Get("candidate_name"),
@@ -261,6 +308,10 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		return wireclient.JSONResponse(http.StatusOK, out), nil
 
 	case cleanPath == "/runs" && method == http.MethodPost:
+		tctx, errRes := requireWriteCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
 		var in RunExamInput
 		if err := json.Unmarshal(req.Body, &in); err != nil {
 			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid run_exam payload"}), nil
@@ -268,7 +319,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if strings.TrimSpace(in.Operator) == "" && strings.TrimSpace(req.Principal.UserID) != "" {
 			in.Operator = req.Principal.UserID
 		}
-		out, err := p.store.RunExam(in)
+		out, err := p.store.RunExam(tctx, in)
 		if err != nil {
 			return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
 		}
@@ -279,6 +330,10 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		return wireclient.JSONResponse(status, out), nil
 
 	case cleanPath == "/compare" && (method == http.MethodGet || method == http.MethodPost):
+		tctx, errRes := requireReadCtx()
+		if errRes != nil {
+			return *errRes, nil
+		}
 		var in CompareRunsInput
 		if method == http.MethodPost && len(req.Body) > 0 {
 			if err := json.Unmarshal(req.Body, &in); err != nil {
@@ -291,7 +346,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if in.CandidateRunID == "" {
 			in.CandidateRunID = q.Get("candidate_run_id")
 		}
-		cmp, err := p.store.CompareRuns(in)
+		cmp, err := p.store.CompareRuns(tctx, in)
 		if err != nil {
 			return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
 		}
@@ -306,7 +361,11 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		}
 
 		if len(parts) == 1 && method == http.MethodGet {
-			run, err := p.store.GetRun(runID)
+			tctx, errRes := requireReadCtx()
+			if errRes != nil {
+				return *errRes, nil
+			}
+			run, err := p.store.GetRun(tctx, runID)
 			if err != nil {
 				return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
 			}
@@ -314,11 +373,15 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		}
 
 		if len(parts) == 2 && parts[1] == "report" && method == http.MethodGet {
-			run, err := p.store.GetRun(runID)
+			tctx, errRes := requireReadCtx()
+			if errRes != nil {
+				return *errRes, nil
+			}
+			run, err := p.store.GetRun(tctx, runID)
 			if err != nil {
 				return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
 			}
-			certs, _ := p.store.ListCertifications(run.ID)
+			certs, _ := p.store.ListCertifications(tctx, run.ID)
 			return wireclient.JSONResponse(http.StatusOK, GetReportOutput{
 				Run:            run,
 				ReportMarkdown: run.ReportMarkdown,
@@ -327,6 +390,10 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		}
 
 		if len(parts) == 2 && parts[1] == "certify" && method == http.MethodPost {
+			tctx, errRes := requireWriteCtx()
+			if errRes != nil {
+				return *errRes, nil
+			}
 			var in CertifyGateInput
 			if len(req.Body) > 0 {
 				if err := json.Unmarshal(req.Body, &in); err != nil {
@@ -337,7 +404,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			if strings.TrimSpace(in.CertifiedBy) == "" && strings.TrimSpace(req.Principal.UserID) != "" {
 				in.CertifiedBy = req.Principal.UserID
 			}
-			rec, err := p.store.CertifyGate(in)
+			rec, err := p.store.CertifyGate(tctx, in)
 			if err != nil {
 				return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
 			}

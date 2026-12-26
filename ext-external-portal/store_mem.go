@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 type persistedState struct {
@@ -17,8 +20,9 @@ type persistedState struct {
 	Records map[string]*PortalRecord `json:"records"`
 }
 
-// PortalStore manages reconciliation portals with RWMutex concurrency safety
-// and optional atomic JSON file persistence (fallback when PG17 DSN is empty).
+// PortalStore manages reconciliation portals with RWMutex concurrency safety,
+// strict (org_id, space_id) tenant partitioning, and optional atomic JSON file persistence
+// (explicit --dev-ephemeral fallback when PG17 DSN is empty).
 type PortalStore struct {
 	mu               sync.RWMutex
 	records          map[string]*PortalRecord
@@ -28,6 +32,8 @@ type PortalStore struct {
 	defaultTTLHours  int
 	now              func() time.Time
 }
+
+var _ PortalStorage = (*PortalStore)(nil)
 
 // NewPortalStore creates a concurrency-safe store and reloads existing persisted records if DataDir is set.
 func NewPortalStore(cfg PortalStoreConfig) (*PortalStore, error) {
@@ -66,7 +72,7 @@ func NewPortalStore(cfg PortalStoreConfig) (*PortalStore, error) {
 	return s, nil
 }
 
-func (s *PortalStore) StorageMode() string { return "memory" }
+func (s *PortalStore) StorageMode() string { return appstorekit.StorageModeMemory }
 
 func (s *PortalStore) Close() {}
 
@@ -111,11 +117,19 @@ func (s *PortalStore) persistLocked() error {
 	return writeFileAtomic(s.stateFilePath(), raw)
 }
 
+func matchesTenantScope(rec *PortalRecord, scope appstorekit.TenantScope) bool {
+	return rec != nil && rec.OrgID == scope.OrgID && rec.SpaceID == scope.SpaceID
+}
+
 // CreatePortal sanitizes confidential fields, computes canonical SHA-256 snapshot,
-// signs an expiring HMAC-SHA256 token, and stores the portal record.
-func (s *PortalStore) CreatePortal(in CreatePortalParams) (*PortalRecord, string, error) {
+// signs an expiring tenant-bound HMAC-SHA256 token, and stores the portal record.
+func (s *PortalStore) CreatePortal(_ context.Context, scope appstorekit.TenantScope, in CreatePortalParams) (*PortalRecord, string, error) {
+	scope = scope.Normalized()
+	if err := scope.Validate(); err != nil {
+		return nil, "", err
+	}
 	now := s.now().UTC()
-	rec, tokenStr, err := preparePortalCreate(s.signer, s.extraStripFields, s.defaultTTLHours, now, in)
+	rec, tokenStr, err := preparePortalCreate(s.signer, s.extraStripFields, s.defaultTTLHours, now, scope, in)
 	if err != nil {
 		return nil, "", err
 	}
@@ -134,7 +148,11 @@ func (s *PortalStore) CreatePortal(in CreatePortalParams) (*PortalRecord, string
 }
 
 // RevokePortal immediately revokes external access while keeping historical disputes and signoff proof intact.
-func (s *PortalStore) RevokePortal(portalID, revokedBy, reason string) (*PortalRecord, error) {
+func (s *PortalStore) RevokePortal(_ context.Context, scope appstorekit.TenantScope, portalID, revokedBy, reason string) (*PortalRecord, error) {
+	scope = scope.Normalized()
+	if err := scope.Validate(); err != nil {
+		return nil, err
+	}
 	portalID = strings.TrimSpace(portalID)
 	if !isValidPortalID(portalID) {
 		return nil, fmt.Errorf("%w: invalid portal_id", ErrInvalidInput)
@@ -143,7 +161,7 @@ func (s *PortalStore) RevokePortal(portalID, revokedBy, reason string) (*PortalR
 	defer s.mu.Unlock()
 
 	rec, ok := s.records[portalID]
-	if !ok {
+	if !ok || !matchesTenantScope(rec, scope) {
 		return nil, ErrPortalNotFound
 	}
 	now := s.now().UTC()
@@ -168,7 +186,11 @@ func (s *PortalStore) RevokePortal(portalID, revokedBy, reason string) (*PortalR
 }
 
 // GetInternalStatus returns the complete internal portal record including internal whispers and stripped field audit paths.
-func (s *PortalStore) GetInternalStatus(portalID string) (*PortalRecord, error) {
+func (s *PortalStore) GetInternalStatus(_ context.Context, scope appstorekit.TenantScope, portalID string) (*PortalRecord, error) {
+	scope = scope.Normalized()
+	if err := scope.Validate(); err != nil {
+		return nil, err
+	}
 	portalID = strings.TrimSpace(portalID)
 	if !isValidPortalID(portalID) {
 		return nil, fmt.Errorf("%w: invalid portal_id", ErrInvalidInput)
@@ -177,20 +199,27 @@ func (s *PortalStore) GetInternalStatus(portalID string) (*PortalRecord, error) 
 	defer s.mu.RUnlock()
 
 	rec, ok := s.records[portalID]
-	if !ok {
+	if !ok || !matchesTenantScope(rec, scope) {
 		return nil, ErrPortalNotFound
 	}
 	return cloneRecord(rec, s.now().UTC()), nil
 }
 
-// ListPortals returns internal portal records matching optional status, partner role, and search query filters.
-func (s *PortalStore) ListPortals(statusFilter, roleFilter, query string) ([]PortalRecord, error) {
+// ListPortals returns internal portal records scoped strictly to (org_id, space_id).
+func (s *PortalStore) ListPortals(_ context.Context, scope appstorekit.TenantScope, statusFilter, roleFilter, query string) ([]PortalRecord, error) {
+	scope = scope.Normalized()
+	if err := scope.Validate(); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	now := s.now().UTC()
 	out := make([]PortalRecord, 0, len(s.records))
 	for _, rec := range s.records {
+		if !matchesTenantScope(rec, scope) {
+			continue
+		}
 		cp := *cloneRecord(rec, now)
 		if matchesPortalFilter(cp, statusFilter, roleFilter, query) {
 			out = append(out, cp)
@@ -206,7 +235,11 @@ func (s *PortalStore) ListPortals(statusFilter, roleFilter, query string) ([]Por
 }
 
 // AddInternalWhisper appends an internal-only note physically isolated from external partners.
-func (s *PortalStore) AddInternalWhisper(portalID, author, message string) (*InternalWhisper, error) {
+func (s *PortalStore) AddInternalWhisper(_ context.Context, scope appstorekit.TenantScope, portalID, author, message string) (*InternalWhisper, error) {
+	scope = scope.Normalized()
+	if err := scope.Validate(); err != nil {
+		return nil, err
+	}
 	portalID = strings.TrimSpace(portalID)
 	author = strings.TrimSpace(author)
 	message = strings.TrimSpace(message)
@@ -228,7 +261,7 @@ func (s *PortalStore) AddInternalWhisper(portalID, author, message string) (*Int
 	defer s.mu.Unlock()
 
 	rec, ok := s.records[portalID]
-	if !ok {
+	if !ok || !matchesTenantScope(rec, scope) {
 		return nil, ErrPortalNotFound
 	}
 	w := InternalWhisper{
@@ -247,8 +280,12 @@ func (s *PortalStore) AddInternalWhisper(portalID, author, message string) (*Int
 	return &wCopy, nil
 }
 
-// ListDisputes returns line-item disputes for a specific portal or across all portals.
-func (s *PortalStore) ListDisputes(portalID, statusFilter string) ([]DisputeListItem, error) {
+// ListDisputes returns line-item disputes scoped strictly to (org_id, space_id).
+func (s *PortalStore) ListDisputes(_ context.Context, scope appstorekit.TenantScope, portalID, statusFilter string) ([]DisputeListItem, error) {
+	scope = scope.Normalized()
+	if err := scope.Validate(); err != nil {
+		return nil, err
+	}
 	portalID = strings.TrimSpace(portalID)
 	statusFilter = strings.ToLower(strings.TrimSpace(statusFilter))
 	if statusFilter != "" && statusFilter != "all" && statusFilter != "open" && statusFilter != "resolved" {
@@ -262,14 +299,16 @@ func (s *PortalStore) ListDisputes(portalID, statusFilter string) ([]DisputeList
 	var targets []*PortalRecord
 	if portalID != "" {
 		rec, ok := s.records[portalID]
-		if !ok {
+		if !ok || !matchesTenantScope(rec, scope) {
 			return nil, ErrPortalNotFound
 		}
 		targets = []*PortalRecord{rec}
 	} else {
 		targets = make([]*PortalRecord, 0, len(s.records))
 		for _, rec := range s.records {
-			targets = append(targets, rec)
+			if matchesTenantScope(rec, scope) {
+				targets = append(targets, rec)
+			}
 		}
 	}
 
@@ -302,7 +341,11 @@ func (s *PortalStore) ListDisputes(portalID, statusFilter string) ([]DisputeList
 }
 
 // ResolveDispute marks a line-item dispute resolved with an optional resolution note.
-func (s *PortalStore) ResolveDispute(portalID, disputeID, resolvedBy, note string) (*LineDispute, error) {
+func (s *PortalStore) ResolveDispute(_ context.Context, scope appstorekit.TenantScope, portalID, disputeID, resolvedBy, note string) (*LineDispute, error) {
+	scope = scope.Normalized()
+	if err := scope.Validate(); err != nil {
+		return nil, err
+	}
 	portalID = strings.TrimSpace(portalID)
 	disputeID = strings.TrimSpace(disputeID)
 	if !isValidPortalID(portalID) {
@@ -316,7 +359,7 @@ func (s *PortalStore) ResolveDispute(portalID, disputeID, resolvedBy, note strin
 	defer s.mu.Unlock()
 
 	rec, ok := s.records[portalID]
-	if !ok {
+	if !ok || !matchesTenantScope(rec, scope) {
 		return nil, ErrPortalNotFound
 	}
 	idx := -1
@@ -366,7 +409,11 @@ func (s *PortalStore) ResolveDispute(portalID, disputeID, resolvedBy, note strin
 
 // ExportProof builds and cryptographically verifies an exportable signoff proof bundle.
 // Internal whispers are strictly omitted from the exported proof.
-func (s *PortalStore) ExportProof(portalID string, allowUnsigned bool) (*SignoffProofBundle, error) {
+func (s *PortalStore) ExportProof(_ context.Context, scope appstorekit.TenantScope, portalID string, allowUnsigned bool) (*SignoffProofBundle, error) {
+	scope = scope.Normalized()
+	if err := scope.Validate(); err != nil {
+		return nil, err
+	}
 	portalID = strings.TrimSpace(portalID)
 	if !isValidPortalID(portalID) {
 		return nil, fmt.Errorf("%w: invalid portal_id", ErrInvalidInput)
@@ -376,7 +423,7 @@ func (s *PortalStore) ExportProof(portalID string, allowUnsigned bool) (*Signoff
 	defer s.mu.RUnlock()
 
 	rec, ok := s.records[portalID]
-	if !ok {
+	if !ok || !matchesTenantScope(rec, scope) {
 		return nil, ErrPortalNotFound
 	}
 	if rec.Signoff == nil && !allowUnsigned {
@@ -390,14 +437,21 @@ func (s *PortalStore) VerifyProofBundle(bundle *SignoffProofBundle) (bool, strin
 	return verifyProofBundleWithSigner(s.signer, bundle)
 }
 
-// authenticateGuestLocked verifies HMAC token, record existence, token_id match, revocation, and expiry.
+// authenticateGuestLocked verifies HMAC token, tenant binding, record existence, token_id match, revocation, and expiry.
 func (s *PortalStore) authenticateGuestLocked(tokenStr string) (*PortalRecord, error) {
 	claims, err := s.signer.Verify(tokenStr)
 	if err != nil {
 		return nil, err
 	}
+	tokenScope := appstorekit.TenantScope{
+		OrgID:   claims.OrgID,
+		SpaceID: claims.SpaceID,
+	}.Normalized()
+	if err := tokenScope.Validate(); err != nil {
+		return nil, ErrTokenMalformed
+	}
 	rec, ok := s.records[claims.PortalID]
-	if !ok {
+	if !ok || !matchesTenantScope(rec, tokenScope) {
 		return nil, ErrPortalNotFound
 	}
 	if rec.TokenID != claims.TokenID {
@@ -412,8 +466,8 @@ func (s *PortalStore) authenticateGuestLocked(tokenStr string) (*PortalRecord, e
 	return rec, nil
 }
 
-// GetExternalView authenticates a guest token, records access telemetry, and returns the strictly sanitized view.
-func (s *PortalStore) GetExternalView(tokenStr, sourceIP string) (*ExternalPortalView, error) {
+// GetExternalView authenticates a tenant-bound guest token, records access telemetry, and returns the strictly sanitized view.
+func (s *PortalStore) GetExternalView(_ context.Context, tokenStr, sourceIP string) (*ExternalPortalView, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -435,7 +489,7 @@ func (s *PortalStore) GetExternalView(tokenStr, sourceIP string) (*ExternalPorta
 }
 
 // SubmitDispute allows an external partner to flag a line-item discrepancy before signoff.
-func (s *PortalStore) SubmitDispute(tokenStr string, in ExternalDisputeInput, sourceIP string) (*LineDispute, string, error) {
+func (s *PortalStore) SubmitDispute(_ context.Context, tokenStr string, in ExternalDisputeInput, sourceIP string) (*LineDispute, string, error) {
 	lineID := strings.TrimSpace(in.LineID)
 	author := strings.TrimSpace(in.Author)
 	reason := strings.TrimSpace(in.Reason)
@@ -494,7 +548,7 @@ func (s *PortalStore) SubmitDispute(tokenStr string, in ExternalDisputeInput, so
 }
 
 // AddExternalComment allows an external partner to post a collaboration note or payment/delivery receipt reference.
-func (s *PortalStore) AddExternalComment(tokenStr string, in ExternalCommentInput, sourceIP string) (*ExternalComment, error) {
+func (s *PortalStore) AddExternalComment(_ context.Context, tokenStr string, in ExternalCommentInput, sourceIP string) (*ExternalComment, error) {
 	author := strings.TrimSpace(in.Author)
 	message := strings.TrimSpace(in.Message)
 	receiptRef := strings.TrimSpace(in.ReceiptRef)
@@ -555,7 +609,7 @@ func (s *PortalStore) AddExternalComment(tokenStr string, in ExternalCommentInpu
 }
 
 // SignoffPortal captures an immutable electronic signoff certificate and locks the portal against further edits.
-func (s *PortalStore) SignoffPortal(tokenStr string, in ExternalSignoffInput, sourceIP, userAgent string) (*SignoffRecord, error) {
+func (s *PortalStore) SignoffPortal(_ context.Context, tokenStr string, in ExternalSignoffInput, sourceIP, userAgent string) (*SignoffRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

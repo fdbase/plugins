@@ -18,7 +18,15 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
+
+func testERPTenantCtx() context.Context {
+	return appstorekit.WithTenant(context.Background(), appstorekit.TenantScope{
+		OrgID:   "org_erp_demo",
+		SpaceID: "finance",
+	})
+}
 
 func testAdminPrincipal(userID string) extsdk.Principal {
 	return extsdk.Principal{
@@ -144,6 +152,7 @@ func TestKingdeeK3Cloud_MockHTTP_IncrementalSyncAndCentMath(t *testing.T) {
 	defer srv.Close()
 
 	plug, err := NewPlugin(Config{
+		DevEphemeral:    true,
 		SecurityOptions: URLSecurityOptions{AllowTestLoopback: true},
 	})
 	if err != nil {
@@ -190,11 +199,11 @@ func TestKingdeeK3Cloud_MockHTTP_IncrementalSyncAndCentMath(t *testing.T) {
 	if dryOut["dry_run"] != true || dryOut["created_count"] != float64(2) {
 		t.Fatalf("unexpected dry-run report: %+v", dryOut)
 	}
-	recsAfterDry, _ := plug.Store().ListRecords(context.Background(), ListRecordsFilter{ConnectionID: connID})
+	recsAfterDry, _ := plug.Store().ListRecords(testERPTenantCtx(), ListRecordsFilter{ConnectionID: connID})
 	if len(recsAfterDry) != 0 {
 		t.Fatalf("DRY-RUN VIOLATION: expected 0 persisted records after dry_run, got %d", len(recsAfterDry))
 	}
-	curAfterDry, _ := plug.Store().GetCursor(context.Background(), connID, EntityOrders)
+	curAfterDry, _ := plug.Store().GetCursor(testERPTenantCtx(), connID, EntityOrders)
 	if curAfterDry != nil {
 		t.Fatalf("DRY-RUN VIOLATION: cursor mutated during dry_run: %+v", curAfterDry)
 	}
@@ -226,7 +235,7 @@ func TestKingdeeK3Cloud_MockHTTP_IncrementalSyncAndCentMath(t *testing.T) {
 	}
 
 	// Verify negative cent math & updated record
-	recs, _ := plug.Store().ListRecords(context.Background(), ListRecordsFilter{ConnectionID: connID})
+	recs, _ := plug.Store().ListRecords(testERPTenantCtx(), ListRecordsFilter{ConnectionID: connID})
 	if len(recs) != 3 {
 		t.Fatalf("expected 3 total records, got %d", len(recs))
 	}
@@ -295,6 +304,7 @@ func TestYonyouYonSuite_HMACAuthAndSync(t *testing.T) {
 	defer srv.Close()
 
 	plug, err := NewPlugin(Config{
+		DevEphemeral:    true,
 		SecurityOptions: URLSecurityOptions{AllowTestLoopback: true},
 	})
 	if err != nil {
@@ -302,7 +312,7 @@ func TestYonyouYonSuite_HMACAuthAndSync(t *testing.T) {
 	}
 	defer plug.Close()
 
-	conn, err := plug.Engine().UpsertConnection(context.Background(), UpsertConnectionInput{
+	conn, err := plug.Engine().UpsertConnection(testERPTenantCtx(), UpsertConnectionInput{
 		Name:          "用友 YonSuite 财务应收",
 		AdapterKind:   AdapterYonyouYonSuite,
 		EndpointURL:   srv.URL,
@@ -314,12 +324,12 @@ func TestYonyouYonSuite_HMACAuthAndSync(t *testing.T) {
 		t.Fatalf("UpsertConnection: %v", err)
 	}
 
-	testRes, err := plug.Engine().TestConnection(context.Background(), conn.ConnectionID)
+	testRes, err := plug.Engine().TestConnection(testERPTenantCtx(), conn.ConnectionID)
 	if err != nil || !testRes.OK {
 		t.Fatalf("Yonyou TestConnection failed: err=%v res=%+v", err, testRes)
 	}
 
-	rep, err := plug.Engine().RunSync(context.Background(), SyncRunInput{
+	rep, err := plug.Engine().RunSync(testERPTenantCtx(), SyncRunInput{
 		ConnectionID: conn.ConnectionID,
 		EntityType:   EntityReceivables,
 		DryRun:       false,
@@ -332,7 +342,7 @@ func TestYonyouYonSuite_HMACAuthAndSync(t *testing.T) {
 	}
 
 	// Re-running with ResetCursor=true and identical data -> unchanged = 1
-	rep2, err := plug.Engine().RunSync(context.Background(), SyncRunInput{
+	rep2, err := plug.Engine().RunSync(testERPTenantCtx(), SyncRunInput{
 		ConnectionID: conn.ConnectionID,
 		EntityType:   EntityReceivables,
 		DryRun:       false,
@@ -347,13 +357,13 @@ func TestYonyouYonSuite_HMACAuthAndSync(t *testing.T) {
 }
 
 func TestConflictDetectionAndResolution_NeverClobbers(t *testing.T) {
-	plug, err := NewPlugin(Config{})
+	plug, err := NewPlugin(Config{DevEphemeral: true})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
 	}
 	defer plug.Close()
 
-	ctx := context.Background()
+	ctx := testERPTenantCtx()
 	conn, err := plug.Engine().UpsertConnection(ctx, UpsertConnectionInput{
 		Name:          "CSV 增量对账桥",
 		AdapterKind:   AdapterMySQLCSVBridge,
@@ -446,12 +456,12 @@ func TestConflictDetectionAndResolution_NeverClobbers(t *testing.T) {
 }
 
 func TestSecurityRedlines_SSRF_SQLInjection_AndSecretScrubbing(t *testing.T) {
-	plug, err := NewPlugin(Config{})
+	plug, err := NewPlugin(Config{DevEphemeral: true})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
 	}
 	defer plug.Close()
-	ctx := context.Background()
+	ctx := testERPTenantCtx()
 
 	// 1. SSRF & Cloud Metadata Blocker
 	ssrfCases := []struct {
@@ -584,6 +594,7 @@ func TestSecurityRedlines_SSRF_SQLInjection_AndSecretScrubbing(t *testing.T) {
 	defer abortSrv.Close()
 
 	plugLoopback, err := NewPlugin(Config{
+		DevEphemeral:    true,
 		SecurityOptions: URLSecurityOptions{AllowTestLoopback: true},
 	})
 	if err != nil {
@@ -616,13 +627,13 @@ func TestSecurityRedlines_SSRF_SQLInjection_AndSecretScrubbing(t *testing.T) {
 }
 
 func TestConcurrency_RaceSafety(t *testing.T) {
-	plug, err := NewPlugin(Config{})
+	plug, err := NewPlugin(Config{DevEphemeral: true})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
 	}
 	defer plug.Close()
 
-	ctx := context.Background()
+	ctx := testERPTenantCtx()
 	conn, err := plug.Engine().UpsertConnection(ctx, UpsertConnectionInput{
 		Name:          "并发压测通道",
 		AdapterKind:   AdapterStructuredPayload,
@@ -671,7 +682,7 @@ func TestConcurrency_RaceSafety(t *testing.T) {
 }
 
 func TestAllSixWireToolsAndHealthDispatch(t *testing.T) {
-	plug, err := NewPlugin(Config{})
+	plug, err := NewPlugin(Config{DevEphemeral: true})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
 	}

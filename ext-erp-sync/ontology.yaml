@@ -1,0 +1,101 @@
+schemaVersion: fdbase.ontology/v1
+namespace: erp_sync
+description: Enterprise ERP & Database Sync ontology powered by ext-erp-sync (wire_provider) exposing sanitized connections, sync audit runs, and reconciled master/financial records.
+
+objectTypes:
+  - id: erp_connection
+    displayName:
+      en: ERP Connection
+      zh-CN: ERP 与数据源连接
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-erp-sync
+      resourceType: connection
+    primaryKey: connection_id
+    titleProperty: name
+    properties:
+      - { key: connection_id, displayName: { en: Connection ID, zh-CN: 连接 ID }, type: text, required: true, unique: true }
+      - { key: name, displayName: { en: Name, zh-CN: 连接名称 }, type: text, required: true }
+      - { key: adapter_kind, displayName: { en: Adapter Kind, zh-CN: 适配器类型 }, type: single_select, enumValues: ["kingdee_k3cloud", "yonyou_yonsuite", "postgres_readonly", "mysql_csv_bridge", "structured_payload"], required: true }
+      - { key: default_entity, displayName: { en: Default Entity, zh-CN: 默认实体 }, type: single_select, enumValues: ["customers", "products", "inventory", "orders", "receivables", "invoices"], default: "customers" }
+      - { key: enabled, displayName: { en: Enabled, zh-CN: 启用状态 }, type: boolean, default: true }
+      - { key: has_secret, displayName: { en: Has Secret, zh-CN: 已配置加密凭据 }, type: boolean, default: false }
+      - { key: last_test_status, displayName: { en: Last Test Status, zh-CN: 最近连通状态 }, type: text }
+      - { key: database_label, displayName: { en: Database Label, zh-CN: 数据源标签 }, type: text }
+    policies:
+      rowFilter: "principal.role in ['owner', 'admin', 'member', 'viewer']"
+
+  - id: erp_sync_run
+    displayName:
+      en: ERP Sync Run
+      zh-CN: ERP 同步批次记录
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-erp-sync
+      resourceType: sync_run
+    primaryKey: run_id
+    titleProperty: entity_type
+    properties:
+      - { key: run_id, displayName: { en: Run ID, zh-CN: 批次 ID }, type: text, required: true, unique: true }
+      - { key: connection_id, displayName: { en: Connection ID, zh-CN: 所属连接 ID }, type: text, required: true, indexed: true }
+      - { key: adapter_kind, displayName: { en: Adapter Kind, zh-CN: 适配器类型 }, type: text }
+      - { key: entity_type, displayName: { en: Entity Type, zh-CN: 同步实体 }, type: text, required: true, indexed: true }
+      - { key: dry_run, displayName: { en: Dry Run, zh-CN: 试跑模式 }, type: boolean, default: true }
+      - { key: status, displayName: { en: Status, zh-CN: 执行状态 }, type: text, required: true }
+      - { key: created_count, displayName: { en: Created Count, zh-CN: 新增条数 }, type: integer, default: 0 }
+      - { key: updated_count, displayName: { en: Updated Count, zh-CN: 更新条数 }, type: integer, default: 0 }
+      - { key: conflict_count, displayName: { en: Conflict Count, zh-CN: 冲突条数 }, type: integer, default: 0 }
+      - { key: error_count, displayName: { en: Error Count, zh-CN: 错误条数 }, type: integer, default: 0 }
+    policies:
+      rowFilter: "principal.role in ['owner', 'admin', 'member', 'viewer']"
+
+  - id: erp_record
+    displayName:
+      en: Synced ERP Record
+      zh-CN: 已同步 ERP 业务记录
+    backing:
+      kind: wire_provider
+      pluginSlug: ext-erp-sync
+      resourceType: record
+    primaryKey: record_id
+    titleProperty: name
+    properties:
+      - { key: record_id, displayName: { en: Record ID, zh-CN: 记录 ID }, type: text, required: true, unique: true }
+      - { key: connection_id, displayName: { en: Connection ID, zh-CN: 所属连接 ID }, type: text, required: true, indexed: true }
+      - { key: entity_type, displayName: { en: Entity Type, zh-CN: 实体类型 }, type: single_select, enumValues: ["customers", "products", "inventory", "orders", "receivables", "invoices"], required: true, indexed: true }
+      - { key: external_id, displayName: { en: External ID, zh-CN: 源系统主键 }, type: text, required: true, indexed: true }
+      - { key: code, displayName: { en: Code, zh-CN: 编码 }, type: text, indexed: true }
+      - { key: name, displayName: { en: Name, zh-CN: 名称 }, type: text, required: true }
+      - { key: status, displayName: { en: Status, zh-CN: 状态 }, type: text }
+      - { key: currency, displayName: { en: Currency, zh-CN: 币种 }, type: text, default: "CNY" }
+      - { key: amount_cents, displayName: { en: Amount (Cents), zh-CN: 金额（分） }, type: currency, sensitivity: confidential }
+      - { key: quantity, displayName: { en: Quantity, zh-CN: 数量 }, type: integer }
+      - { key: conflict_state, displayName: { en: Conflict State, zh-CN: 冲突状态 }, type: single_select, enumValues: ["none", "conflict"], default: "none" }
+      - { key: resolution, displayName: { en: Resolution, zh-CN: 裁决方案 }, type: text }
+    policies:
+      rowFilter: "principal.role in ['owner', 'admin', 'member', 'viewer']"
+      propertyMasks:
+        - { property: amount_cents, allowWhen: "principal.role in ['owner', 'admin', 'member']", maskValue: null }
+
+linkTypes:
+  - { id: connection_sync_runs, displayName: { en: Connection Sync Runs, zh-CN: 连接同步历史 }, from: erp_connection, to: erp_sync_run, cardinality: one_to_many, join: { fromProperty: connection_id, toProperty: connection_id } }
+  - { id: connection_records, displayName: { en: Connection Records, zh-CN: 连接同步记录 }, from: erp_connection, to: erp_record, cardinality: one_to_many, join: { fromProperty: connection_id, toProperty: connection_id } }
+
+actionTypes:
+  - id: resolve_erp_conflict
+    displayName:
+      en: Resolve ERP Sync Conflict
+      zh-CN: 裁决 ERP 同步冲突
+    riskLevel: L1
+    parameters:
+      - { name: record, type: object_ref, objectType: erp_record, required: true }
+      - { name: resolution, type: text, required: true }
+    validations:
+      - { expr: "params.resolution in ['keep_source', 'keep_local', 'skip']", message: "resolution must be keep_source, keep_local, or skip" }
+      - { expr: "target.record.conflict_state == 'conflict'", message: "Target record must have a pending conflict" }
+    effects:
+      - kind: mutate_object
+        target: record
+        patch:
+          resolution: "${params.resolution}"
+          conflict_state: "none"

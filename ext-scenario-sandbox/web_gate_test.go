@@ -12,10 +12,11 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 func TestWebStaticAssetsServing_AndSecurityAndToneUIGates(t *testing.T) {
-	plug, err := NewPlugin(Config{Now: fixedNow})
+	plug, err := NewPlugin(Config{Now: fixedNow, DevEphemeral: true})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
 	}
@@ -168,9 +169,6 @@ func TestMigrationsSQL_IdempotentIsolatedNoFloatMoney_AndL2Manifest(t *testing.T
 	var combined strings.Builder
 	for _, m := range migrations {
 		upper := strings.ToUpper(m.SQL)
-		if strings.Contains(upper, "CREATE SCHEMA") {
-			t.Fatalf("migration %s must not contain CREATE SCHEMA", m.Name)
-		}
 		if strings.Contains(strings.ToLower(m.SQL), "public.") {
 			t.Fatalf("migration %s must not reference public.", m.Name)
 		}
@@ -196,9 +194,12 @@ func TestMigrationsSQL_IdempotentIsolatedNoFloatMoney_AndL2Manifest(t *testing.T
 			t.Fatalf("migrations missing expected table %q", tbl)
 		}
 	}
+	if err := appstorekit.AuditRLSMigrations(AppSandboxSchemaName, migrations, AppSandboxTableNames); err != nil {
+		t.Fatalf("AuditRLSMigrations failed: %v", err)
+	}
 
 	// Verify L2 ManifestV2 contract
-	plug, err := NewPlugin(Config{Now: fixedNow})
+	plug, err := NewPlugin(Config{Now: fixedNow, DevEphemeral: true})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
 	}
@@ -239,7 +240,7 @@ func TestMigrationsSQL_IdempotentIsolatedNoFloatMoney_AndL2Manifest(t *testing.T
 }
 
 func TestL2HTTPRoutes_Healthz_TransparentFrameRewrite_AndSecretScrubbing(t *testing.T) {
-	plug, err := NewPlugin(Config{Now: fixedNow})
+	plug, err := NewPlugin(Config{Now: fixedNow, DevEphemeral: true})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
 	}

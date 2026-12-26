@@ -202,7 +202,17 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			"rejected":     rejected,
 		}), nil
 
+	case cleanPath == "/mobile/summary":
+		if method != http.MethodGet {
+			return wireclient.JSONResponse(http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}), nil
+		}
+		return p.handleMobileSummary(req.Principal, q), nil
+
 	case cleanPath == "/ingest" && method == http.MethodPost:
+		scope, err := authorizeCaptureWrite(req.Principal)
+		if err != nil {
+			return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
+		}
 		var in IngestInput
 		if err := json.Unmarshal(req.Body, &in); err != nil {
 			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid ingest payload"}), nil
@@ -215,9 +225,9 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if strings.TrimSpace(in.Owner) == "" && strings.TrimSpace(req.Principal.UserID) != "" {
 			in.Owner = req.Principal.UserID
 		}
-		out, err := p.store.Ingest(in)
+		out, err := p.store.Ingest(scope, in)
 		if err != nil {
-			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}), nil
+			return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
 		}
 		status := http.StatusCreated
 		if out.Idempotent {
@@ -226,9 +236,13 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		return wireclient.JSONResponse(status, out), nil
 
 	case cleanPath == "/drafts" && method == http.MethodGet:
+		scope, err := authorizeCaptureRead(req.Principal)
+		if err != nil {
+			return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
+		}
 		limit, _ := strconv.Atoi(q.Get("limit"))
 		offset, _ := strconv.Atoi(q.Get("offset"))
-		out := p.store.List(ListDraftsInput{
+		out, err := p.store.List(scope, ListDraftsInput{
 			Status:     q.Get("status"),
 			Owner:      q.Get("owner"),
 			SourceType: q.Get("source_type"),
@@ -236,9 +250,16 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			Limit:      limit,
 			Offset:     offset,
 		})
+		if err != nil {
+			return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
+		}
 		return wireclient.JSONResponse(http.StatusOK, out), nil
 
 	case cleanPath == "/reports/weekly" && (method == http.MethodGet || method == http.MethodPost):
+		scope, err := authorizeCaptureRead(req.Principal)
+		if err != nil {
+			return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
+		}
 		var in WeeklyReportInput
 		if method == http.MethodPost && len(req.Body) > 0 {
 			if err := json.Unmarshal(req.Body, &in); err != nil {
@@ -254,9 +275,9 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if in.Owner == "" {
 			in.Owner = q.Get("owner")
 		}
-		rep, err := p.store.WeeklyReport(in)
+		rep, err := p.store.WeeklyReport(scope, in)
 		if err != nil {
-			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}), nil
+			return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
 		}
 		return wireclient.JSONResponse(http.StatusOK, rep), nil
 
@@ -270,7 +291,11 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 
 		// GET /drafts/{id}
 		if len(parts) == 1 && method == http.MethodGet {
-			d, err := p.store.Get(draftID)
+			scope, err := authorizeCaptureRead(req.Principal)
+			if err != nil {
+				return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
+			}
+			d, err := p.store.Get(scope, draftID)
 			if err != nil {
 				return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
 			}
@@ -279,11 +304,15 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 
 		// PATCH /drafts/{id} — edit pending draft before confirmation & re-run redlines
 		if len(parts) == 1 && method == http.MethodPatch {
+			scope, err := authorizeCaptureWrite(req.Principal)
+			if err != nil {
+				return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
+			}
 			var patch DraftPatch
 			if err := json.Unmarshal(req.Body, &patch); err != nil {
 				return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid patch payload"}), nil
 			}
-			updated, err := p.store.Update(draftID, &patch)
+			updated, err := p.store.Update(scope, draftID, &patch)
 			if err != nil {
 				return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
 			}
@@ -292,6 +321,10 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 
 		// POST /drafts/{id}/confirm
 		if len(parts) == 2 && parts[1] == "confirm" && method == http.MethodPost {
+			scope, err := authorizeCaptureWrite(req.Principal)
+			if err != nil {
+				return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
+			}
 			var in ConfirmDraftInput
 			if len(req.Body) > 0 {
 				if err := json.Unmarshal(req.Body, &in); err != nil {
@@ -302,7 +335,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			if strings.TrimSpace(in.ConfirmedBy) == "" && strings.TrimSpace(req.Principal.UserID) != "" {
 				in.ConfirmedBy = req.Principal.UserID
 			}
-			out, err := p.store.Confirm(in)
+			out, err := p.store.Confirm(scope, in)
 			if err != nil {
 				return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
 			}
@@ -311,6 +344,10 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 
 		// POST /drafts/{id}/reject
 		if len(parts) == 2 && parts[1] == "reject" && method == http.MethodPost {
+			scope, err := authorizeCaptureWrite(req.Principal)
+			if err != nil {
+				return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
+			}
 			var in RejectDraftInput
 			if len(req.Body) > 0 {
 				if err := json.Unmarshal(req.Body, &in); err != nil {
@@ -321,7 +358,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			if strings.TrimSpace(in.RejectedBy) == "" && strings.TrimSpace(req.Principal.UserID) != "" {
 				in.RejectedBy = req.Principal.UserID
 			}
-			out, err := p.store.Reject(in)
+			out, err := p.store.Reject(scope, in)
 			if err != nil {
 				return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
 			}
@@ -330,6 +367,10 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 
 		// GET or POST /drafts/{id}/quote
 		if len(parts) == 2 && parts[1] == "quote" && (method == http.MethodGet || method == http.MethodPost) {
+			scope, err := authorizeCaptureRead(req.Principal)
+			if err != nil {
+				return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
+			}
 			var in RenderQuoteInput
 			if method == http.MethodPost && len(req.Body) > 0 {
 				if err := json.Unmarshal(req.Body, &in); err != nil {
@@ -351,7 +392,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 					in.ValidDays = vd
 				}
 			}
-			out, err := p.store.RenderQuote(in)
+			out, err := p.store.RenderQuote(scope, in)
 			if err != nil {
 				return httpErrorResponse(err, p.cfg.Token, p.cfg.DatabaseURL), nil
 			}

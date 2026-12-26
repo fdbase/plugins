@@ -1,28 +1,49 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
-// MemStore is a thread-safe in-memory ApprovalStorage used when FDBASE_PLUGIN_DATABASE_URL is empty.
-type MemStore struct {
-	mu              sync.RWMutex
-	now             func() time.Time
-	defaultCurrency string
-	reqSeq          int64
-	auditSeq        int64
-	templates       map[string]Template        // keyed by template_id
-	templateByCode  map[string]string          // code -> template_id
-	requests        map[string]ApprovalRequest // keyed by request_id
-	idempotencyIdx  map[string]string          // idempotency_key -> request_id
-	auditLedger     []AuditEntry
+type memTenantPartition struct {
+	templates      map[string]Template        // keyed by template_id
+	templateByCode map[string]string          // lower(code) -> template_id
+	requests       map[string]ApprovalRequest // keyed by request_id
+	idempotencyIdx map[string]string          // idempotency_key -> request_id
+	l1ApprovalIdx  map[string]string          // l1_approval_id -> request_id
+	auditLedger    []AuditEntry
 }
 
-// NewMemStore initializes an in-memory approval store preloaded with built-in templates.
+func newMemTenantPartition() *memTenantPartition {
+	return &memTenantPartition{
+		templates:      make(map[string]Template),
+		templateByCode: make(map[string]string),
+		requests:       make(map[string]ApprovalRequest),
+		idempotencyIdx: make(map[string]string),
+		l1ApprovalIdx:  make(map[string]string),
+		auditLedger:    make([]AuditEntry, 0, 32),
+	}
+}
+
+// MemStore is a thread-safe, tenant-partitioned in-memory ApprovalStorage used when --dev-ephemeral is set.
+type MemStore struct {
+	mu               sync.RWMutex
+	now              func() time.Time
+	defaultCurrency  string
+	reqSeq           int64
+	auditSeq         int64
+	builtinTemplates map[string]Template
+	builtinByCode    map[string]string
+	tenants          map[string]*memTenantPartition
+}
+
+// NewMemStore initializes an in-memory approval store preloaded with shared read-only built-in templates.
 func NewMemStore(cfg StoreConfig) *MemStore {
 	nowFn := cfg.Now
 	if nowFn == nil {
@@ -33,29 +54,64 @@ func NewMemStore(cfg StoreConfig) *MemStore {
 		curr = DefaultCurrency
 	}
 	s := &MemStore{
-		now:             nowFn,
-		defaultCurrency: curr,
-		templates:       make(map[string]Template),
-		templateByCode:  make(map[string]string),
-		requests:        make(map[string]ApprovalRequest),
-		idempotencyIdx:  make(map[string]string),
-		auditLedger:     make([]AuditEntry, 0, 64),
+		now:              nowFn,
+		defaultCurrency:  curr,
+		builtinTemplates: make(map[string]Template),
+		builtinByCode:    make(map[string]string),
+		tenants:          make(map[string]*memTenantPartition),
 	}
 	for _, tpl := range BuiltinTemplates(nowFn().UTC()) {
-		s.templates[tpl.TemplateID] = cloneTemplate(tpl)
-		s.templateByCode[strings.ToLower(tpl.Code)] = tpl.TemplateID
+		s.builtinTemplates[tpl.TemplateID] = cloneTemplate(tpl)
+		s.builtinByCode[strings.ToLower(tpl.Code)] = tpl.TemplateID
 	}
 	return s
 }
 
-func (s *MemStore) StorageMode() string { return "memory" }
+func (s *MemStore) StorageMode() string { return appstorekit.StorageModeMemory }
 func (s *MemStore) Close()              {}
 
-func (s *MemStore) ListTemplates(activeOnly bool) ([]Template, error) {
+func tenantPartitionKey(scope appstorekit.TenantScope) string {
+	norm := scope.Normalized()
+	return norm.OrgID + "\x00" + norm.SpaceID
+}
+
+func (s *MemStore) partitionLocked(scope appstorekit.TenantScope) *memTenantPartition {
+	k := tenantPartitionKey(scope)
+	p, ok := s.tenants[k]
+	if !ok {
+		p = newMemTenantPartition()
+		s.tenants[k] = p
+	}
+	return p
+}
+
+func (s *MemStore) partitionReadLocked(scope appstorekit.TenantScope) *memTenantPartition {
+	return s.tenants[tenantPartitionKey(scope)]
+}
+
+func (s *MemStore) ListTemplates(ctx context.Context, activeOnly bool) ([]Template, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]Template, 0, len(s.templates))
-	for _, tpl := range s.templates {
+
+	seen := make(map[string]bool)
+	out := make([]Template, 0, len(s.builtinTemplates)+8)
+	if part := s.partitionReadLocked(scope); part != nil {
+		for _, tpl := range part.templates {
+			if activeOnly && !tpl.Active {
+				continue
+			}
+			seen[tpl.TemplateID] = true
+			out = append(out, cloneTemplate(tpl))
+		}
+	}
+	for _, tpl := range s.builtinTemplates {
+		if seen[tpl.TemplateID] {
+			continue
+		}
 		if activeOnly && !tpl.Active {
 			continue
 		}
@@ -70,10 +126,14 @@ func (s *MemStore) ListTemplates(activeOnly bool) ([]Template, error) {
 	return out, nil
 }
 
-func (s *MemStore) GetTemplate(idOrCode string) (*Template, error) {
+func (s *MemStore) GetTemplate(ctx context.Context, idOrCode string) (*Template, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	tpl, ok := s.findTemplateLocked(idOrCode)
+	tpl, ok := s.findTemplateLocked(s.partitionReadLocked(scope), idOrCode)
 	if !ok {
 		return nil, ErrTemplateNotFound
 	}
@@ -81,36 +141,54 @@ func (s *MemStore) GetTemplate(idOrCode string) (*Template, error) {
 	return &cp, nil
 }
 
-func (s *MemStore) findTemplateLocked(idOrCode string) (Template, bool) {
+func (s *MemStore) findTemplateLocked(part *memTenantPartition, idOrCode string) (Template, bool) {
 	key := strings.TrimSpace(idOrCode)
 	if key == "" {
 		return Template{}, false
 	}
-	if tpl, ok := s.templates[key]; ok {
+	if part != nil {
+		if tpl, ok := part.templates[key]; ok {
+			return tpl, true
+		}
+		if id, ok := part.templateByCode[strings.ToLower(key)]; ok {
+			if tpl, ok2 := part.templates[id]; ok2 {
+				return tpl, true
+			}
+		}
+	}
+	if tpl, ok := s.builtinTemplates[key]; ok {
 		return tpl, true
 	}
-	if id, ok := s.templateByCode[strings.ToLower(key)]; ok {
-		if tpl, ok2 := s.templates[id]; ok2 {
+	if id, ok := s.builtinByCode[strings.ToLower(key)]; ok {
+		if tpl, ok2 := s.builtinTemplates[id]; ok2 {
 			return tpl, true
 		}
 	}
 	return Template{}, false
 }
 
-func (s *MemStore) UpsertTemplate(in UpsertTemplateInput, actor string) (*Template, error) {
+func (s *MemStore) UpsertTemplate(ctx context.Context, in UpsertTemplateInput, actor string) (*Template, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	part := s.partitionLocked(scope)
 	var existing *Template
 	if id := strings.TrimSpace(in.TemplateID); id != "" {
-		if t, ok := s.templates[id]; ok {
+		if _, isBuiltin := s.builtinTemplates[id]; isBuiltin {
+			return nil, fmt.Errorf("%w: built-in template %s is read-only", ErrForbidden, id)
+		}
+		if t, ok := part.templates[id]; ok {
 			cp := cloneTemplate(t)
 			existing = &cp
 		}
 	}
 	if existing == nil && strings.TrimSpace(in.Code) != "" {
-		if id, ok := s.templateByCode[strings.ToLower(strings.TrimSpace(in.Code))]; ok {
-			if t, ok2 := s.templates[id]; ok2 {
+		if id, ok := part.templateByCode[strings.ToLower(strings.TrimSpace(in.Code))]; ok {
+			if t, ok2 := part.templates[id]; ok2 {
 				cp := cloneTemplate(t)
 				existing = &cp
 			}
@@ -121,28 +199,32 @@ func (s *MemStore) UpsertTemplate(in UpsertTemplateInput, actor string) (*Templa
 	if err != nil {
 		return nil, err
 	}
-	// Ensure code uniqueness if updating template_id with a different code.
-	if otherID, exists := s.templateByCode[strings.ToLower(tpl.Code)]; exists && otherID != tpl.TemplateID {
+	if otherID, exists := part.templateByCode[strings.ToLower(tpl.Code)]; exists && otherID != tpl.TemplateID {
 		return nil, fmt.Errorf("%w: template code %q is already used by %s", ErrInvalidInput, tpl.Code, otherID)
 	}
 	if existing != nil && !strings.EqualFold(existing.Code, tpl.Code) {
-		delete(s.templateByCode, strings.ToLower(existing.Code))
+		delete(part.templateByCode, strings.ToLower(existing.Code))
 	}
-	s.templates[tpl.TemplateID] = cloneTemplate(*tpl)
-	s.templateByCode[strings.ToLower(tpl.Code)] = tpl.TemplateID
+	part.templates[tpl.TemplateID] = cloneTemplate(*tpl)
+	part.templateByCode[strings.ToLower(tpl.Code)] = tpl.TemplateID
 	cp := cloneTemplate(*tpl)
 	return &cp, nil
 }
 
-func (s *MemStore) Submit(in SubmitApprovalInput, actor string) (*ApprovalRequest, bool, error) {
+func (s *MemStore) Submit(ctx context.Context, in SubmitApprovalInput, actor string) (*ApprovalRequest, bool, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, false, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	part := s.partitionLocked(scope)
 	now := s.now().UTC()
 	idemKey := strings.TrimSpace(in.IdempotencyKey)
 	if idemKey != "" {
-		if existingID, ok := s.idempotencyIdx[idemKey]; ok {
-			if req, ok2 := s.requests[existingID]; ok2 {
+		if existingID, ok := part.idempotencyIdx[idemKey]; ok {
+			if req, ok2 := part.requests[existingID]; ok2 {
 				cp := cloneRequest(req)
 				EnrichRequestComputedFields(&cp, now)
 				return &cp, true, nil
@@ -154,7 +236,7 @@ func (s *MemStore) Submit(in SubmitApprovalInput, actor string) (*ApprovalReques
 	if tplKey == "" {
 		tplKey = strings.TrimSpace(in.TemplateCode)
 	}
-	tpl, ok := s.findTemplateLocked(tplKey)
+	tpl, ok := s.findTemplateLocked(part, tplKey)
 	if !ok {
 		return nil, false, ErrTemplateNotFound
 	}
@@ -235,9 +317,9 @@ func (s *MemStore) Submit(in SubmitApprovalInput, actor string) (*ApprovalReques
 	}
 	EnrichRequestComputedFields(&req, now)
 
-	s.requests[req.RequestID] = cloneRequest(req)
+	part.requests[req.RequestID] = cloneRequest(req)
 	if idemKey != "" {
-		s.idempotencyIdx[idemKey] = req.RequestID
+		part.idempotencyIdx[idemKey] = req.RequestID
 	}
 
 	details := map[string]any{
@@ -248,25 +330,33 @@ func (s *MemStore) Submit(in SubmitApprovalInput, actor string) (*ApprovalReques
 	if req.MarginBps != nil {
 		details["margin_bps"] = *req.MarginBps
 	}
-	s.appendAuditLocked(req.RequestID, req.RequestNo, applicant, ActionSubmit, 0, "", StatusPending, "", req.Summary, details, now)
+	s.appendAuditLocked(part, req.RequestID, req.RequestNo, applicant, ActionSubmit, 0, "", StatusPending, "", req.Summary, details, now)
 
 	cp := cloneRequest(req)
 	return &cp, false, nil
 }
 
-func (s *MemStore) Decide(in DecideApprovalInput, actor string) (*ApprovalRequest, *AuditEntry, error) {
+func (s *MemStore) Decide(ctx context.Context, in DecideApprovalInput, actor string) (*ApprovalRequest, *AuditEntry, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	part := s.partitionReadLocked(scope)
+	if part == nil {
+		return nil, nil, ErrRequestNotFound
+	}
 	reqID := strings.TrimSpace(in.RequestID)
-	req, ok := s.requests[reqID]
+	req, ok := part.requests[reqID]
 	if !ok {
 		return nil, nil, ErrRequestNotFound
 	}
 	work := cloneRequest(req)
 
 	var tplPtr *Template
-	if t, ok := s.templates[work.TemplateID]; ok {
+	if t, ok := s.findTemplateLocked(part, work.TemplateID); ok {
 		cp := cloneTemplate(t)
 		tplPtr = &cp
 	}
@@ -280,9 +370,10 @@ func (s *MemStore) Decide(in DecideApprovalInput, actor string) (*ApprovalReques
 	if err != nil {
 		return nil, nil, err
 	}
-	s.requests[work.RequestID] = cloneRequest(work)
+	part.requests[work.RequestID] = cloneRequest(work)
 
 	entry := s.appendAuditLocked(
+		part,
 		work.RequestID,
 		work.RequestNo,
 		actUser,
@@ -301,11 +392,72 @@ func (s *MemStore) Decide(in DecideApprovalInput, actor string) (*ApprovalReques
 	return &cpReq, &cpEntry, nil
 }
 
-func (s *MemStore) GetDetail(requestID string) (*ApprovalDetail, error) {
+func (s *MemStore) SetL1ApprovalID(ctx context.Context, requestID, l1ApprovalID string) error {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	part := s.partitionReadLocked(scope)
+	if part == nil {
+		return ErrRequestNotFound
+	}
+	req, ok := part.requests[strings.TrimSpace(requestID)]
+	if !ok {
+		return ErrRequestNotFound
+	}
+	if prev := strings.TrimSpace(req.L1ApprovalID); prev != "" {
+		delete(part.l1ApprovalIdx, prev)
+	}
+	cleanID := strings.TrimSpace(l1ApprovalID)
+	req.L1ApprovalID = cleanID
+	part.requests[req.RequestID] = req
+	if cleanID != "" {
+		part.l1ApprovalIdx[cleanID] = req.RequestID
+	}
+	return nil
+}
+
+func (s *MemStore) GetRequestByL1ApprovalID(ctx context.Context, l1ApprovalID string) (*ApprovalRequest, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	req, ok := s.requests[strings.TrimSpace(requestID)]
+	part := s.partitionReadLocked(scope)
+	if part == nil {
+		return nil, ErrRequestNotFound
+	}
+	reqID, ok := part.l1ApprovalIdx[strings.TrimSpace(l1ApprovalID)]
+	if !ok {
+		return nil, ErrRequestNotFound
+	}
+	req, ok := part.requests[reqID]
+	if !ok {
+		return nil, ErrRequestNotFound
+	}
+	cp := cloneRequest(req)
+	EnrichRequestComputedFields(&cp, s.now().UTC())
+	return &cp, nil
+}
+
+func (s *MemStore) GetDetail(ctx context.Context, requestID string) (*ApprovalDetail, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	part := s.partitionReadLocked(scope)
+	if part == nil {
+		return nil, ErrRequestNotFound
+	}
+	req, ok := part.requests[strings.TrimSpace(requestID)]
 	if !ok {
 		return nil, ErrRequestNotFound
 	}
@@ -314,12 +466,12 @@ func (s *MemStore) GetDetail(requestID string) (*ApprovalDetail, error) {
 	EnrichRequestComputedFields(&cp, now)
 
 	trail := make([]AuditEntry, 0, 8)
-	for _, e := range s.auditLedger {
+	for _, e := range part.auditLedger {
 		if e.RequestID == cp.RequestID {
 			trail = append(trail, cloneAuditEntry(e))
 		}
 	}
-	ver := VerifyAuditChain(s.auditLedger)
+	ver := verifyRequestTrailAndHead(trail, part.auditLedger)
 	return &ApprovalDetail{
 		Request:           cp,
 		AuditTrail:        trail,
@@ -327,13 +479,49 @@ func (s *MemStore) GetDetail(requestID string) (*ApprovalDetail, error) {
 	}, nil
 }
 
-func (s *MemStore) ListInbox(filter ListInboxFilter) (*InboxResult, error) {
+func (s *MemStore) ListAuditEntries(ctx context.Context, requestID string) ([]AuditEntry, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	part := s.partitionReadLocked(scope)
+	if part == nil {
+		return []AuditEntry{}, nil
+	}
+	reqFilter := strings.TrimSpace(requestID)
+	out := make([]AuditEntry, 0, len(part.auditLedger))
+	for _, e := range part.auditLedger {
+		if reqFilter != "" && e.RequestID != reqFilter {
+			continue
+		}
+		out = append(out, cloneAuditEntry(e))
+	}
+	return out, nil
+}
+
+func (s *MemStore) ListInbox(ctx context.Context, filter ListInboxFilter) (*InboxResult, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	part := s.partitionReadLocked(scope)
+	if part == nil {
+		return &InboxResult{
+			Requests: []ApprovalRequest{},
+			Summary:  InboxSummary{AuditVerified: true},
+			Actor:    strings.TrimSpace(filter.Actor),
+		}, nil
+	}
+
 	now := s.now().UTC()
-	all := make([]ApprovalRequest, 0, len(s.requests))
-	for _, r := range s.requests {
+	all := make([]ApprovalRequest, 0, len(part.requests))
+	for _, r := range part.requests {
 		cp := cloneRequest(r)
 		EnrichRequestComputedFields(&cp, now)
 		all = append(all, cp)
@@ -345,8 +533,8 @@ func (s *MemStore) ListInbox(filter ListInboxFilter) (*InboxResult, error) {
 		return all[i].RequestID > all[j].RequestID
 	})
 
-	ver := VerifyAuditChain(s.auditLedger)
-	summary := computeInboxSummary(all, strings.TrimSpace(filter.Actor), ver.Verified)
+	headVer := verifyHeadEntry(part.auditLedger)
+	summary := computeInboxSummary(all, strings.TrimSpace(filter.Actor), headVer.Verified)
 
 	filtered := make([]ApprovalRequest, 0, len(all))
 	for _, r := range all {
@@ -361,10 +549,15 @@ func (s *MemStore) ListInbox(filter ListInboxFilter) (*InboxResult, error) {
 	}, nil
 }
 
-func (s *MemStore) CheckSLAAndAudit(in CheckSLAAndAuditInput) (*SLAAndAuditReport, error) {
+func (s *MemStore) CheckSLAAndAudit(ctx context.Context, in CheckSLAAndAuditInput) (*SLAAndAuditReport, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	part := s.partitionLocked(scope)
 	now := s.now().UTC()
 	reqFilter := strings.TrimSpace(in.RequestID)
 	actor := strings.TrimSpace(in.Actor)
@@ -375,9 +568,8 @@ func (s *MemStore) CheckSLAAndAudit(in CheckSLAAndAuditInput) (*SLAAndAuditRepor
 	overdue := make([]SLAOverdueItem, 0)
 	reminded := 0
 
-	// Sort request IDs deterministically before optional auto-remind appends to audit chain.
-	ids := make([]string, 0, len(s.requests))
-	for id := range s.requests {
+	ids := make([]string, 0, len(part.requests))
+	for id := range part.requests {
 		if reqFilter != "" && id != reqFilter {
 			continue
 		}
@@ -386,7 +578,7 @@ func (s *MemStore) CheckSLAAndAudit(in CheckSLAAndAuditInput) (*SLAAndAuditRepor
 	sort.Strings(ids)
 
 	for _, id := range ids {
-		r := cloneRequest(s.requests[id])
+		r := cloneRequest(part.requests[id])
 		EnrichRequestComputedFields(&r, now)
 		if r.Status != StatusPending || !r.SLAOverdue || r.CurrentDueAt == nil {
 			continue
@@ -397,8 +589,9 @@ func (s *MemStore) CheckSLAAndAudit(in CheckSLAAndAuditInput) (*SLAAndAuditRepor
 			st.ReminderCount++
 			st.LastRemindedAt = &remAt
 			r.UpdatedAt = now
-			s.requests[id] = cloneRequest(r)
+			part.requests[id] = cloneRequest(r)
 			s.appendAuditLocked(
+				part,
 				r.RequestID,
 				r.RequestNo,
 				actor,
@@ -435,7 +628,7 @@ func (s *MemStore) CheckSLAAndAudit(in CheckSLAAndAuditInput) (*SLAAndAuditRepor
 		})
 	}
 
-	ver := VerifyAuditChain(s.auditLedger)
+	ver := VerifyAuditChain(part.auditLedger)
 	return &SLAAndAuditReport{
 		CheckedAt:         now,
 		OverdueCount:      len(overdue),
@@ -445,10 +638,19 @@ func (s *MemStore) CheckSLAAndAudit(in CheckSLAAndAuditInput) (*SLAAndAuditRepor
 	}, nil
 }
 
-func (s *MemStore) VerifyAuditChain() (*AuditVerification, error) {
+func (s *MemStore) VerifyAuditChain(ctx context.Context) (*AuditVerification, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	ver := VerifyAuditChain(s.auditLedger)
+	part := s.partitionReadLocked(scope)
+	if part == nil {
+		ver := VerifyAuditChain(nil)
+		return &ver, nil
+	}
+	ver := VerifyAuditChain(part.auditLedger)
 	return &ver, nil
 }
 
@@ -456,18 +658,20 @@ func (s *MemStore) PendingCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	n := 0
-	for _, r := range s.requests {
-		if r.Status == StatusPending {
-			n++
+	for _, part := range s.tenants {
+		for _, r := range part.requests {
+			if r.Status == StatusPending {
+				n++
+			}
 		}
 	}
 	return n
 }
 
-func (s *MemStore) appendAuditLocked(requestID, requestNo, actor, action string, stageIdx int, fromStatus, toStatus, targetUser, comment string, details map[string]any, ts time.Time) AuditEntry {
+func (s *MemStore) appendAuditLocked(part *memTenantPartition, requestID, requestNo, actor, action string, stageIdx int, fromStatus, toStatus, targetUser, comment string, details map[string]any, ts time.Time) AuditEntry {
 	prevHash := AuditGenesisPrevHash
-	if len(s.auditLedger) > 0 {
-		prevHash = s.auditLedger[len(s.auditLedger)-1].EntryHash
+	if len(part.auditLedger) > 0 {
+		prevHash = part.auditLedger[len(part.auditLedger)-1].EntryHash
 	}
 	s.auditSeq++
 	entry := AuditEntry{
@@ -487,6 +691,66 @@ func (s *MemStore) appendAuditLocked(requestID, requestNo, actor, action string,
 		PrevHash:   prevHash,
 	}
 	entry.EntryHash = ComputeAuditEntryHash(entry)
-	s.auditLedger = append(s.auditLedger, entry)
+	part.auditLedger = append(part.auditLedger, entry)
 	return entry
+}
+
+// verifyHeadEntry performs O(1) verification on the latest head entry of a tenant's audit ledger.
+func verifyHeadEntry(ledger []AuditEntry) AuditVerification {
+	if len(ledger) == 0 {
+		return AuditVerification{
+			Verified:       true,
+			TotalEntries:   0,
+			CheckedEntries: 0,
+			HeadHash:       AuditGenesisPrevHash,
+			Message:        "审计链为空，状态正常",
+		}
+	}
+	head := ledger[len(ledger)-1]
+	recomputed := ComputeAuditEntryHash(head)
+	if recomputed != head.EntryHash {
+		return AuditVerification{
+			Verified:       false,
+			TotalEntries:   len(ledger),
+			CheckedEntries: 1,
+			BrokenAtSeq:    head.Seq,
+			ExpectedHash:   recomputed,
+			ActualHash:     head.EntryHash,
+			HeadHash:       head.EntryHash,
+			Message:        fmt.Sprintf("审计链头节点 #%d 检测到内容篡改", head.Seq),
+		}
+	}
+	return AuditVerification{
+		Verified:       true,
+		TotalEntries:   len(ledger),
+		CheckedEntries: 1,
+		HeadHash:       head.EntryHash,
+		Message:        fmt.Sprintf("O(1) 审计链头校验通过（共 %d 条记录）", len(ledger)),
+	}
+}
+
+// verifyRequestTrailAndHead verifies every audit entry belonging to a single request plus O(1) head checkpoint.
+func verifyRequestTrailAndHead(trail []AuditEntry, ledger []AuditEntry) AuditVerification {
+	headVer := verifyHeadEntry(ledger)
+	if !headVer.Verified {
+		return headVer
+	}
+	for i, e := range trail {
+		recomputed := ComputeAuditEntryHash(e)
+		if recomputed != e.EntryHash {
+			return AuditVerification{
+				Verified:       false,
+				TotalEntries:   len(ledger),
+				CheckedEntries: i,
+				BrokenAtSeq:    e.Seq,
+				ExpectedHash:   recomputed,
+				ActualHash:     e.EntryHash,
+				HeadHash:       headVer.HeadHash,
+				Message:        fmt.Sprintf("审批单审计记录 #%d 检测到内容篡改", e.Seq),
+			}
+		}
+	}
+	headVer.CheckedEntries = len(trail)
+	headVer.Message = fmt.Sprintf("审批单 %d 条审计记录及链头哈希校验通过", len(trail))
+	return headVer
 }

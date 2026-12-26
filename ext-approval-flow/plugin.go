@@ -16,6 +16,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 // Config configures the ext-approval-flow sidecar plugin.
@@ -27,28 +28,31 @@ type Config struct {
 	SocketPath        string
 	Token             string
 	DatabaseURL       string
+	DevEphemeral      bool
 	HeartbeatInterval time.Duration
 	DefaultCurrency   string
 	DefaultSLAHours   int
 	Now               func() time.Time
 	Store             ApprovalStorage
+	Approvals         ApprovalClient
 	Dialer            func(ctx context.Context) (wireclient.Transport, error)
 }
 
 // Plugin serves the Enterprise Approval Flow tools, embedded Tone UI v1.3 workbench,
-// and REST endpoints over FDBase ext/wire v2.
+// Ontology wire_provider, L1 HITL approval bridge, and REST endpoints over FDBase ext/wire v2.
 type Plugin struct {
 	cfg       Config
 	manifest  *extsdk.ManifestV2
 	client    *wireclient.Client
+	approvals ApprovalClient
 	store     ApprovalStorage
 	now       func() time.Time
 	closeOnce sync.Once
 }
 
 // NewPlugin validates the embedded ManifestV2, initializes dual-mode storage
-// (PG17 `app_approval_flow` when DatabaseURL is set, else MemStore fallback),
-// and wires all 6 approval tools + HTTP/static asset routes onto ext/wire v2.
+// (fail-closed PG17 `app_approval_flow` unless DevEphemeral or explicit Store is provided),
+// and wires all 6 approval tools + HTTP/static assets + Mobile Tone IR + Ontology + L1 HITL onto ext/wire v2.
 func NewPlugin(cfg Config) (*Plugin, error) {
 	m, err := extsdk.ParseManifestV2(embeddedManifest)
 	if err != nil {
@@ -96,8 +100,10 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 				return nil, fmt.Errorf("init app_approval_flow pg17 store: %s", scrubSecrets(err.Error(), cfg.DatabaseURL, cfg.Token))
 			}
 			store = pgStore
-		} else {
+		} else if cfg.DevEphemeral {
 			store = NewMemStore(storeCfg)
+		} else {
+			return nil, appstorekit.ErrDatabaseURLRequired
 		}
 	}
 
@@ -138,16 +144,27 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 		Manifest:          &mCopy,
 		Capabilities: []string{
 			"cap.approval.flow/v1",
+			"cap.wire.ontology_provider/v1",
 			"http.assets",
 			wireclient.MethodHTTPInvoke,
 			wireclient.MethodToolList,
 			wireclient.MethodToolInvoke,
 			wireclient.MethodPluginHealth,
 			wireclient.MethodRPCCancel,
+			wireclient.MethodOntologyQuery,
+			wireclient.MethodOntologyGet,
+			wireclient.MethodOntologyMutate,
+			wireclient.MethodApprovalDecided,
 		},
 		Reconnect: cfg.Dialer == nil,
 		Dialer:    p.wrapDialer(cfg),
 	})
+
+	if cfg.Approvals != nil {
+		p.approvals = cfg.Approvals
+	} else {
+		p.approvals = p.client
+	}
 
 	p.client.HandleHealth(func(_ context.Context) extsdk.HealthStatus {
 		pending := p.store.PendingCount()
@@ -165,7 +182,11 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 			},
 		}
 	}).HandleTools(ApprovalToolSpecs(cfg.Slug), p.executeTool).
-		HandleHTTP(p.handleWireHTTP)
+		HandleHTTP(p.handleWireHTTP).
+		HandleOntologyQuery(p.handleOntologyQuery).
+		HandleOntologyGet(p.handleOntologyGet).
+		HandleOntologyMutate(p.handleOntologyMutate).
+		HandleApprovalDecided(p.HandleApprovalDecided)
 
 	return p, nil
 }
@@ -216,7 +237,7 @@ func ApprovalToolSpecs(pluginSlug string) []extsdk.ToolSpec {
 					"template_id":     map[string]any{"type": "string", "description": "Template ID (e.g. tpl_low_margin)."},
 					"template_code":   map[string]any{"type": "string", "description": "Template code alternative (e.g. low_margin_discount)."},
 					"title":           map[string]any{"type": "string", "description": "Clear approval request title."},
-					"applicant":       map[string]any{"type": "string", "description": "Applicant user ID (defaults to authenticated principal)."},
+					"applicant":       map[string]any{"type": "string", "description": "Ignored; server unconditionally binds applicant to authenticated principal."},
 					"department":      map[string]any{"type": "string", "description": "Applicant department name."},
 					"currency":        map[string]any{"type": "string", "default": "CNY"},
 					"amount_cents":    map[string]any{"type": "integer", "minimum": 0, "description": "Exact monetary amount in integer cents (e.g. 100000 = 1000.00)."},
@@ -243,7 +264,7 @@ func ApprovalToolSpecs(pluginSlug string) []extsdk.ToolSpec {
 				"properties": map[string]any{
 					"request_id":   map[string]any{"type": "string", "description": "Target approval request_id."},
 					"action":       map[string]any{"type": "string", "enum": []string{ActionApprove, ActionReject, ActionReturn, ActionDelegate, ActionCancel, ActionRemind, ActionResubmit}},
-					"actor":        map[string]any{"type": "string", "description": "Acting user ID (defaults to authenticated principal)."},
+					"actor":        map[string]any{"type": "string", "description": "Ignored; server unconditionally binds actor to authenticated principal."},
 					"comment":      map[string]any{"type": "string", "description": "Decision comment, return guidance, or delegation note."},
 					"delegate_to":  map[string]any{"type": "string", "description": "Required when action is delegate."},
 					"title":        map[string]any{"type": "string", "description": "Optional updated title when action is resubmit."},
@@ -345,15 +366,28 @@ func (p *Plugin) scrub(msg string) string {
 	return scrubSecrets(msg, p.cfg.Token, p.cfg.DatabaseURL)
 }
 
-func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
-	principalUser := strings.TrimSpace(inv.Principal.UserID)
+func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
+	principal := inv.Principal
+	if extsdk.IsPublicChannelVisibility(inv.ConversationVisibility) && !principal.IsPublicChannelPrincipal() {
+		principal = extsdk.DerivePublicChannelPrincipal(principal, inv.SpaceSlug, nil)
+	}
+	principalUser := strings.TrimSpace(principal.UserID)
+
+	tenantCtx, _, tenantErr := appstorekit.WithPrincipalAndTenant(ctx, principal)
+	if tenantErr != nil {
+		return &extsdk.ToolResult{Content: p.scrub(tenantErr.Error()), IsError: true}, nil
+	}
+
 	switch inv.ToolName {
 	case ToolUpsertTemplate:
+		if err := appstorekit.RequireWriteAccess(principal); err != nil {
+			return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
+		}
 		var in UpsertTemplateInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: p.scrub(err.Error())}
 		}
-		tpl, err := p.store.UpsertTemplate(in, principalUser)
+		tpl, err := p.store.UpsertTemplate(tenantCtx, in, principalUser)
 		if err != nil {
 			return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
 		}
@@ -364,13 +398,21 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		}, nil
 
 	case ToolSubmit:
+		if err := appstorekit.RequireWriteAccess(principal); err != nil {
+			return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
+		}
 		var in SubmitApprovalInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: p.scrub(err.Error())}
 		}
-		req, dedup, err := p.store.Submit(in, principalUser)
+		// [P0-5] Unconditionally bind applicant to authenticated principal (ignore untrusted JSON applicant).
+		in.Applicant = principalUser
+		req, dedup, err := p.store.Submit(tenantCtx, in, principalUser)
 		if err != nil {
 			return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
+		}
+		if !dedup {
+			p.syncStageToL1Approval(tenantCtx, principal, req)
 		}
 		data, _ := json.Marshal(map[string]any{
 			"request":      req,
@@ -383,13 +425,25 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		}, nil
 
 	case ToolDecide:
+		if err := appstorekit.RequireWriteAccess(principal); err != nil {
+			return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
+		}
 		var in DecideApprovalInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: p.scrub(err.Error())}
 		}
-		req, entry, err := p.store.Decide(in, principalUser)
+		// [P0-5] Unconditionally bind actor to authenticated principal (prevents CFO approver impersonation).
+		in.Actor = principalUser
+		var prevStage int
+		if det, err := p.store.GetDetail(tenantCtx, in.RequestID); err == nil && det != nil {
+			prevStage = det.Request.CurrentStageIndex
+		}
+		req, entry, err := p.store.Decide(tenantCtx, in, principalUser)
 		if err != nil {
 			return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
+		}
+		if req.Status == StatusPending && (req.CurrentStageIndex != prevStage || strings.EqualFold(strings.TrimSpace(in.Action), ActionResubmit)) {
+			p.syncStageToL1Approval(tenantCtx, principal, req)
 		}
 		data, _ := json.Marshal(map[string]any{
 			"request":     req,
@@ -401,6 +455,9 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		}, nil
 
 	case ToolListInbox:
+		if err := requireInternalPrincipal(principal, false); err != nil {
+			return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
+		}
 		var in ListInboxFilter
 		if len(bytes.TrimSpace(inv.Arguments)) > 0 {
 			if err := json.Unmarshal(inv.Arguments, &in); err != nil {
@@ -413,7 +470,7 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		if strings.TrimSpace(in.Scope) == "" {
 			in.Scope = "inbox"
 		}
-		res, err := p.store.ListInbox(in)
+		res, err := p.store.ListInbox(tenantCtx, in)
 		if err != nil {
 			return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
 		}
@@ -425,13 +482,16 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		}, nil
 
 	case ToolGetDetail:
+		if err := requireInternalPrincipal(principal, false); err != nil {
+			return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
+		}
 		var in struct {
 			RequestID string `json:"request_id"`
 		}
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: p.scrub(err.Error())}
 		}
-		det, err := p.store.GetDetail(in.RequestID)
+		det, err := p.store.GetDetail(tenantCtx, in.RequestID)
 		if err != nil {
 			return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
 		}
@@ -450,10 +510,20 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 				return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: p.scrub(err.Error())}
 			}
 		}
-		if strings.TrimSpace(in.Actor) == "" {
+		if in.AutoRemind {
+			if err := appstorekit.RequireWriteAccess(principal); err != nil {
+				return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
+			}
 			in.Actor = principalUser
+		} else {
+			if err := requireInternalPrincipal(principal, false); err != nil {
+				return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
+			}
+			if strings.TrimSpace(in.Actor) == "" {
+				in.Actor = principalUser
+			}
 		}
-		rep, err := p.store.CheckSLAAndAudit(in)
+		rep, err := p.store.CheckSLAAndAudit(tenantCtx, in)
 		if err != nil {
 			return &extsdk.ToolResult{Content: p.scrub(err.Error()), IsError: true}, nil
 		}
@@ -473,6 +543,9 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 }
 
 func requireInternalPrincipal(principal extsdk.Principal, write bool) error {
+	if write {
+		return appstorekit.RequireWriteAccess(principal)
+	}
 	if strings.TrimSpace(principal.UserID) == "" {
 		return ErrUnauthorized
 	}
@@ -480,20 +553,19 @@ func requireInternalPrincipal(principal extsdk.Principal, write bool) error {
 	if principal.IsPublicChannelPrincipal() || role == "channel_public" || role == "guest" {
 		return ErrForbidden
 	}
-	if write && role != "" && !principal.HasMinRole(extsdk.RoleMember) {
-		return ErrForbidden
-	}
-	return nil
+	return appstorekit.RequireReadAccess(principal)
 }
 
 func (p *Plugin) jsonError(err error) wireclient.HTTPInvokeResult {
 	var status int
 	var code, msg string
 	switch {
-	case errors.Is(err, ErrUnauthorized):
+	case errors.Is(err, ErrUnauthorized), errors.Is(err, appstorekit.ErrUnauthenticated):
 		status, code, msg = http.StatusUnauthorized, "UNAUTHORIZED", "登录状态已失效，请刷新工作台后重试"
-	case errors.Is(err, ErrForbidden):
+	case errors.Is(err, ErrForbidden), errors.Is(err, appstorekit.ErrForbidden), errors.Is(err, appstorekit.ErrPublicChannelWriteDenied):
 		status, code, msg = http.StatusForbidden, "FORBIDDEN", "当前账号没有执行该操作的权限"
+	case errors.Is(err, appstorekit.ErrMissingTenantScope):
+		status, code, msg = http.StatusBadRequest, "MISSING_TENANT_SCOPE", "缺少组织或空间上下文（org_id / space_id）"
 	case errors.Is(err, ErrSelfApprovalForbidden):
 		status, code, msg = http.StatusForbidden, "SELF_APPROVAL_FORBIDDEN", "根据公司风控规则，发起人禁止审批自己的申请单"
 	case errors.Is(err, ErrNotAssignedApprover):
@@ -530,7 +602,7 @@ func normalizeHTTPPath(raw string) string {
 	return path.Clean(p)
 }
 
-func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
+func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 	rawPath := strings.TrimSpace(req.Path)
 	if rawPath == "" {
@@ -591,14 +663,25 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			"pending_approvals": p.store.PendingCount(),
 		}), nil
 
+	// --- Mobile Tone IR Summary ---
+	case len(segs) == 2 && segs[0] == "mobile" && segs[1] == "summary":
+		if method != http.MethodGet {
+			return wireclient.JSONResponse(http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}), nil
+		}
+		return p.handleMobileSummary(ctx, req.Principal, q), nil
+
 	// --- Templates ---
 	case len(segs) == 1 && segs[0] == "templates":
 		if method == http.MethodGet {
 			if err := requireInternalPrincipal(req.Principal, false); err != nil {
 				return p.jsonError(err), nil
 			}
+			tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+			if err != nil {
+				return p.jsonError(err), nil
+			}
 			activeOnly := q.Get("active_only") == "true"
-			templates, err := p.store.ListTemplates(activeOnly)
+			templates, err := p.store.ListTemplates(tenantCtx, activeOnly)
 			if err != nil {
 				return p.jsonError(err), nil
 			}
@@ -610,11 +693,15 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			if err := requireInternalPrincipal(req.Principal, true); err != nil {
 				return p.jsonError(err), nil
 			}
+			tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+			if err != nil {
+				return p.jsonError(err), nil
+			}
 			var in UpsertTemplateInput
 			if err := json.Unmarshal(req.Body, &in); err != nil {
 				return p.jsonError(fmt.Errorf("%w: invalid template payload", ErrInvalidInput)), nil
 			}
-			tpl, err := p.store.UpsertTemplate(in, req.Principal.UserID)
+			tpl, err := p.store.UpsertTemplate(tenantCtx, in, req.Principal.UserID)
 			if err != nil {
 				return p.jsonError(err), nil
 			}
@@ -629,11 +716,15 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			if err := requireInternalPrincipal(req.Principal, false); err != nil {
 				return p.jsonError(err), nil
 			}
+			tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+			if err != nil {
+				return p.jsonError(err), nil
+			}
 			scope := q.Get("scope")
 			if scope == "" {
 				scope = "inbox"
 			}
-			res, err := p.store.ListInbox(ListInboxFilter{
+			res, err := p.store.ListInbox(tenantCtx, ListInboxFilter{
 				Actor:    req.Principal.UserID,
 				Scope:    scope,
 				Status:   q.Get("status"),
@@ -649,15 +740,22 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			if err := requireInternalPrincipal(req.Principal, true); err != nil {
 				return p.jsonError(err), nil
 			}
+			tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+			if err != nil {
+				return p.jsonError(err), nil
+			}
 			var in SubmitApprovalInput
 			if err := json.Unmarshal(req.Body, &in); err != nil {
 				return p.jsonError(fmt.Errorf("%w: invalid approval submit payload", ErrInvalidInput)), nil
 			}
-			// Enforce authenticated principal as applicant on REST workbench (prevents applicant spoofing).
+			// [P0-5] Unconditionally enforce authenticated principal as applicant.
 			in.Applicant = req.Principal.UserID
-			created, dedup, err := p.store.Submit(in, req.Principal.UserID)
+			created, dedup, err := p.store.Submit(tenantCtx, in, req.Principal.UserID)
 			if err != nil {
 				return p.jsonError(err), nil
+			}
+			if !dedup {
+				p.syncStageToL1Approval(tenantCtx, req.Principal, created)
 			}
 			status := http.StatusCreated
 			if dedup {
@@ -674,7 +772,11 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if err := requireInternalPrincipal(req.Principal, false); err != nil {
 			return p.jsonError(err), nil
 		}
-		det, err := p.store.GetDetail(segs[1])
+		tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
+			return p.jsonError(err), nil
+		}
+		det, err := p.store.GetDetail(tenantCtx, segs[1])
 		if err != nil {
 			return p.jsonError(err), nil
 		}
@@ -683,6 +785,10 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 	// --- Decide / Resubmit on a Request ---
 	case len(segs) == 3 && segs[0] == "requests" && (segs[2] == "decide" || segs[2] == "resubmit") && method == http.MethodPost:
 		if err := requireInternalPrincipal(req.Principal, true); err != nil {
+			return p.jsonError(err), nil
+		}
+		tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
 			return p.jsonError(err), nil
 		}
 		var in DecideApprovalInput
@@ -695,11 +801,18 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if segs[2] == "resubmit" {
 			in.Action = ActionResubmit
 		}
-		// Strictly bind REST actor to authenticated principal (prevents approver impersonation).
+		// [P0-5] Unconditionally bind REST actor to authenticated principal (prevents approver impersonation).
 		in.Actor = req.Principal.UserID
-		updated, entry, err := p.store.Decide(in, req.Principal.UserID)
+		var prevStage int
+		if det, err := p.store.GetDetail(tenantCtx, in.RequestID); err == nil && det != nil {
+			prevStage = det.Request.CurrentStageIndex
+		}
+		updated, entry, err := p.store.Decide(tenantCtx, in, req.Principal.UserID)
 		if err != nil {
 			return p.jsonError(err), nil
+		}
+		if updated.Status == StatusPending && (updated.CurrentStageIndex != prevStage || strings.EqualFold(strings.TrimSpace(in.Action), ActionResubmit)) {
+			p.syncStageToL1Approval(tenantCtx, req.Principal, updated)
 		}
 		return wireclient.JSONResponse(http.StatusOK, map[string]any{
 			"request":     updated,
@@ -711,6 +824,10 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if err := requireInternalPrincipal(req.Principal, method == http.MethodPost); err != nil {
 			return p.jsonError(err), nil
 		}
+		tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
+			return p.jsonError(err), nil
+		}
 		autoRemind := q.Get("auto_remind") == "true"
 		if method == http.MethodPost && len(bytes.TrimSpace(req.Body)) > 0 {
 			var bodyIn CheckSLAAndAuditInput
@@ -718,7 +835,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 				autoRemind = bodyIn.AutoRemind
 			}
 		}
-		rep, err := p.store.CheckSLAAndAudit(CheckSLAAndAuditInput{
+		rep, err := p.store.CheckSLAAndAudit(tenantCtx, CheckSLAAndAuditInput{
 			RequestID:  q.Get("request_id"),
 			AutoRemind: autoRemind,
 			Actor:      req.Principal.UserID,

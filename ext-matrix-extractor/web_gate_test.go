@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 func TestWebStaticAssetsServing_AndSecurityAndToneUIGates(t *testing.T) {
@@ -166,17 +167,17 @@ func TestMigrationsSQL_IdempotentIsolated(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations: %v", err)
 	}
-	if len(migrations) == 0 {
-		t.Fatal("expected at least 1 embedded SQL migration")
+	if len(migrations) < 2 {
+		t.Fatalf("expected >= 2 embedded SQL migrations, got %d", len(migrations))
+	}
+	if err := appstorekit.AuditRLSMigrations(AppMatrixSchemaName, migrations, AppMatrixTableNames); err != nil {
+		t.Fatalf("AuditRLSMigrations failed: %v", err)
 	}
 
 	crossSchemaFKRe := regexp.MustCompile(`(?i)REFERENCES\s+[a-z0-9_]+\.[a-z0-9_]+`)
 	var combined strings.Builder
 	for _, m := range migrations {
 		upper := strings.ToUpper(m.SQL)
-		if strings.Contains(upper, "CREATE SCHEMA") {
-			t.Fatalf("migration %s must not contain CREATE SCHEMA", m.Name)
-		}
 		if strings.Contains(strings.ToLower(m.SQL), "public.") {
 			t.Fatalf("migration %s must not reference public.", m.Name)
 		}
@@ -241,10 +242,12 @@ func TestL2HTTPRoutes_PrefixStripping_CreatePatchCell_AndTransparentFrameRewrite
 			{DocID: "d2", Filename: "报价B.pdf", Content: "乙方：宏远机电\n含税总价：¥180,000.00\n付款周期：月结90天"},
 		},
 	})
+	member := testMatrixMemberPrincipal("usr_l2", "org_demo", "sp_procurement")
 	rCreate := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Method: http.MethodPost,
-		Path:   "/api/v1/ext/routes/ext-matrix-extractor/matrices",
-		Body:   createBody,
+		Method:    http.MethodPost,
+		Path:      "/api/v1/ext/routes/ext-matrix-extractor/matrices",
+		Body:      createBody,
+		Principal: member,
 	})
 	if rCreate.StatusCode != http.StatusCreated {
 		t.Fatalf("POST /matrices expected 201, got %d body=%s", rCreate.StatusCode, string(rCreate.Body))
@@ -267,9 +270,10 @@ func TestL2HTTPRoutes_PrefixStripping_CreatePatchCell_AndTransparentFrameRewrite
 		EditedBy:         "法务复核",
 	})
 	rPatch := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Method: http.MethodPatch,
-		Path:   "/api/v1/ext/routes/ext-matrix-extractor/matrices/mtx_l2_http/cells",
-		Body:   patchBody,
+		Method:    http.MethodPatch,
+		Path:      "/api/v1/ext/routes/ext-matrix-extractor/matrices/mtx_l2_http/cells",
+		Body:      patchBody,
+		Principal: member,
 	})
 	if rPatch.StatusCode != http.StatusOK {
 		t.Fatalf("PATCH /matrices/{id}/cells expected 200, got %d body=%s", rPatch.StatusCode, string(rPatch.Body))
@@ -284,9 +288,10 @@ func TestL2HTTPRoutes_PrefixStripping_CreatePatchCell_AndTransparentFrameRewrite
 
 	// Re-audit via prefixed POST /matrices/{id}/audit confirms high-risk finding cleared
 	rAudit := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Method: http.MethodPost,
-		Path:   "/api/v1/ext/routes/ext-matrix-extractor/matrices/mtx_l2_http/audit",
-		Body:   json.RawMessage(`{"include_default_rules":true}`),
+		Method:    http.MethodPost,
+		Path:      "/api/v1/ext/routes/ext-matrix-extractor/matrices/mtx_l2_http/audit",
+		Body:      json.RawMessage(`{"include_default_rules":true}`),
+		Principal: member,
 	})
 	if rAudit.StatusCode != http.StatusOK {
 		t.Fatalf("POST /audit status=%d body=%s", rAudit.StatusCode, string(rAudit.Body))
@@ -301,9 +306,10 @@ func TestL2HTTPRoutes_PrefixStripping_CreatePatchCell_AndTransparentFrameRewrite
 
 	// 4. Prefixed export route works for markdown
 	rExp := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Method: http.MethodGet,
-		Path:   "/api/v1/ext/routes/ext-matrix-extractor/matrices/mtx_l2_http/export",
-		Query:  "format=markdown",
+		Method:    http.MethodGet,
+		Path:      "/api/v1/ext/routes/ext-matrix-extractor/matrices/mtx_l2_http/export",
+		Query:     "format=markdown",
+		Principal: member,
 	})
 	if rExp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /export status=%d body=%s", rExp.StatusCode, string(rExp.Body))

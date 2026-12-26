@@ -12,6 +12,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 const (
@@ -35,6 +36,7 @@ type Config struct {
 	SocketPath              string
 	Token                   string
 	DatabaseURL             string
+	DevEphemeral            bool
 	HeartbeatInterval       time.Duration
 	DefaultPassThresholdBps int
 	MaxPayloadBytes         int
@@ -53,7 +55,8 @@ type Plugin struct {
 	closeOnce sync.Once
 }
 
-// NewPlugin validates the embedded ManifestV2 and initializes the plugin with PG17 or in-memory storage.
+// NewPlugin validates the embedded ManifestV2 and initializes the plugin with PG17 or explicit DevEphemeral storage.
+// Production boot is fail-closed: Store or DatabaseURL is required unless DevEphemeral is true.
 func NewPlugin(cfg Config) (*Plugin, error) {
 	m, err := extsdk.ParseManifestV2(embeddedManifest)
 	if err != nil {
@@ -100,11 +103,13 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 			pgStore, pgErr := NewPGStore(initCtx, cfg.DatabaseURL, storeCfg)
 			cancel()
 			if pgErr != nil {
-				return nil, fmt.Errorf("init %s pg17 store: %w", AppExamBenchSchemaName, pgErr)
+				return nil, fmt.Errorf("init %s pg17 store: %s", AppExamBenchSchemaName, scrubSecrets(pgErr.Error(), cfg.DatabaseURL, cfg.Token))
 			}
 			store = pgStore
-		} else {
+		} else if cfg.DevEphemeral {
 			store = NewMemStore(storeCfg)
+		} else {
+			return nil, fmt.Errorf("ext-ai-exam-bench: %w", appstorekit.ErrDatabaseURLRequired)
 		}
 	}
 
@@ -352,7 +357,22 @@ func (p *Plugin) Dispatch(ctx context.Context, method string, params json.RawMes
 	return p.client.Dispatch(ctx, method, params)
 }
 
-func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
+func examAuthErrorResponse(err error) wireclient.HTTPInvokeResult {
+	switch {
+	case errors.Is(err, appstorekit.ErrUnauthenticated):
+		return wireclient.JSONResponse(http.StatusUnauthorized, map[string]string{"error": err.Error()})
+	case errors.Is(err, appstorekit.ErrMissingTenantScope):
+		return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": err.Error()})
+	default:
+		return wireclient.JSONResponse(http.StatusForbidden, map[string]string{"error": err.Error()})
+	}
+}
+
+func examToolAuthError(err error) (*extsdk.ToolResult, error) {
+	return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+}
+
+func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
 	if len(inv.Arguments) > p.cfg.MaxPayloadBytes {
 		return &extsdk.ToolResult{
 			Content: fmt.Sprintf("请求内容过大（%d 字节），超过上限 %d 字节。", len(inv.Arguments), p.cfg.MaxPayloadBytes),
@@ -362,11 +382,21 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 
 	switch inv.ToolName {
 	case ToolExamUpsertSuite:
+		if err := appstorekit.RequireWriteAccess(inv.Principal); err != nil {
+			return examToolAuthError(err)
+		}
+		tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, inv.Principal)
+		if err != nil {
+			return examToolAuthError(err)
+		}
 		var in UpsertSuiteInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
-		suite, err := p.store.UpsertSuite(in)
+		if strings.TrimSpace(in.CreatedBy) == "" && strings.TrimSpace(inv.Principal.UserID) != "" {
+			in.CreatedBy = inv.Principal.UserID
+		}
+		suite, err := p.store.UpsertSuite(tenantCtx, in)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
@@ -376,11 +406,21 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		return &extsdk.ToolResult{Content: summary, Data: data}, nil
 
 	case ToolExamRunExam:
+		if err := appstorekit.RequireWriteAccess(inv.Principal); err != nil {
+			return examToolAuthError(err)
+		}
+		tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, inv.Principal)
+		if err != nil {
+			return examToolAuthError(err)
+		}
 		var in RunExamInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
-		out, err := p.store.RunExam(in)
+		if strings.TrimSpace(in.Operator) == "" && strings.TrimSpace(inv.Principal.UserID) != "" {
+			in.Operator = inv.Principal.UserID
+		}
+		out, err := p.store.RunExam(tenantCtx, in)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
@@ -391,11 +431,18 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		return &extsdk.ToolResult{Content: summary, Data: data}, nil
 
 	case ToolExamCompareRuns:
+		if err := appstorekit.RequireReadAccess(inv.Principal); err != nil {
+			return examToolAuthError(err)
+		}
+		tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, inv.Principal)
+		if err != nil {
+			return examToolAuthError(err)
+		}
 		var in CompareRunsInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
-		cmp, err := p.store.CompareRuns(in)
+		cmp, err := p.store.CompareRuns(tenantCtx, in)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
@@ -403,13 +450,20 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		return &extsdk.ToolResult{Content: cmp.SummaryZH, Data: data}, nil
 
 	case ToolExamListRuns:
+		if err := appstorekit.RequireReadAccess(inv.Principal); err != nil {
+			return examToolAuthError(err)
+		}
+		tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, inv.Principal)
+		if err != nil {
+			return examToolAuthError(err)
+		}
 		var in ListRunsInput
 		if len(inv.Arguments) > 0 {
 			if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 				return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 			}
 		}
-		out, err := p.store.ListRuns(in)
+		out, err := p.store.ListRuns(tenantCtx, in)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
@@ -419,15 +473,22 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		return &extsdk.ToolResult{Content: summary, Data: data}, nil
 
 	case ToolExamGetReport:
+		if err := appstorekit.RequireReadAccess(inv.Principal); err != nil {
+			return examToolAuthError(err)
+		}
+		tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, inv.Principal)
+		if err != nil {
+			return examToolAuthError(err)
+		}
 		var in GetReportInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
-		run, err := p.store.GetRun(in.RunID)
+		run, err := p.store.GetRun(tenantCtx, in.RunID)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
-		certs, _ := p.store.ListCertifications(run.ID)
+		certs, _ := p.store.ListCertifications(tenantCtx, run.ID)
 		out := GetReportOutput{
 			Run:            run,
 			ReportMarkdown: run.ReportMarkdown,
@@ -439,11 +500,21 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 		return &extsdk.ToolResult{Content: summary, Data: data}, nil
 
 	case ToolExamCertifyGate:
+		if err := appstorekit.RequireWriteAccess(inv.Principal); err != nil {
+			return examToolAuthError(err)
+		}
+		tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, inv.Principal)
+		if err != nil {
+			return examToolAuthError(err)
+		}
 		var in CertifyGateInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL)}
 		}
-		rec, err := p.store.CertifyGate(in)
+		if strings.TrimSpace(in.CertifiedBy) == "" && strings.TrimSpace(inv.Principal.UserID) != "" {
+			in.CertifiedBy = inv.Principal.UserID
+		}
+		rec, err := p.store.CertifyGate(tenantCtx, in)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.Token, p.cfg.DatabaseURL), IsError: true}, nil
 		}
@@ -462,6 +533,10 @@ func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*ext
 func httpErrorResponse(err error, secrets ...string) wireclient.HTTPInvokeResult {
 	status := http.StatusBadRequest
 	switch {
+	case errors.Is(err, appstorekit.ErrUnauthenticated):
+		status = http.StatusUnauthorized
+	case errors.Is(err, appstorekit.ErrForbidden), errors.Is(err, appstorekit.ErrPublicChannelWriteDenied):
+		status = http.StatusForbidden
 	case errors.Is(err, ErrSuiteNotFound), errors.Is(err, ErrRunNotFound):
 		status = http.StatusNotFound
 	case errors.Is(err, ErrIncompatibleRuns):

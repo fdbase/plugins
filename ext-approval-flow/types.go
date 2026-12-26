@@ -176,6 +176,7 @@ type ApprovalRequest struct {
 	Attachments       []string        `json:"attachments,omitempty"`
 	AllowSelfApprove  bool            `json:"allow_self_approve"`
 	IdempotencyKey    string          `json:"idempotency_key,omitempty"`
+	L1ApprovalID      string          `json:"l1_approval_id,omitempty"`
 	Status            string          `json:"status"`
 	CurrentStageIndex int             `json:"current_stage_index"`
 	Stages            []StageInstance `json:"stages"`

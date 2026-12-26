@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 func TestWebStaticAssetsServing_AndSecurityAndToneUIGates(t *testing.T) {
@@ -164,9 +165,6 @@ func TestMigrationsSQL_IdempotentIsolatedNoFloatMoney(t *testing.T) {
 	var combined strings.Builder
 	for _, m := range migrations {
 		upper := strings.ToUpper(m.SQL)
-		if strings.Contains(upper, "CREATE SCHEMA") {
-			t.Fatalf("migration %s must not contain CREATE SCHEMA", m.Name)
-		}
 		if strings.Contains(strings.ToLower(m.SQL), "public.") {
 			t.Fatalf("migration %s must not reference public.", m.Name)
 		}
@@ -191,6 +189,9 @@ func TestMigrationsSQL_IdempotentIsolatedNoFloatMoney(t *testing.T) {
 		if !strings.Contains(allSQL, tbl) {
 			t.Fatalf("migrations missing expected table %q", tbl)
 		}
+	}
+	if err := appstorekit.AuditRLSMigrations(AppCockpitSchemaName, migrations, AppCockpitTableNames); err != nil {
+		t.Fatalf("AuditRLSMigrations failed: %v", err)
 	}
 }
 

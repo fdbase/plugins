@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/fdbase/plugins/ext-tencent-meeting/normalizer"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 type memorySnapshot struct {
@@ -105,16 +106,36 @@ func (s *MemoryStore) persistLocked() error {
 	return os.Rename(tmp, s.jsonPath)
 }
 
-func (s *MemoryStore) UpsertSyncBinding(_ context.Context, b SyncBinding) (SyncBinding, error) {
-	space := strings.TrimSpace(b.SpaceSlug)
+func memTenantFromCtx(ctx context.Context, orgHint, spaceHint string) (string, string) {
+	org := strings.TrimSpace(orgHint)
+	space := strings.TrimSpace(spaceHint)
+	if scope, ok := appstorekit.TenantFromContext(ctx); ok {
+		if org == "" {
+			org = scope.OrgID
+		}
+		if space == "" {
+			space = scope.SpaceID
+		}
+	}
+	return org, space
+}
+
+func (s *MemoryStore) UpsertSyncBinding(ctx context.Context, b SyncBinding) (SyncBinding, error) {
+	org, space := memTenantFromCtx(ctx, b.OrgID, firstNonEmptyStr(b.SpaceSlug, b.SpaceID))
 	if space == "" {
 		return SyncBinding{}, fmt.Errorf("%w: space_slug is required", ErrInvalidInput)
 	}
+	b.OrgID = org
+	b.SpaceID = space
 	now := time.Now().UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	existing, exists := s.bindings[space]
+	key := bindingKey(org, space)
+	existing, exists := s.bindings[key]
+	if !exists && org != "" {
+		existing, exists = s.bindings[space]
+	}
 	if exists {
 		if b.ID == "" {
 			b.ID = existing.ID
@@ -140,17 +161,41 @@ func (s *MemoryStore) UpsertSyncBinding(_ context.Context, b SyncBinding) (SyncB
 	}
 	b.ConfigMeta = sanitizeConfigMeta(b.ConfigMeta)
 	b.UpdatedAt = now
-	s.bindings[space] = b
+	s.bindings[key] = b
 	if err := s.persistLocked(); err != nil {
 		return SyncBinding{}, err
 	}
 	return b, nil
 }
 
-func (s *MemoryStore) GetSyncBinding(_ context.Context, spaceSlug string) (*SyncBinding, error) {
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func bindingKey(orgID, spaceSlug string) string {
+	if orgID != "" {
+		return orgID + "::" + spaceSlug
+	}
+	return spaceSlug
+}
+
+func (s *MemoryStore) GetSyncBinding(ctx context.Context, spaceSlug string) (*SyncBinding, error) {
+	org, space := memTenantFromCtx(ctx, "", spaceSlug)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	b, ok := s.bindings[strings.TrimSpace(spaceSlug)]
+	if org != "" {
+		if b, ok := s.bindings[bindingKey(org, space)]; ok {
+			cp := b
+			return &cp, nil
+		}
+		return nil, ErrNotFound
+	}
+	b, ok := s.bindings[space]
 	if !ok {
 		return nil, ErrNotFound
 	}
@@ -158,19 +203,26 @@ func (s *MemoryStore) GetSyncBinding(_ context.Context, spaceSlug string) (*Sync
 	return &cp, nil
 }
 
-func (s *MemoryStore) ListSyncBindings(_ context.Context) ([]SyncBinding, error) {
+func (s *MemoryStore) ListSyncBindings(ctx context.Context) ([]SyncBinding, error) {
+	org, space := memTenantFromCtx(ctx, "", "")
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]SyncBinding, 0, len(s.bindings))
 	for _, b := range s.bindings {
+		if org != "" && b.OrgID != org {
+			continue
+		}
+		if space != "" && b.SpaceSlug != space && b.SpaceID != space {
+			continue
+		}
 		out = append(out, b)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].SpaceSlug < out[j].SpaceSlug })
 	return out, nil
 }
 
-func (s *MemoryStore) SetQuotaBlockedUntil(_ context.Context, spaceSlug string, until time.Time) error {
-	space := strings.TrimSpace(spaceSlug)
+func (s *MemoryStore) SetQuotaBlockedUntil(ctx context.Context, spaceSlug string, until time.Time) error {
+	org, space := memTenantFromCtx(ctx, "", spaceSlug)
 	if space == "" {
 		space = "default"
 	}
@@ -178,10 +230,13 @@ func (s *MemoryStore) SetQuotaBlockedUntil(_ context.Context, spaceSlug string, 
 	u := until.UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, ok := s.bindings[space]
+	key := bindingKey(org, space)
+	b, ok := s.bindings[key]
 	if !ok {
 		b = SyncBinding{
 			ID:        newID("bnd"),
+			OrgID:     org,
+			SpaceID:   space,
 			SpaceSlug: space,
 			AuthMode:  "tmeet_cli",
 			CreatedAt: now,
@@ -190,16 +245,20 @@ func (s *MemoryStore) SetQuotaBlockedUntil(_ context.Context, spaceSlug string, 
 	b.QuotaBlockedUntil = &u
 	b.Status = "quota_blocked"
 	b.UpdatedAt = now
-	s.bindings[space] = b
+	s.bindings[key] = b
 	return s.persistLocked()
 }
 
-func (s *MemoryStore) findAliasLocked(spaceSlug, canonicalKey, recordFileID, sharingID string) *MeetingImportRecord {
+func (s *MemoryStore) findAliasLocked(orgID, spaceSlug, canonicalKey, recordFileID, sharingID string) *MeetingImportRecord {
+	org := strings.TrimSpace(orgID)
 	space := strings.TrimSpace(spaceSlug)
 	ck := strings.TrimSpace(canonicalKey)
 	rf := strings.TrimSpace(recordFileID)
 	sh := strings.TrimSpace(sharingID)
 	for _, rec := range s.meetings {
+		if org != "" && rec.OrgID != org {
+			continue
+		}
 		if space != "" && rec.SpaceSlug != space {
 			continue
 		}
@@ -219,21 +278,19 @@ func (s *MemoryStore) findAliasLocked(spaceSlug, canonicalKey, recordFileID, sha
 	return nil
 }
 
-func (s *MemoryStore) FindMeetingByAlias(_ context.Context, spaceSlug, canonicalKey, recordFileID, sharingID string) (*MeetingImportRecord, error) {
+func (s *MemoryStore) FindMeetingByAlias(ctx context.Context, spaceSlug, canonicalKey, recordFileID, sharingID string) (*MeetingImportRecord, error) {
+	org, space := memTenantFromCtx(ctx, "", spaceSlug)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rec := s.findAliasLocked(spaceSlug, canonicalKey, recordFileID, sharingID)
+	rec := s.findAliasLocked(org, space, canonicalKey, recordFileID, sharingID)
 	if rec == nil {
 		return nil, ErrNotFound
 	}
 	return rec, nil
 }
 
-func (s *MemoryStore) UpsertMeetingImport(_ context.Context, spaceSlug string, payload normalizer.CanonicalMeetingPayload, force bool) (UpsertMeetingResult, error) {
-	space := strings.TrimSpace(spaceSlug)
-	if space == "" {
-		space = strings.TrimSpace(payload.SpaceSlug)
-	}
+func (s *MemoryStore) UpsertMeetingImport(ctx context.Context, spaceSlug string, payload normalizer.CanonicalMeetingPayload, force bool) (UpsertMeetingResult, error) {
+	org, space := memTenantFromCtx(ctx, "", firstNonEmptyStr(spaceSlug, payload.SpaceSlug))
 	if space == "" {
 		space = "default"
 	}
@@ -244,7 +301,7 @@ func (s *MemoryStore) UpsertMeetingImport(_ context.Context, spaceSlug string, p
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	existing := s.findAliasLocked(space, payload.DedupeKey, payload.ExternalIDs.RecordFileID, payload.ExternalIDs.SharingID)
+	existing := s.findAliasLocked(org, space, payload.DedupeKey, payload.ExternalIDs.RecordFileID, payload.ExternalIDs.SharingID)
 	var existingPayload *normalizer.CanonicalMeetingPayload
 	if existing != nil {
 		p := existing.Payload
@@ -260,6 +317,8 @@ func (s *MemoryStore) UpsertMeetingImport(_ context.Context, spaceSlug string, p
 	if existing == nil {
 		rec := MeetingImportRecord{
 			ID:            newID("mtg"),
+			OrgID:         org,
+			SpaceID:       space,
 			SpaceSlug:     space,
 			CanonicalKey:  merged.Merged.DedupeKey,
 			RecordFileID:  merged.Merged.ExternalIDs.RecordFileID,
@@ -302,18 +361,26 @@ func (s *MemoryStore) UpsertMeetingImport(_ context.Context, spaceSlug string, p
 	return UpsertMeetingResult{Record: rec, Action: merged.Action, Changed: merged.Changed}, nil
 }
 
-func (s *MemoryStore) GetMeetingImport(_ context.Context, id string) (*MeetingImportRecord, error) {
+func (s *MemoryStore) GetMeetingImport(ctx context.Context, id string) (*MeetingImportRecord, error) {
+	org, space := memTenantFromCtx(ctx, "", "")
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rec, ok := s.meetings[strings.TrimSpace(id)]
 	if !ok {
 		return nil, ErrNotFound
 	}
+	if org != "" && rec.OrgID != org {
+		return nil, ErrNotFound
+	}
+	if space != "" && rec.SpaceSlug != space && rec.SpaceID != space {
+		return nil, ErrNotFound
+	}
 	cp := rec
 	return &cp, nil
 }
 
-func (s *MemoryStore) ListMeetingImports(_ context.Context, filter ListMeetingsFilter) ([]MeetingImportRecord, string, error) {
+func (s *MemoryStore) ListMeetingImports(ctx context.Context, filter ListMeetingsFilter) ([]MeetingImportRecord, string, error) {
+	org, space := memTenantFromCtx(ctx, filter.OrgID, firstNonEmptyStr(filter.SpaceID, filter.SpaceSlug))
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -328,11 +395,13 @@ func (s *MemoryStore) ListMeetingImports(_ context.Context, filter ListMeetingsF
 		}
 	}
 	query := strings.ToLower(strings.TrimSpace(filter.Query))
-	space := strings.TrimSpace(filter.SpaceSlug)
 
 	all := make([]MeetingImportRecord, 0, len(s.meetings))
 	for _, rec := range s.meetings {
-		if space != "" && rec.SpaceSlug != space {
+		if org != "" && rec.OrgID != org {
+			continue
+		}
+		if space != "" && rec.SpaceSlug != space && rec.SpaceID != space {
 			continue
 		}
 		if query != "" && !matchesMeetingQuery(rec, query) {
@@ -440,7 +509,13 @@ func (s *MemoryStore) UpdateWebhookEventStatus(_ context.Context, traceID, statu
 	return s.persistLocked()
 }
 
-func (s *MemoryStore) CreateIngestJob(_ context.Context, job IngestJobRecord) (IngestJobRecord, error) {
+func (s *MemoryStore) CreateIngestJob(ctx context.Context, job IngestJobRecord) (IngestJobRecord, error) {
+	org, space := memTenantFromCtx(ctx, job.OrgID, firstNonEmptyStr(job.SpaceID, job.SpaceSlug))
+	job.OrgID = org
+	if space != "" {
+		job.SpaceID = space
+		job.SpaceSlug = space
+	}
 	now := time.Now().UTC()
 	if strings.TrimSpace(job.ID) == "" {
 		job.ID = newID("job")
@@ -485,16 +560,19 @@ func (s *MemoryStore) GetIngestJob(_ context.Context, id string) (*IngestJobReco
 	return &cp, nil
 }
 
-func (s *MemoryStore) ListIngestJobs(_ context.Context, spaceSlug string, limit int) ([]IngestJobRecord, error) {
+func (s *MemoryStore) ListIngestJobs(ctx context.Context, spaceSlug string, limit int) ([]IngestJobRecord, error) {
+	org, space := memTenantFromCtx(ctx, "", spaceSlug)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
-	space := strings.TrimSpace(spaceSlug)
 	out := make([]IngestJobRecord, 0, len(s.jobs))
 	for _, j := range s.jobs {
-		if space != "" && j.SpaceSlug != space {
+		if org != "" && j.OrgID != org {
+			continue
+		}
+		if space != "" && j.SpaceSlug != space && j.SpaceID != space {
 			continue
 		}
 		out = append(out, j)

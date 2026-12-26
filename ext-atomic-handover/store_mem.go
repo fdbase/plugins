@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,26 +10,31 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
-type persistedState struct {
-	Version int                        `json:"version"`
-	Plans   map[string]*HandoverPlan   `json:"plans"`
-	Assets  map[string]*LiveAssetState `json:"assets"`
+type tenantHandoverState struct {
+	Plans  map[string]*HandoverPlan   `json:"plans"`
+	Assets map[string]*LiveAssetState `json:"assets"`
 }
 
-// HandoverStore manages handover plans and live asset ownership states with
+type persistedState struct {
+	Version int                             `json:"version"`
+	Tenants map[string]*tenantHandoverState `json:"tenants,omitempty"`
+}
+
+// HandoverStore manages per-tenant handover plans and live asset ownership states with
 // sync.RWMutex concurrency protection and optional atomic JSON file persistence.
 type HandoverStore struct {
 	mu        sync.RWMutex
 	stateFile string
-	plans     map[string]*HandoverPlan
-	assets    map[string]*LiveAssetState
+	tenants   map[string]*tenantHandoverState
 }
 
 var _ HandoverStorage = (*HandoverStore)(nil)
 
-// NewHandoverStore creates an in-memory store, optionally backed by an atomic local JSON file.
+// NewHandoverStore creates a tenant-partitioned in-memory store, optionally backed by an atomic local JSON file.
 func NewHandoverStore(stateFile string) (*HandoverStore, error) {
 	cleaned, err := validateStatePath(stateFile)
 	if err != nil {
@@ -37,8 +43,7 @@ func NewHandoverStore(stateFile string) (*HandoverStore, error) {
 
 	s := &HandoverStore{
 		stateFile: cleaned,
-		plans:     make(map[string]*HandoverPlan),
-		assets:    make(map[string]*LiveAssetState),
+		tenants:   make(map[string]*tenantHandoverState),
 	}
 
 	if cleaned != "" {
@@ -60,6 +65,25 @@ func (s *HandoverStore) Mode() string {
 // Close is a safe no-op for the local memory/JSON fallback store.
 func (s *HandoverStore) Close() {}
 
+func (s *HandoverStore) getOrCreateTenantLocked(scope appstorekit.TenantScope) *tenantHandoverState {
+	key := handoverTenantKey(scope)
+	ts, ok := s.tenants[key]
+	if !ok {
+		ts = &tenantHandoverState{
+			Plans:  make(map[string]*HandoverPlan),
+			Assets: make(map[string]*LiveAssetState),
+		}
+		s.tenants[key] = ts
+	}
+	if ts.Plans == nil {
+		ts.Plans = make(map[string]*HandoverPlan)
+	}
+	if ts.Assets == nil {
+		ts.Assets = make(map[string]*LiveAssetState)
+	}
+	return ts
+}
+
 func (s *HandoverStore) loadLocked() error {
 	raw, err := os.ReadFile(s.stateFile)
 	if err != nil {
@@ -75,11 +99,19 @@ func (s *HandoverStore) loadLocked() error {
 	if err := json.Unmarshal(raw, &ps); err != nil {
 		return fmt.Errorf("parse handover state file %q: %w", s.stateFile, err)
 	}
-	if ps.Plans != nil {
-		s.plans = ps.Plans
-	}
-	if ps.Assets != nil {
-		s.assets = ps.Assets
+	if ps.Tenants != nil {
+		for k, v := range ps.Tenants {
+			if v == nil {
+				continue
+			}
+			if v.Plans == nil {
+				v.Plans = make(map[string]*HandoverPlan)
+			}
+			if v.Assets == nil {
+				v.Assets = make(map[string]*LiveAssetState)
+			}
+			s.tenants[k] = v
+		}
 	}
 	return nil
 }
@@ -95,9 +127,8 @@ func (s *HandoverStore) persistLocked() error {
 	}
 
 	payload, err := json.MarshalIndent(persistedState{
-		Version: 1,
-		Plans:   s.plans,
-		Assets:  s.assets,
+		Version: 2,
+		Tenants: s.tenants,
 	}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal handover state: %w", err)
@@ -137,34 +168,58 @@ func (s *HandoverStore) persistLocked() error {
 	return nil
 }
 
-// GetPlan returns a deep copy of a plan by ID.
-func (s *HandoverStore) GetPlan(planID string) (*HandoverPlan, bool) {
+// GetPlan returns a deep copy of a tenant-scoped plan by ID.
+func (s *HandoverStore) GetPlan(_ context.Context, scope appstorekit.TenantScope, planID string) (*HandoverPlan, bool) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return nil, false
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	p, ok := s.plans[strings.TrimSpace(planID)]
+	ts, ok := s.tenants[handoverTenantKey(norm)]
+	if !ok {
+		return nil, false
+	}
+	p, ok := ts.Plans[strings.TrimSpace(planID)]
 	if !ok {
 		return nil, false
 	}
 	return deepClonePlan(p), true
 }
 
-// GetAsset returns a deep copy of a live asset state by ID.
-func (s *HandoverStore) GetAsset(assetID string) (*LiveAssetState, bool) {
+// GetAsset returns a deep copy of a tenant-scoped live asset state by ID.
+func (s *HandoverStore) GetAsset(_ context.Context, scope appstorekit.TenantScope, assetID string) (*LiveAssetState, bool) {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return nil, false
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	a, ok := s.assets[strings.TrimSpace(assetID)]
+	ts, ok := s.tenants[handoverTenantKey(norm)]
+	if !ok {
+		return nil, false
+	}
+	a, ok := ts.Assets[strings.TrimSpace(assetID)]
 	if !ok {
 		return nil, false
 	}
 	return deepCloneLiveAsset(a), true
 }
 
-// ListPlans returns summaries of all stored plans sorted by CreatedAt desc, PlanID asc.
-func (s *HandoverStore) ListPlans() []PlanListItem {
+// ListPlans returns summaries of all stored plans within the tenant sorted by CreatedAt desc, PlanID asc.
+func (s *HandoverStore) ListPlans(_ context.Context, scope appstorekit.TenantScope) []PlanListItem {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return []PlanListItem{}
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]PlanListItem, 0, len(s.plans))
-	for _, p := range s.plans {
+	ts, ok := s.tenants[handoverTenantKey(norm)]
+	if !ok {
+		return []PlanListItem{}
+	}
+	out := make([]PlanListItem, 0, len(ts.Plans))
+	for _, p := range ts.Plans {
 		out = append(out, PlanListItem{
 			PlanID:       p.PlanID,
 			HandoverType: p.HandoverType,
@@ -187,15 +242,47 @@ func (s *HandoverStore) ListPlans() []PlanListItem {
 	return out
 }
 
-// Stats returns aggregate store counters for health reporting.
-func (s *HandoverStore) Stats() StoreStats {
+// ListAssets returns all tracked live assets within the tenant sorted by AssetID asc.
+func (s *HandoverStore) ListAssets(_ context.Context, scope appstorekit.TenantScope) []LiveAssetState {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return []LiveAssetState{}
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	st := StoreStats{
-		TotalPlans:    len(s.plans),
-		TrackedAssets: len(s.assets),
+	ts, ok := s.tenants[handoverTenantKey(norm)]
+	if !ok {
+		return []LiveAssetState{}
 	}
-	for _, p := range s.plans {
+	out := make([]LiveAssetState, 0, len(ts.Assets))
+	for _, a := range ts.Assets {
+		if cp := deepCloneLiveAsset(a); cp != nil {
+			out = append(out, *cp)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].AssetID < out[j].AssetID
+	})
+	return out
+}
+
+// Stats returns tenant-scoped aggregate store counters for health & mobile summary reporting.
+func (s *HandoverStore) Stats(_ context.Context, scope appstorekit.TenantScope) StoreStats {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return StoreStats{}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ts, ok := s.tenants[handoverTenantKey(norm)]
+	if !ok {
+		return StoreStats{}
+	}
+	st := StoreStats{
+		TotalPlans:    len(ts.Plans),
+		TrackedAssets: len(ts.Assets),
+	}
+	for _, p := range ts.Plans {
 		switch p.Status {
 		case PlanStatusDraft:
 			st.DraftPlans++
@@ -210,22 +297,26 @@ func (s *HandoverStore) Stats() StoreStats {
 	return st
 }
 
-// Mutate runs fn atomically under write lock; if fn succeeds, persists to disk,
-// rolling back in-memory mutations automatically if disk persistence fails.
-func (s *HandoverStore) Mutate(fn func(plans map[string]*HandoverPlan, assets map[string]*LiveAssetState) error) error {
+// Mutate runs fn atomically under write lock scoped strictly to the tenant's partition;
+// if fn succeeds, persists to disk, rolling back in-memory mutations automatically if disk persistence fails.
+func (s *HandoverStore) Mutate(_ context.Context, scope appstorekit.TenantScope, fn func(plans map[string]*HandoverPlan, assets map[string]*LiveAssetState) error) error {
+	norm := scope.Normalized()
+	if err := norm.Validate(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	var backup []byte
 	if s.stateFile != "" {
 		backup, _ = json.Marshal(persistedState{
-			Version: 1,
-			Plans:   s.plans,
-			Assets:  s.assets,
+			Version: 2,
+			Tenants: s.tenants,
 		})
 	}
 
-	if err := fn(s.plans, s.assets); err != nil {
+	ts := s.getOrCreateTenantLocked(norm)
+	if err := fn(ts.Plans, ts.Assets); err != nil {
 		return err
 	}
 
@@ -233,14 +324,10 @@ func (s *HandoverStore) Mutate(fn func(plans map[string]*HandoverPlan, assets ma
 		if len(backup) > 0 {
 			var restored persistedState
 			if uErr := json.Unmarshal(backup, &restored); uErr == nil {
-				if restored.Plans == nil {
-					restored.Plans = make(map[string]*HandoverPlan)
+				if restored.Tenants == nil {
+					restored.Tenants = make(map[string]*tenantHandoverState)
 				}
-				if restored.Assets == nil {
-					restored.Assets = make(map[string]*LiveAssetState)
-				}
-				s.plans = restored.Plans
-				s.assets = restored.Assets
+				s.tenants = restored.Tenants
 			}
 		}
 		return err

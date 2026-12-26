@@ -14,7 +14,28 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
+
+func testHandoverScope() appstorekit.TenantScope {
+	return appstorekit.TenantScope{OrgID: "org_acme", SpaceID: "sp_hr"}
+}
+
+func testHandoverPrincipal(userID, role string) extsdk.Principal {
+	if userID == "" {
+		userID = "hr_admin"
+	}
+	if role == "" {
+		role = extsdk.RoleMember
+	}
+	return extsdk.Principal{
+		UserID:    userID,
+		OrgID:     "org_acme",
+		SpaceSlug: "sp_hr",
+		Role:      role,
+		Scopes:    []string{"space:read", "space:write"},
+	}
+}
 
 func fixedClock(start time.Time) func() time.Time {
 	var mu sync.Mutex
@@ -259,7 +280,7 @@ func TestDryRunPlan_RiskDetection_AndBlockingGuardrails(t *testing.T) {
 			{ID: "ord_dup", Type: AssetOrder, Title: "超期大单 A（重复录入）", Status: "overdue", AmountCents: 9_000_000, OverdueDays: 20},
 			{ID: "cust_other", Type: AssetCustomer, Title: "他人名下客户", OwnerID: "emp_wang"},
 		},
-	}, extsdk.Principal{UserID: "hr_01"})
+	}, testHandoverPrincipal("hr_01", extsdk.RoleMember))
 	if res.IsError {
 		t.Fatalf("create_plan unexpected error: %s", res.Content)
 	}
@@ -288,7 +309,7 @@ func TestDryRunPlan_RiskDetection_AndBlockingGuardrails(t *testing.T) {
 	execRes := invokeTool(t, plug, ToolExecute, ExecutePlanRequest{
 		PlanID:   blockedPlan.PlanID,
 		Executor: "hr_01",
-	}, extsdk.Principal{UserID: "hr_01"})
+	}, testHandoverPrincipal("hr_01", extsdk.RoleMember))
 	if !execRes.IsError {
 		t.Fatalf("expected error executing blocked plan, got success: %s", execRes.Content)
 	}
@@ -299,7 +320,7 @@ func TestDryRunPlan_RiskDetection_AndBlockingGuardrails(t *testing.T) {
 		Assets: []AssetItem{
 			{ID: "ord_orphan", Type: AssetOrder, Title: "无人承接大单", Status: "overdue", AmountCents: 8_000_000, OverdueDays: 10},
 		},
-	}, extsdk.Principal{UserID: "hr_01"})
+	}, testHandoverPrincipal("hr_01", extsdk.RoleMember))
 	var unassignedPlan HandoverPlan
 	_ = json.Unmarshal(unassignedRes.Data, &unassignedPlan)
 	if unassignedPlan.Status != PlanStatusBlocked {
@@ -340,7 +361,7 @@ func TestExecute_Idempotency_AtomicRollback_AndAuditChain(t *testing.T) {
 			AssetApproval: "mgr_zhou",
 		},
 		Assets: sampleSixTypeAssets(),
-	}, extsdk.Principal{UserID: "hr_zhang"})
+	}, testHandoverPrincipal("hr_zhang", extsdk.RoleMember))
 	if createRes.IsError {
 		t.Fatalf("create_plan failed: %s", createRes.Content)
 	}
@@ -357,7 +378,7 @@ func TestExecute_Idempotency_AtomicRollback_AndAuditChain(t *testing.T) {
 	}
 
 	// Verify dry-run did NOT mutate live asset ownership.
-	liveCust, ok := plug.store.GetAsset("cust_huasheng")
+	liveCust, ok := plug.store.GetAsset(context.Background(), testHandoverScope(), "cust_huasheng")
 	if !ok || liveCust.CurrentOwnerID != "emp_lin" {
 		t.Fatalf("dry-run should keep live owner as emp_lin, got %+v", liveCust)
 	}
@@ -367,7 +388,7 @@ func TestExecute_Idempotency_AtomicRollback_AndAuditChain(t *testing.T) {
 		PlanID:            plan.PlanID,
 		RequireWarningAck: true,
 		AckWarnings:       false,
-	}, extsdk.Principal{UserID: "hr_zhang"})
+	}, testHandoverPrincipal("hr_zhang", extsdk.RoleMember))
 	if !ackFail.IsError {
 		t.Fatalf("expected execute to fail when require_warning_ack=true without acknowledge_warnings")
 	}
@@ -378,7 +399,7 @@ func TestExecute_Idempotency_AtomicRollback_AndAuditChain(t *testing.T) {
 		IdempotencyKey:   "idem-exec-001",
 		ExpectedPlanHash: plan.PlanHash,
 		Note:             "总监审批通过",
-	}, extsdk.Principal{UserID: "hr_zhang"})
+	}, testHandoverPrincipal("hr_zhang", extsdk.RoleMember))
 	if execRes.IsError {
 		t.Fatalf("execute failed: %s", execRes.Content)
 	}
@@ -394,8 +415,8 @@ func TestExecute_Idempotency_AtomicRollback_AndAuditChain(t *testing.T) {
 	}
 
 	// Verify live asset ownership actually moved (cust -> emp_chen, approval -> mgr_zhou).
-	liveCust, _ = plug.store.GetAsset("cust_huasheng")
-	liveApr, _ := plug.store.GetAsset("apr_901")
+	liveCust, _ = plug.store.GetAsset(context.Background(), testHandoverScope(), "cust_huasheng")
+	liveApr, _ := plug.store.GetAsset(context.Background(), testHandoverScope(), "apr_901")
 	if liveCust.CurrentOwnerID != "emp_chen" || liveApr.CurrentOwnerID != "mgr_zhou" {
 		t.Fatalf("unexpected post-execute owners: cust=%q apr=%q", liveCust.CurrentOwnerID, liveApr.CurrentOwnerID)
 	}
@@ -404,7 +425,7 @@ func TestExecute_Idempotency_AtomicRollback_AndAuditChain(t *testing.T) {
 	replayRes := invokeTool(t, plug, ToolExecute, ExecutePlanRequest{
 		PlanID:         plan.PlanID,
 		IdempotencyKey: "idem-exec-001",
-	}, extsdk.Principal{UserID: "hr_zhang"})
+	}, testHandoverPrincipal("hr_zhang", extsdk.RoleMember))
 	if replayRes.IsError {
 		t.Fatalf("idempotent replay failed: %s", replayRes.Content)
 	}
@@ -418,7 +439,7 @@ func TestExecute_Idempotency_AtomicRollback_AndAuditChain(t *testing.T) {
 	conflictRes := invokeTool(t, plug, ToolExecute, ExecutePlanRequest{
 		PlanID:         plan.PlanID,
 		IdempotencyKey: "idem-exec-other",
-	}, extsdk.Principal{UserID: "hr_zhang"})
+	}, testHandoverPrincipal("hr_zhang", extsdk.RoleMember))
 	if !conflictRes.IsError {
 		t.Fatalf("expected conflict error on different idempotency key")
 	}
@@ -428,7 +449,7 @@ func TestExecute_Idempotency_AtomicRollback_AndAuditChain(t *testing.T) {
 		PlanID:         plan.PlanID,
 		Reason:         "接任人安排调整，暂缓转岗交接",
 		IdempotencyKey: "idem-rb-001",
-	}, extsdk.Principal{UserID: "vp_sales"})
+	}, testHandoverPrincipal("vp_sales", extsdk.RoleAdmin))
 	if rbRes.IsError {
 		t.Fatalf("rollback failed: %s", rbRes.Content)
 	}
@@ -439,8 +460,8 @@ func TestExecute_Idempotency_AtomicRollback_AndAuditChain(t *testing.T) {
 	}
 
 	// Verify live ownership & metadata restored completely.
-	liveCust, _ = plug.store.GetAsset("cust_huasheng")
-	liveApr, _ = plug.store.GetAsset("apr_901")
+	liveCust, _ = plug.store.GetAsset(context.Background(), testHandoverScope(), "cust_huasheng")
+	liveApr, _ = plug.store.GetAsset(context.Background(), testHandoverScope(), "apr_901")
 	if liveCust.CurrentOwnerID != "emp_lin" || liveApr.CurrentOwnerID != "emp_lin" {
 		t.Fatalf("rollback failed to restore owners: cust=%q apr=%q", liveCust.CurrentOwnerID, liveApr.CurrentOwnerID)
 	}
@@ -456,7 +477,7 @@ func TestExecute_Idempotency_AtomicRollback_AndAuditChain(t *testing.T) {
 		PlanID:         plan.PlanID,
 		Reason:         "重复点击回滚",
 		IdempotencyKey: "idem-rb-001",
-	}, extsdk.Principal{UserID: "vp_sales"})
+	}, testHandoverPrincipal("vp_sales", extsdk.RoleAdmin))
 	if rbReplay.IsError {
 		t.Fatalf("rollback replay failed: %s", rbReplay.Content)
 	}
@@ -467,7 +488,7 @@ func TestExecute_Idempotency_AtomicRollback_AndAuditChain(t *testing.T) {
 	}
 
 	// 5. Audit report preserves both execution and rollback records and passes hash-chain verification.
-	auditRes := invokeTool(t, plug, ToolGetAuditReport, AuditReportRequest{PlanID: plan.PlanID}, extsdk.Principal{})
+	auditRes := invokeTool(t, plug, ToolGetAuditReport, AuditReportRequest{PlanID: plan.PlanID}, testHandoverPrincipal("auditor_1", extsdk.RoleViewer))
 	if auditRes.IsError {
 		t.Fatalf("get_audit_report failed: %s", auditRes.Content)
 	}
@@ -505,7 +526,7 @@ func TestPlaybookCompiler_Prioritization_Citations_AndNextWeekTodos(t *testing.T
 		FromEmployee: EmployeeInfo{ID: "emp_lin", Name: "林敏", Department: "海外销售部"},
 		ToEmployee:   EmployeeInfo{ID: "emp_chen", Name: "陈浩", Department: "海外销售部"},
 		Assets:       sampleSixTypeAssets(),
-	}, extsdk.Principal{UserID: "hr_zhang"})
+	}, testHandoverPrincipal("hr_zhang", extsdk.RoleMember))
 	var plan HandoverPlan
 	_ = json.Unmarshal(createRes.Data, &plan)
 
@@ -584,7 +605,7 @@ func TestPlaybookCompiler_Prioritization_Citations_AndNextWeekTodos(t *testing.T
 				SourceRef:    "会议纪要 #MTG-2026-045",
 			},
 		},
-	}, extsdk.Principal{UserID: "emp_chen"})
+	}, testHandoverPrincipal("emp_chen", extsdk.RoleMember))
 	if pbRes.IsError {
 		t.Fatalf("generate_playbook failed: %s", pbRes.Content)
 	}
@@ -626,7 +647,7 @@ func TestPlaybookCompiler_Prioritization_Citations_AndNextWeekTodos(t *testing.T
 	}
 
 	// Confirm playbook generation appended to plan's audit trail.
-	auditRes := invokeTool(t, plug, ToolGetAuditReport, AuditReportRequest{PlanID: plan.PlanID}, extsdk.Principal{})
+	auditRes := invokeTool(t, plug, ToolGetAuditReport, AuditReportRequest{PlanID: plan.PlanID}, testHandoverPrincipal("auditor_1", extsdk.RoleViewer))
 	var audit AuditReportResult
 	_ = json.Unmarshal(auditRes.Data, &audit)
 	if !audit.ChainValid || !audit.HasPlaybook || audit.PlaybookSHA256 != pb.ContentSHA256 {
@@ -647,14 +668,14 @@ func TestLocalJSONAtomicPersistence_ReloadAcrossRestarts(t *testing.T) {
 		FromEmployee: EmployeeInfo{ID: "emp_a", Name: "张三"},
 		ToEmployee:   EmployeeInfo{ID: "emp_b", Name: "李四"},
 		Assets:       sampleSixTypeAssets(),
-	}, extsdk.Principal{UserID: "hr_1"})
+	}, testHandoverPrincipal("hr_1", extsdk.RoleMember))
 	if createRes.IsError {
 		t.Fatalf("create failed: %s", createRes.Content)
 	}
 	execRes := invokeTool(t, plug1, ToolExecute, ExecutePlanRequest{
 		PlanID:         "hdp_persist_01",
 		IdempotencyKey: "k1",
-	}, extsdk.Principal{UserID: "hr_1"})
+	}, testHandoverPrincipal("hr_1", extsdk.RoleMember))
 	if execRes.IsError {
 		t.Fatalf("execute failed: %s", execRes.Content)
 	}
@@ -667,7 +688,7 @@ func TestLocalJSONAtomicPersistence_ReloadAcrossRestarts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewPlugin 2: %v", err)
 	}
-	auditRes := invokeTool(t, plug2, ToolGetAuditReport, AuditReportRequest{PlanID: "hdp_persist_01"}, extsdk.Principal{})
+	auditRes := invokeTool(t, plug2, ToolGetAuditReport, AuditReportRequest{PlanID: "hdp_persist_01"}, testHandoverPrincipal("hr_1", extsdk.RoleMember))
 	if auditRes.IsError {
 		t.Fatalf("reloaded audit failed: %s", auditRes.Content)
 	}
@@ -676,7 +697,7 @@ func TestLocalJSONAtomicPersistence_ReloadAcrossRestarts(t *testing.T) {
 	if audit.Status != PlanStatusExecuted || !audit.ChainValid || audit.Execution.ReceiptSHA256 != execOut.Execution.ReceiptSHA256 {
 		t.Fatalf("reloaded state mismatch: %+v", audit)
 	}
-	liveAsset, ok := plug2.store.GetAsset("cust_huasheng")
+	liveAsset, ok := plug2.store.GetAsset(context.Background(), testHandoverScope(), "cust_huasheng")
 	if !ok || liveAsset.CurrentOwnerID != "emp_b" {
 		t.Fatalf("expected reloaded live owner emp_b, got %+v", liveAsset)
 	}
@@ -684,7 +705,7 @@ func TestLocalJSONAtomicPersistence_ReloadAcrossRestarts(t *testing.T) {
 	rbRes := invokeTool(t, plug2, ToolRollback, RollbackPlanRequest{
 		PlanID: "hdp_persist_01",
 		Reason: "重启后确认需回滚",
-	}, extsdk.Principal{UserID: "hr_1"})
+	}, testHandoverPrincipal("hr_1", extsdk.RoleMember))
 	if rbRes.IsError {
 		t.Fatalf("rollback after reload failed: %s", rbRes.Content)
 	}
@@ -696,11 +717,11 @@ func TestLocalJSONAtomicPersistence_ReloadAcrossRestarts(t *testing.T) {
 		t.Fatalf("NewPlugin 3: %v", err)
 	}
 	defer plug3.Close()
-	liveAsset, ok = plug3.store.GetAsset("cust_huasheng")
+	liveAsset, ok = plug3.store.GetAsset(context.Background(), testHandoverScope(), "cust_huasheng")
 	if !ok || liveAsset.CurrentOwnerID != "emp_a" {
 		t.Fatalf("expected reloaded rolled-back owner emp_a, got %+v", liveAsset)
 	}
-	plan3, ok := plug3.store.GetPlan("hdp_persist_01")
+	plan3, ok := plug3.store.GetPlan(context.Background(), testHandoverScope(), "hdp_persist_01")
 	if !ok || plan3.Status != PlanStatusRolledBack {
 		t.Fatalf("expected rolled_back status after 2nd reload, got %+v", plan3)
 	}
@@ -713,7 +734,7 @@ func TestHTTPInvokeRoutes_AndConcurrentRaceSafety(t *testing.T) {
 	}
 	defer plug.Close()
 
-	principal := extsdk.Principal{UserID: "ops_admin"}
+	principal := testHandoverPrincipal("ops_admin", extsdk.RoleAdmin)
 
 	// 1. GET /healthz
 	hResp := invokeHTTP(t, plug, http.MethodGet, "/healthz", nil, principal)

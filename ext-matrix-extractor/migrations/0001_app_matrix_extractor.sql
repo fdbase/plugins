@@ -24,6 +24,8 @@ CREATE INDEX IF NOT EXISTS idx_matrix_tasks_updated
 
 CREATE TABLE IF NOT EXISTS matrix_rows (
     matrix_id     TEXT NOT NULL REFERENCES matrix_tasks(matrix_id) ON DELETE CASCADE,
+    org_id        TEXT NOT NULL DEFAULT '',
+    space_id      TEXT NOT NULL DEFAULT '',
     doc_id        TEXT NOT NULL,
     row_order     INTEGER NOT NULL DEFAULT 0,
     filename      TEXT NOT NULL DEFAULT '',
@@ -40,6 +42,8 @@ CREATE INDEX IF NOT EXISTS idx_matrix_rows_order
 
 CREATE TABLE IF NOT EXISTS matrix_cells (
     matrix_id         TEXT NOT NULL,
+    org_id            TEXT NOT NULL DEFAULT '',
+    space_id          TEXT NOT NULL DEFAULT '',
     doc_id            TEXT NOT NULL,
     column_key        TEXT NOT NULL,
     value             TEXT NOT NULL DEFAULT '',
@@ -65,6 +69,8 @@ CREATE INDEX IF NOT EXISTS idx_matrix_cells_matrix_col
 
 CREATE TABLE IF NOT EXISTS matrix_audit_findings (
     id                BIGSERIAL PRIMARY KEY,
+    org_id            TEXT NOT NULL DEFAULT '',
+    space_id          TEXT NOT NULL DEFAULT '',
     matrix_id         TEXT NOT NULL REFERENCES matrix_tasks(matrix_id) ON DELETE CASCADE,
     rule_id           TEXT NOT NULL,
     rule_name         TEXT NOT NULL DEFAULT '',
@@ -88,6 +94,8 @@ CREATE INDEX IF NOT EXISTS idx_matrix_audit_findings_matrix_sev
 
 CREATE TABLE IF NOT EXISTS matrix_cell_edits (
     id             BIGSERIAL PRIMARY KEY,
+    org_id         TEXT NOT NULL DEFAULT '',
+    space_id       TEXT NOT NULL DEFAULT '',
     matrix_id      TEXT NOT NULL REFERENCES matrix_tasks(matrix_id) ON DELETE CASCADE,
     doc_id         TEXT NOT NULL,
     column_key     TEXT NOT NULL,

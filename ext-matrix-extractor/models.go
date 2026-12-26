@@ -215,6 +215,8 @@ type ExtractionStats struct {
 // MatrixTask is the canonical stored matrix task state.
 type MatrixTask struct {
 	MatrixID    string          `json:"matrix_id"`
+	OrgID       string          `json:"org_id,omitempty"`
+	SpaceID     string          `json:"space_id,omitempty"`
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	Status      string          `json:"status"`
@@ -233,6 +235,8 @@ func (m *MatrixTask) Clone() *MatrixTask {
 	}
 	cp := &MatrixTask{
 		MatrixID:    m.MatrixID,
+		OrgID:       m.OrgID,
+		SpaceID:     m.SpaceID,
 		Name:        m.Name,
 		Description: m.Description,
 		Status:      m.Status,

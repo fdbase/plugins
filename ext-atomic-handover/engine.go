@@ -1,12 +1,16 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 // EngineConfig controls risk thresholds and guardrails in HandoverEngine.
@@ -33,10 +37,18 @@ func (c EngineConfig) normalized() EngineConfig {
 	return c
 }
 
+// HandoverConfigPatch allows admin runtime updates to engine guardrails via POST /config.
+type HandoverConfigPatch struct {
+	HighValueThresholdCents *int64 `json:"high_value_threshold_cents,omitempty"`
+	MaxAssetsPerPlan        *int   `json:"max_assets_per_plan,omitempty"`
+	MaxPlaybookTodos        *int   `json:"max_playbook_todos,omitempty"`
+}
+
 // HandoverEngine implements dry-run planning, atomic execution, one-click rollback,
 // hash-chained audit reporting, and customer handover playbook compilation.
 type HandoverEngine struct {
 	store HandoverStorage
+	mu    sync.RWMutex
 	cfg   EngineConfig
 }
 
@@ -48,10 +60,48 @@ func NewHandoverEngine(store HandoverStorage, cfg EngineConfig) *HandoverEngine 
 	}
 }
 
+func (e *HandoverEngine) snapshotConfig() EngineConfig {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.cfg
+}
+
+// UpdateConfig validates and atomically updates runtime guardrails.
+func (e *HandoverEngine) UpdateConfig(patch HandoverConfigPatch) (EngineConfig, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	next := e.cfg
+	if patch.HighValueThresholdCents != nil {
+		if *patch.HighValueThresholdCents < 100 || *patch.HighValueThresholdCents > 100_000_000_000 {
+			return EngineConfig{}, fmt.Errorf("%w: high_value_threshold_cents must be between 100 and 100000000000", ErrInvalidInput)
+		}
+		next.HighValueThresholdCents = *patch.HighValueThresholdCents
+	}
+	if patch.MaxAssetsPerPlan != nil {
+		if *patch.MaxAssetsPerPlan < 10 || *patch.MaxAssetsPerPlan > 50000 {
+			return EngineConfig{}, fmt.Errorf("%w: max_assets_per_plan must be between 10 and 50000", ErrInvalidInput)
+		}
+		next.MaxAssetsPerPlan = *patch.MaxAssetsPerPlan
+	}
+	if patch.MaxPlaybookTodos != nil {
+		if *patch.MaxPlaybookTodos < 1 || *patch.MaxPlaybookTodos > 50 {
+			return EngineConfig{}, fmt.Errorf("%w: max_playbook_todos must be between 1 and 50", ErrInvalidInput)
+		}
+		next.MaxPlaybookTodos = *patch.MaxPlaybookTodos
+	}
+	e.cfg = next
+	return next, nil
+}
+
 // CreatePlan inventories all assets for a departing/transferring employee, runs
 // comprehensive risk detection, and persists a dry-run handover plan without
 // mutating live asset ownership.
-func (e *HandoverEngine) CreatePlan(req CreatePlanRequest) (*HandoverPlan, error) {
+func (e *HandoverEngine) CreatePlan(ctx context.Context, req CreatePlanRequest) (*HandoverPlan, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cfg := e.snapshotConfig()
 	fromEmp := normalizeEmployee(req.FromEmployee)
 	toEmp := normalizeEmployee(req.ToEmployee)
 
@@ -61,8 +111,8 @@ func (e *HandoverEngine) CreatePlan(req CreatePlanRequest) (*HandoverPlan, error
 	if len(req.Assets) == 0 {
 		return nil, fmt.Errorf("%w: assets list must not be empty", ErrInvalidInput)
 	}
-	if len(req.Assets) > e.cfg.MaxAssetsPerPlan {
-		return nil, fmt.Errorf("%w: assets count %d exceeds max_assets_per_plan (%d)", ErrInvalidInput, len(req.Assets), e.cfg.MaxAssetsPerPlan)
+	if len(req.Assets) > cfg.MaxAssetsPerPlan {
+		return nil, fmt.Errorf("%w: assets count %d exceeds max_assets_per_plan (%d)", ErrInvalidInput, len(req.Assets), cfg.MaxAssetsPerPlan)
 	}
 
 	ht := req.HandoverType
@@ -73,7 +123,7 @@ func (e *HandoverEngine) CreatePlan(req CreatePlanRequest) (*HandoverPlan, error
 		return nil, fmt.Errorf("%w: unsupported handover_type %q (expected offboarding or transfer)", ErrInvalidInput, ht)
 	}
 
-	now := e.cfg.Now().UTC()
+	now := cfg.Now().UTC()
 	createdBy := strings.TrimSpace(req.CreatedBy)
 	if createdBy == "" {
 		createdBy = "system"
@@ -154,7 +204,7 @@ func (e *HandoverEngine) CreatePlan(req CreatePlanRequest) (*HandoverPlan, error
 		if isOverdue {
 			overdueCount++
 		}
-		isHighValue := item.AmountCents >= e.cfg.HighValueThresholdCents
+		isHighValue := item.AmountCents >= cfg.HighValueThresholdCents
 		if isHighValue {
 			highValueCount++
 		}
@@ -343,7 +393,7 @@ func (e *HandoverEngine) CreatePlan(req CreatePlanRequest) (*HandoverPlan, error
 		},
 	)
 
-	err := e.store.Mutate(func(plans map[string]*HandoverPlan, assets map[string]*LiveAssetState) error {
+	err = e.store.Mutate(ctx, scope, func(plans map[string]*HandoverPlan, assets map[string]*LiveAssetState) error {
 		if _, exists := plans[plan.PlanID]; exists {
 			return fmt.Errorf("%w: plan_id %q already exists", ErrInvalidInput, plan.PlanID)
 		}
@@ -377,7 +427,12 @@ func (e *HandoverEngine) CreatePlan(req CreatePlanRequest) (*HandoverPlan, error
 
 // ExecutePlan atomically executes a dry-run handover plan with idempotency,
 // immutable pre-handover snapshots, live ownership updates, SHA-256 receipt, and audit chaining.
-func (e *HandoverEngine) ExecutePlan(req ExecutePlanRequest) (*ExecutePlanResult, error) {
+func (e *HandoverEngine) ExecutePlan(ctx context.Context, req ExecutePlanRequest) (*ExecutePlanResult, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cfg := e.snapshotConfig()
 	planID := strings.TrimSpace(req.PlanID)
 	if planID == "" {
 		return nil, fmt.Errorf("%w: plan_id is required", ErrInvalidInput)
@@ -387,10 +442,10 @@ func (e *HandoverEngine) ExecutePlan(req ExecutePlanRequest) (*ExecutePlanResult
 		executor = "system"
 	}
 	idemKey := strings.TrimSpace(req.IdempotencyKey)
-	now := e.cfg.Now().UTC()
+	now := cfg.Now().UTC()
 
 	var result *ExecutePlanResult
-	err := e.store.Mutate(func(plans map[string]*HandoverPlan, assets map[string]*LiveAssetState) error {
+	err = e.store.Mutate(ctx, scope, func(plans map[string]*HandoverPlan, assets map[string]*LiveAssetState) error {
 		plan, ok := plans[planID]
 		if !ok {
 			return fmt.Errorf("%w: %s", ErrPlanNotFound, planID)
@@ -551,7 +606,12 @@ func (e *HandoverEngine) ExecutePlan(req ExecutePlanRequest) (*ExecutePlanResult
 
 // RollbackPlan atomically restores every asset in an executed handover plan back
 // to its exact immutable pre-handover snapshot while preserving full audit history.
-func (e *HandoverEngine) RollbackPlan(req RollbackPlanRequest) (*RollbackPlanResult, error) {
+func (e *HandoverEngine) RollbackPlan(ctx context.Context, req RollbackPlanRequest) (*RollbackPlanResult, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cfg := e.snapshotConfig()
 	planID := strings.TrimSpace(req.PlanID)
 	if planID == "" {
 		return nil, fmt.Errorf("%w: plan_id is required", ErrInvalidInput)
@@ -565,10 +625,10 @@ func (e *HandoverEngine) RollbackPlan(req RollbackPlanRequest) (*RollbackPlanRes
 		operator = "system"
 	}
 	idemKey := strings.TrimSpace(req.IdempotencyKey)
-	now := e.cfg.Now().UTC()
+	now := cfg.Now().UTC()
 
 	var result *RollbackPlanResult
-	err := e.store.Mutate(func(plans map[string]*HandoverPlan, assets map[string]*LiveAssetState) error {
+	err = e.store.Mutate(ctx, scope, func(plans map[string]*HandoverPlan, assets map[string]*LiveAssetState) error {
 		plan, ok := plans[planID]
 		if !ok {
 			return fmt.Errorf("%w: %s", ErrPlanNotFound, planID)
@@ -685,10 +745,14 @@ func (e *HandoverEngine) RollbackPlan(req RollbackPlanRequest) (*RollbackPlanRes
 
 // GetAuditReport retrieves a complete audit report (with hash-chain verification)
 // for a single plan, or returns a summary list of all plans when plan_id is omitted.
-func (e *HandoverEngine) GetAuditReport(req AuditReportRequest) (*AuditReportResult, error) {
+func (e *HandoverEngine) GetAuditReport(ctx context.Context, req AuditReportRequest) (*AuditReportResult, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	planID := strings.TrimSpace(req.PlanID)
 	if planID == "" {
-		plans := e.store.ListPlans()
+		plans := e.store.ListPlans(ctx, scope)
 		return &AuditReportResult{
 			ChainValid:        true,
 			ChainCheckMessage: fmt.Sprintf("共检索到 %d 份交接计划记录。", len(plans)),
@@ -696,7 +760,7 @@ func (e *HandoverEngine) GetAuditReport(req AuditReportRequest) (*AuditReportRes
 		}, nil
 	}
 
-	plan, ok := e.store.GetPlan(planID)
+	plan, ok := e.store.GetPlan(ctx, scope, planID)
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrPlanNotFound, planID)
 	}
@@ -719,7 +783,7 @@ func (e *HandoverEngine) GetAuditReport(req AuditReportRequest) (*AuditReportRes
 			continue
 		}
 		seen[a.ID] = struct{}{}
-		if live, exists := e.store.GetAsset(a.ID); exists {
+		if live, exists := e.store.GetAsset(ctx, scope, a.ID); exists {
 			liveStates = append(liveStates, *live)
 		}
 	}

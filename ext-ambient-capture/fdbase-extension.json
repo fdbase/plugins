@@ -180,7 +180,9 @@
         "nav_key": "ext-ambient-capture",
         "route_slugs": [
           "ext-ambient-capture"
-        ]
+        ],
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-ambient-capture/mobile/summary"
       }
     },
     {
@@ -209,7 +211,8 @@
           "web",
           "desktop"
         ],
-        "mobile_fallback": "summary_card",
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-ambient-capture/mobile/summary",
         "api_base": "/api/v1/ext/routes/ext-ambient-capture",
         "static_base": "/apps/ext-ambient-capture"
       }

@@ -70,7 +70,9 @@
         "nav_key": "ext-tencent-meeting",
         "route_slugs": [
           "ext-tencent-meeting"
-        ]
+        ],
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-tencent-meeting/mobile/summary"
       }
     },
     {
@@ -99,6 +101,8 @@
           "web",
           "desktop"
         ],
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-tencent-meeting/mobile/summary",
         "api_base": "/api/v1/ext/routes/ext-tencent-meeting",
         "static_base": "/apps/ext-tencent-meeting"
       }

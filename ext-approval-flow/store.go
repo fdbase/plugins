@@ -1,24 +1,28 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
 )
 
-// ApprovalStorage defines the dual-mode persistence contract implemented by MemStore and PGStore.
+// ApprovalStorage defines the dual-mode, tenant-scoped persistence contract implemented by MemStore and PGStore.
 type ApprovalStorage interface {
 	StorageMode() string
 	Close()
-	ListTemplates(activeOnly bool) ([]Template, error)
-	GetTemplate(idOrCode string) (*Template, error)
-	UpsertTemplate(in UpsertTemplateInput, actor string) (*Template, error)
-	Submit(in SubmitApprovalInput, actor string) (*ApprovalRequest, bool, error)
-	Decide(in DecideApprovalInput, actor string) (*ApprovalRequest, *AuditEntry, error)
-	GetDetail(requestID string) (*ApprovalDetail, error)
-	ListInbox(filter ListInboxFilter) (*InboxResult, error)
-	CheckSLAAndAudit(in CheckSLAAndAuditInput) (*SLAAndAuditReport, error)
-	VerifyAuditChain() (*AuditVerification, error)
+	ListTemplates(ctx context.Context, activeOnly bool) ([]Template, error)
+	GetTemplate(ctx context.Context, idOrCode string) (*Template, error)
+	UpsertTemplate(ctx context.Context, in UpsertTemplateInput, actor string) (*Template, error)
+	Submit(ctx context.Context, in SubmitApprovalInput, actor string) (*ApprovalRequest, bool, error)
+	Decide(ctx context.Context, in DecideApprovalInput, actor string) (*ApprovalRequest, *AuditEntry, error)
+	GetDetail(ctx context.Context, requestID string) (*ApprovalDetail, error)
+	ListInbox(ctx context.Context, filter ListInboxFilter) (*InboxResult, error)
+	ListAuditEntries(ctx context.Context, requestID string) ([]AuditEntry, error)
+	CheckSLAAndAudit(ctx context.Context, in CheckSLAAndAuditInput) (*SLAAndAuditReport, error)
+	VerifyAuditChain(ctx context.Context) (*AuditVerification, error)
+	SetL1ApprovalID(ctx context.Context, requestID, l1ApprovalID string) error
+	GetRequestByL1ApprovalID(ctx context.Context, l1ApprovalID string) (*ApprovalRequest, error)
 	PendingCount() int
 }
 

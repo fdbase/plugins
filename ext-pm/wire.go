@@ -14,6 +14,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 	"github.com/fdbase/plugins/internal/wireenv"
 )
 
@@ -306,7 +307,25 @@ func errorJSONResponse(err error) wireclient.HTTPInvokeResult {
 
 // --- HTTP Invoke Router (`/api/v1/ext/routes/ext-pm/*` + `/apps/ext-pm/*`) ---
 
+func withPMTenantContext(ctx context.Context, principal extsdk.Principal, overrideSpace string) context.Context {
+	ctx = extsdk.WithPrincipal(ctx, principal)
+	scope := appstorekit.ExtractTenant(principal)
+	if scope.OrgID == "" {
+		scope.OrgID = effectiveOrgID(principal)
+	}
+	if s := strings.TrimSpace(overrideSpace); s != "" {
+		scope.SpaceID = s
+	} else if scope.SpaceID == "" {
+		scope.SpaceID = effectiveSpaceID(principal, "")
+	}
+	if !scope.IsEmpty() {
+		ctx = appstorekit.WithTenant(ctx, scope)
+	}
+	return ctx
+}
+
 func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
+	ctx = withPMTenantContext(ctx, req.Principal, "")
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 	rawPath := strings.TrimSpace(req.Path)
 	if rawPath == "" {
@@ -871,6 +890,7 @@ func (p *Plugin) handleOntologyQuery(ctx context.Context, req extsdk.OntologyQue
 	if spaceID == "" {
 		spaceID = req.SpaceSlug
 	}
+	ctx = withPMTenantContext(ctx, req.Principal, spaceID)
 	var records []extsdk.WireOntologyRecord
 
 	switch req.ResourceType {
@@ -959,6 +979,11 @@ func (p *Plugin) handleOntologyQuery(ctx context.Context, req extsdk.OntologyQue
 }
 
 func (p *Plugin) handleOntologyGet(ctx context.Context, req extsdk.OntologyGetRequest) (*extsdk.OntologyGetResponse, error) {
+	spaceID := req.SpaceID
+	if spaceID == "" {
+		spaceID = req.SpaceSlug
+	}
+	ctx = withPMTenantContext(ctx, req.Principal, spaceID)
 	switch req.ResourceType {
 	case "board":
 		b, err := p.service.GetBoard(ctx, req.Principal, req.ObjectID)
@@ -1020,6 +1045,11 @@ func (p *Plugin) handleOntologyGet(ctx context.Context, req extsdk.OntologyGetRe
 }
 
 func (p *Plugin) handleOntologyMutate(ctx context.Context, req extsdk.OntologyMutateRequest) (*extsdk.OntologyMutateResponse, error) {
+	spaceID := req.SpaceID
+	if spaceID == "" {
+		spaceID = req.SpaceSlug
+	}
+	ctx = withPMTenantContext(ctx, req.Principal, spaceID)
 	switch req.ResourceType {
 	case "work_item":
 		switch req.Operation {
@@ -1184,6 +1214,7 @@ func (p *Plugin) handleToolInvoke(ctx context.Context, inv extsdk.ToolInvocation
 	if extsdk.IsPublicChannelVisibility(inv.ConversationVisibility) && !principal.IsPublicChannelPrincipal() {
 		principal = extsdk.DerivePublicChannelPrincipal(principal, inv.SpaceSlug, nil)
 	}
+	ctx = withPMTenantContext(ctx, principal, inv.SpaceSlug)
 	marshalToolOK := func(summary string, data any) (*extsdk.ToolResult, error) {
 		b, _ := json.Marshal(data)
 		return &extsdk.ToolResult{Content: summary, Data: b}, nil
@@ -1276,6 +1307,7 @@ func (p *Plugin) handleToolInvoke(ctx context.Context, inv extsdk.ToolInvocation
 // --- Federated Search & Resource Resolution ---
 
 func (p *Plugin) handleSearch(ctx context.Context, principal extsdk.Principal, q extsdk.SearchQuery) (*extsdk.SearchResponse, error) {
+	ctx = withPMTenantContext(ctx, principal, "")
 	items, err := p.service.ListWorkItems(ctx, principal, WorkItemFilter{Query: q.Query, Limit: q.Limit})
 	if err != nil {
 		return nil, err
@@ -1301,6 +1333,7 @@ func (p *Plugin) handleResolveResource(ctx context.Context, principal extsdk.Pri
 	if err != nil {
 		return nil, err
 	}
+	ctx = withPMTenantContext(ctx, principal, u.Space)
 	switch u.Kind {
 	case "board":
 		b, err := p.service.GetBoard(ctx, principal, u.ResourceID)

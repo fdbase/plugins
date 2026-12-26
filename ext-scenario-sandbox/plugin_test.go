@@ -17,8 +17,29 @@ func fixedNow() time.Time {
 	return time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
 }
 
+func testSandboxMember() extsdk.Principal {
+	return extsdk.Principal{
+		UserID:    "usr_member",
+		OrgID:     "org_sb",
+		SpaceSlug: "biz",
+		Role:      extsdk.RoleMember,
+	}
+}
+
+func testSandboxAdmin() extsdk.Principal {
+	return extsdk.Principal{
+		UserID:    "usr_admin",
+		OrgID:     "org_sb",
+		SpaceSlug: "biz",
+		Role:      extsdk.RoleAdmin,
+	}
+}
+
 func invokeWireHTTP(t *testing.T, plug *Plugin, ctx context.Context, req wireclient.HTTPInvokeParams) wireclient.HTTPInvokeResult {
 	t.Helper()
+	if req.Principal.UserID == "" && !req.Principal.IsPublicChannelPrincipal() {
+		req.Principal = testSandboxMember()
+	}
 	rawParams, err := json.Marshal(req)
 	if err != nil {
 		t.Fatalf("marshal HTTPInvokeParams: %v", err)
@@ -43,6 +64,7 @@ func invokeTool(t *testing.T, plug *Plugin, ctx context.Context, toolName string
 	params, err := json.Marshal(extsdk.ToolInvocation{
 		ToolName:  toolName,
 		Arguments: argBytes,
+		Principal: testSandboxMember(),
 	})
 	if err != nil {
 		t.Fatalf("marshal ToolInvocation: %v", err)
@@ -295,7 +317,7 @@ func TestCompareScenarios_Ranking_AndBriefExport(t *testing.T) {
 }
 
 func TestAllSixWireTools_HTTPRoutes_AndConcurrentRaceSafety(t *testing.T) {
-	plug, err := NewPlugin(Config{Now: fixedNow})
+	plug, err := NewPlugin(Config{Now: fixedNow, DevEphemeral: true})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
 	}
@@ -466,19 +488,21 @@ func TestAllSixWireTools_HTTPRoutes_AndConcurrentRaceSafety(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Verify /config update & validation
+	// Verify /config update & validation (requires admin)
 	cfgBad := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Method: http.MethodPut,
-		Path:   "/config",
-		Body:   json.RawMessage(`{"healthy_margin_bps":500,"caution_margin_bps":900}`),
+		Principal: testSandboxAdmin(),
+		Method:    http.MethodPut,
+		Path:      "/config",
+		Body:      json.RawMessage(`{"healthy_margin_bps":500,"caution_margin_bps":900}`),
 	})
 	if cfgBad.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 when caution > healthy, got %d", cfgBad.StatusCode)
 	}
 	cfgOK := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Method: http.MethodPut,
-		Path:   "/api/v1/ext/routes/ext-scenario-sandbox/config",
-		Body:   json.RawMessage(`{"healthy_margin_bps":1500,"caution_margin_bps":600,"min_cash_buffer_weeks":6}`),
+		Principal: testSandboxAdmin(),
+		Method:    http.MethodPut,
+		Path:      "/api/v1/ext/routes/ext-scenario-sandbox/config",
+		Body:      json.RawMessage(`{"healthy_margin_bps":1500,"caution_margin_bps":600,"min_cash_buffer_weeks":6}`),
 	})
 	if cfgOK.StatusCode != http.StatusOK {
 		t.Fatalf("PUT /config status=%d body=%s", cfgOK.StatusCode, string(cfgOK.Body))

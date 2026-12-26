@@ -15,6 +15,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 //go:embed fdbase-extension.json
@@ -41,6 +42,7 @@ type Config struct {
 	SocketPath        string
 	Token             string
 	DatabaseURL       string
+	DevEphemeral      bool
 	HeartbeatInterval time.Duration
 	Thresholds        SandboxThresholds
 	Store             SandboxStorage
@@ -116,8 +118,10 @@ func NewPlugin(cfg Config) (*Plugin, error) {
 				return nil, fmt.Errorf("init pg17 store: %s", scrubSecrets(pgErr.Error(), dsn, cfg.Token))
 			}
 			store = pgStore
-		} else {
+		} else if cfg.DevEphemeral {
 			store = NewMemStore(cfg.Thresholds, cfg.Now)
+		} else {
+			return nil, appstorekit.ErrDatabaseURLRequired
 		}
 	}
 
@@ -387,20 +391,46 @@ func (p *Plugin) Dispatch(ctx context.Context, method string, params json.RawMes
 	return p.client.Dispatch(ctx, method, params)
 }
 
-func (p *Plugin) executeTool(_ context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
+func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
+	principal := inv.Principal
+	if extsdk.IsPublicChannelVisibility(inv.ConversationVisibility) && !principal.IsPublicChannelPrincipal() {
+		principal = extsdk.DerivePublicChannelPrincipal(principal, inv.SpaceSlug, nil)
+	}
+	tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, principal)
+	if err != nil {
+		return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+	}
 	switch inv.ToolName {
 	case ToolCreateBaseline:
-		return p.handleCreateBaseline(inv.Arguments)
+		if err := appstorekit.RequireWriteAccess(principal); err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
+		return p.handleCreateBaseline(tenantCtx, inv.Arguments)
 	case ToolSimulate:
-		return p.handleSimulate(inv.Arguments)
+		if err := appstorekit.RequireReadAccess(principal); err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
+		return p.handleSimulate(tenantCtx, principal, inv.Arguments)
 	case ToolCompareScenarios:
-		return p.handleCompareScenarios(inv.Arguments)
+		if err := appstorekit.RequireReadAccess(principal); err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
+		return p.handleCompareScenarios(tenantCtx, principal, inv.Arguments)
 	case ToolCashflowStress:
-		return p.handleCashflowStress(inv.Arguments)
+		if err := appstorekit.RequireReadAccess(principal); err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
+		return p.handleCashflowStress(tenantCtx, inv.Arguments)
 	case ToolSensitivityGrid:
-		return p.handleSensitivityGrid(inv.Arguments)
+		if err := appstorekit.RequireReadAccess(principal); err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
+		return p.handleSensitivityGrid(tenantCtx, inv.Arguments)
 	case ToolExportBrief:
-		return p.handleExportBrief(inv.Arguments)
+		if err := appstorekit.RequireReadAccess(principal); err != nil {
+			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
+		}
+		return p.handleExportBrief(tenantCtx, inv.Arguments)
 	default:
 		return nil, &wireclient.RPCError{
 			Code:    wireclient.CodeMethodNotFound,
@@ -415,19 +445,19 @@ func decodeStrictJSON(raw []byte, dst any) error {
 	return dec.Decode(dst)
 }
 
-func (p *Plugin) resolveBaseline(baselineID string, inline *BaselineInput) (BaselineModel, error) {
+func (p *Plugin) resolveBaseline(ctx context.Context, baselineID string, inline *BaselineInput) (BaselineModel, error) {
 	if id := strings.TrimSpace(baselineID); id != "" {
-		b, ok := p.store.GetBaseline(id)
+		b, ok := p.store.GetBaseline(ctx, id)
 		if !ok {
 			return BaselineModel{}, fmt.Errorf("未找到编号为 %q 的经营基线", id)
 		}
 		return b, nil
 	}
 	if inline != nil {
-		return ParseBaseline(*inline, p.store.Thresholds().DefaultCurrency, p.now())
+		return ParseBaseline(*inline, p.store.Thresholds(ctx).DefaultCurrency, p.now())
 	}
 	// If neither provided, fall back to the most recent saved baseline if one exists.
-	existing := p.store.ListBaselines(1)
+	existing := p.store.ListBaselines(ctx, 1)
 	if len(existing) > 0 {
 		return existing[0], nil
 	}
@@ -479,20 +509,21 @@ type ExportBriefRequest struct {
 	Format       string              `json:"format,omitempty"`
 }
 
-func (p *Plugin) handleCreateBaseline(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleCreateBaseline(ctx context.Context, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in BaselineInput
 	if err := decodeStrictJSON(rawArgs, &in); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 	}
-	model, err := ParseBaseline(in, p.store.Thresholds().DefaultCurrency, p.now())
+	th := p.store.Thresholds(ctx)
+	model, err := ParseBaseline(in, th.DefaultCurrency, p.now())
 	if err != nil {
 		return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 	}
-	saved, err := p.store.SaveBaseline(model)
+	saved, err := p.store.SaveBaseline(ctx, model)
 	if err != nil {
 		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 	}
-	baseSim := SimulateScenario(saved, "基线现状", ShockParams{}, p.store.Thresholds())
+	baseSim := SimulateScenario(saved, "基线现状", ShockParams{}, th)
 	payload := map[string]any{
 		"baseline": saved,
 		"preview":  baseSim,
@@ -504,12 +535,17 @@ func (p *Plugin) handleCreateBaseline(rawArgs json.RawMessage) (*extsdk.ToolResu
 	return &extsdk.ToolResult{Content: summary, Data: data}, nil
 }
 
-func (p *Plugin) handleSimulate(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleSimulate(ctx context.Context, principal extsdk.Principal, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in SimulateRequest
 	if err := decodeStrictJSON(rawArgs, &in); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 	}
-	base, err := p.resolveBaseline(in.BaselineID, in.Baseline)
+	if in.SaveSnapshot {
+		if err := appstorekit.RequireWriteAccess(principal); err != nil {
+			return nil, err
+		}
+	}
+	base, err := p.resolveBaseline(ctx, in.BaselineID, in.Baseline)
 	if err != nil {
 		return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 	}
@@ -517,11 +553,11 @@ func (p *Plugin) handleSimulate(rawArgs json.RawMessage) (*extsdk.ToolResult, er
 	if err != nil {
 		return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 	}
-	res := SimulateScenario(base, in.ScenarioName, shock, p.store.Thresholds())
+	res := SimulateScenario(base, in.ScenarioName, shock, p.store.Thresholds(ctx))
 
 	resp := SimulateResponse{Result: res}
 	if in.SaveSnapshot {
-		savedSnap, snapErr := p.store.SaveSnapshot(ScenarioSnapshot{
+		savedSnap, snapErr := p.store.SaveSnapshot(ctx, ScenarioSnapshot{
 			BaselineID:            base.ID,
 			ScenarioName:          res.ScenarioName,
 			Currency:              res.Currency,
@@ -550,21 +586,26 @@ func (p *Plugin) handleSimulate(rawArgs json.RawMessage) (*extsdk.ToolResult, er
 	return &extsdk.ToolResult{Content: summary, Data: data}, nil
 }
 
-func (p *Plugin) handleCompareScenarios(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleCompareScenarios(ctx context.Context, principal extsdk.Principal, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in CompareRequest
 	if err := decodeStrictJSON(rawArgs, &in); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 	}
-	base, err := p.resolveBaseline(in.BaselineID, in.Baseline)
+	if in.SaveComparison {
+		if err := appstorekit.RequireWriteAccess(principal); err != nil {
+			return nil, err
+		}
+	}
+	base, err := p.resolveBaseline(ctx, in.BaselineID, in.Baseline)
 	if err != nil {
 		return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 	}
-	comp, err := CompareScenarios(base, in.Title, in.Scenarios, p.store.Thresholds(), p.now())
+	comp, err := CompareScenarios(base, in.Title, in.Scenarios, p.store.Thresholds(ctx), p.now())
 	if err != nil {
 		return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 	}
 	if in.SaveComparison {
-		if saved, saveErr := p.store.SaveComparison(comp); saveErr == nil {
+		if saved, saveErr := p.store.SaveComparison(ctx, comp); saveErr == nil {
 			comp = saved
 		}
 	}
@@ -572,12 +613,12 @@ func (p *Plugin) handleCompareScenarios(rawArgs json.RawMessage) (*extsdk.ToolRe
 	return &extsdk.ToolResult{Content: comp.RecommendationNote, Data: data}, nil
 }
 
-func (p *Plugin) handleCashflowStress(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleCashflowStress(ctx context.Context, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in CashflowStressRequest
 	if err := decodeStrictJSON(rawArgs, &in); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 	}
-	base, err := p.resolveBaseline(in.BaselineID, in.Baseline)
+	base, err := p.resolveBaseline(ctx, in.BaselineID, in.Baseline)
 	if err != nil {
 		return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 	}
@@ -585,7 +626,7 @@ func (p *Plugin) handleCashflowStress(rawArgs json.RawMessage) (*extsdk.ToolResu
 	if err != nil {
 		return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 	}
-	res := AnalyzeCashflowStress(base, in.ScenarioName, shock, p.store.Thresholds())
+	res := AnalyzeCashflowStress(base, in.ScenarioName, shock, p.store.Thresholds(ctx))
 	data, _ := json.Marshal(res)
 	summary := fmt.Sprintf("12 周现金流压测完成：最低现金槽位 %s（第 %d 周），第 12 周期末现金 %s，结论：%s。",
 		res.Cashflow12W.MinCashDisplay, res.Cashflow12W.MinCashWeek, res.Cashflow12W.EndingCashDisplay, res.Verdict.Label)
@@ -596,12 +637,12 @@ func (p *Plugin) handleCashflowStress(rawArgs json.RawMessage) (*extsdk.ToolResu
 	return &extsdk.ToolResult{Content: summary, Data: data}, nil
 }
 
-func (p *Plugin) handleSensitivityGrid(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleSensitivityGrid(ctx context.Context, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in SensitivityGridRequest
 	if err := decodeStrictJSON(rawArgs, &in); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 	}
-	base, err := p.resolveBaseline(in.BaselineID, in.Baseline)
+	base, err := p.resolveBaseline(ctx, in.BaselineID, in.Baseline)
 	if err != nil {
 		return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 	}
@@ -609,14 +650,14 @@ func (p *Plugin) handleSensitivityGrid(rawArgs json.RawMessage) (*extsdk.ToolRes
 	if err != nil {
 		return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 	}
-	res := AnalyzeSensitivityGrid(base, shock, in.PriceStepsBps, in.VolumeStepsBps, p.store.Thresholds())
+	res := AnalyzeSensitivityGrid(base, shock, in.PriceStepsBps, in.VolumeStepsBps, p.store.Thresholds(ctx))
 	data, _ := json.Marshal(res)
 	summary := fmt.Sprintf("敏感度分析完成：最影响净利的核心杠杆是「%s」，已生成 %d×%d 价量二维盈亏矩阵。",
 		res.MostSensitiveLabel, len(res.PriceStepsBps), len(res.VolumeStepsBps))
 	return &extsdk.ToolResult{Content: summary, Data: data}, nil
 }
 
-func (p *Plugin) handleExportBrief(rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
+func (p *Plugin) handleExportBrief(ctx context.Context, rawArgs json.RawMessage) (*extsdk.ToolResult, error) {
 	var in ExportBriefRequest
 	if err := decodeStrictJSON(rawArgs, &in); err != nil {
 		return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
@@ -624,11 +665,11 @@ func (p *Plugin) handleExportBrief(rawArgs json.RawMessage) (*extsdk.ToolResult,
 
 	// Case 1: export an existing saved comparison by ID.
 	if cid := strings.TrimSpace(in.ComparisonID); cid != "" {
-		comp, ok := p.store.GetComparison(cid)
+		comp, ok := p.store.GetComparison(ctx, cid)
 		if !ok {
 			return &extsdk.ToolResult{Content: fmt.Sprintf("未找到编号为 %q 的方案对比记录", cid), IsError: true}, nil
 		}
-		base, ok := p.store.GetBaseline(comp.BaselineID)
+		base, ok := p.store.GetBaseline(ctx, comp.BaselineID)
 		if !ok {
 			base = BaselineModel{ID: comp.BaselineID, Name: comp.BaselineName, CompanyName: comp.CompanyName, Currency: comp.Currency}
 		}
@@ -643,11 +684,11 @@ func (p *Plugin) handleExportBrief(rawArgs json.RawMessage) (*extsdk.ToolResult,
 
 	// Case 2: export an existing saved snapshot by ID.
 	if sid := strings.TrimSpace(in.SnapshotID); sid != "" {
-		sn, ok := p.store.GetSnapshot(sid)
+		sn, ok := p.store.GetSnapshot(ctx, sid)
 		if !ok {
 			return &extsdk.ToolResult{Content: fmt.Sprintf("未找到编号为 %q 的方案快照", sid), IsError: true}, nil
 		}
-		base, ok := p.store.GetBaseline(sn.BaselineID)
+		base, ok := p.store.GetBaseline(ctx, sn.BaselineID)
 		if !ok {
 			base = BaselineModel{ID: sn.BaselineID, Name: sn.Result.BaselineName, CompanyName: sn.Result.CompanyName, Currency: sn.Currency}
 		}
@@ -660,14 +701,14 @@ func (p *Plugin) handleExportBrief(rawArgs json.RawMessage) (*extsdk.ToolResult,
 		return &extsdk.ToolResult{Content: content, Data: data}, nil
 	}
 
-	base, err := p.resolveBaseline(in.BaselineID, in.Baseline)
+	base, err := p.resolveBaseline(ctx, in.BaselineID, in.Baseline)
 	if err != nil {
 		return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 	}
 
 	// Case 3: multi-scenario comparison export.
 	if len(in.Scenarios) >= 2 {
-		comp, err := CompareScenarios(base, in.Title, in.Scenarios, p.store.Thresholds(), p.now())
+		comp, err := CompareScenarios(base, in.Title, in.Scenarios, p.store.Thresholds(ctx), p.now())
 		if err != nil {
 			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 		}
@@ -688,7 +729,7 @@ func (p *Plugin) handleExportBrief(rawArgs json.RawMessage) (*extsdk.ToolResult,
 			return &extsdk.ToolResult{Content: err.Error(), IsError: true}, nil
 		}
 	}
-	sim := SimulateScenario(base, in.ScenarioName, shock, p.store.Thresholds())
+	sim := SimulateScenario(base, in.ScenarioName, shock, p.store.Thresholds(ctx))
 	brief := BuildExecutiveBrief(base, nil, &sim, in.Format)
 	data, _ := json.Marshal(brief)
 	content := brief.Markdown
@@ -698,7 +739,7 @@ func (p *Plugin) handleExportBrief(rawArgs json.RawMessage) (*extsdk.ToolResult,
 	return &extsdk.ToolResult{Content: content, Data: data}, nil
 }
 
-func (p *Plugin) seedDemoWorkspace() (map[string]any, error) {
+func (p *Plugin) seedDemoWorkspace(ctx context.Context) (map[string]any, error) {
 	vol := int64(2400)
 	ar := 45
 	ap := 30
@@ -711,6 +752,7 @@ func (p *Plugin) seedDemoWorkspace() (map[string]any, error) {
 	cash := int64(35000000)   // ¥350,000.00 账面现金
 	credit := int64(20000000) // ¥200,000.00 银行授信
 
+	th := p.store.Thresholds(ctx)
 	base, err := ParseBaseline(BaselineInput{
 		Name:                "华东精工 · 2026Q2 主力产线月度基线",
 		CompanyName:         "华东精工制造有限公司",
@@ -728,11 +770,11 @@ func (p *Plugin) seedDemoWorkspace() (map[string]any, error) {
 		StartingCashCents:   &cash,
 		CreditLimitCents:    &credit,
 		Notes:               "示例企业基线：外贸+内销混合制造型企业，用于体验调价、海运涨价、账期拉长与集中备货推演。",
-	}, p.store.Thresholds().DefaultCurrency, p.now())
+	}, th.DefaultCurrency, p.now())
 	if err != nil {
 		return nil, err
 	}
-	savedBase, err := p.store.SaveBaseline(base)
+	savedBase, err := p.store.SaveBaseline(ctx, base)
 	if err != nil {
 		return nil, err
 	}
@@ -773,18 +815,18 @@ func (p *Plugin) seedDemoWorkspace() (map[string]any, error) {
 		},
 	}
 
-	comp, err := CompareScenarios(savedBase, "华东精工 Q2 经营策略沙盘对比", candidates, p.store.Thresholds(), p.now())
+	comp, err := CompareScenarios(savedBase, "华东精工 Q2 经营策略沙盘对比", candidates, th, p.now())
 	if err != nil {
 		return nil, err
 	}
-	savedComp, err := p.store.SaveComparison(comp)
+	savedComp, err := p.store.SaveComparison(ctx, comp)
 	if err != nil {
 		return nil, err
 	}
 
 	// Save each candidate as an immutable snapshot too.
 	for _, it := range savedComp.Items {
-		_, _ = p.store.SaveSnapshot(ScenarioSnapshot{
+		_, _ = p.store.SaveSnapshot(ctx, ScenarioSnapshot{
 			BaselineID:            savedBase.ID,
 			ScenarioName:          it.ScenarioName,
 			Currency:              savedBase.Currency,
@@ -809,7 +851,20 @@ func (p *Plugin) seedDemoWorkspace() (map[string]any, error) {
 	}, nil
 }
 
-func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
+func sandboxAuthErrorResponse(err error) wireclient.HTTPInvokeResult {
+	switch {
+	case errors.Is(err, appstorekit.ErrUnauthenticated):
+		return wireclient.JSONResponse(http.StatusUnauthorized, map[string]string{"error": err.Error()})
+	case errors.Is(err, appstorekit.ErrForbidden), errors.Is(err, appstorekit.ErrPublicChannelWriteDenied):
+		return wireclient.JSONResponse(http.StatusForbidden, map[string]string{"error": err.Error()})
+	case errors.Is(err, appstorekit.ErrMissingTenantScope):
+		return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": err.Error()})
+	default:
+		return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+}
+
+func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokeParams) (wireclient.HTTPInvokeResult, error) {
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 	rawPath := strings.TrimSpace(req.Path)
 	if rawPath == "" {
@@ -847,8 +902,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		cleanPath = strings.TrimSuffix(cleanPath, "/")
 	}
 
-	switch {
-	case cleanPath == "/healthz" && method == http.MethodGet:
+	if cleanPath == "/healthz" && method == http.MethodGet {
 		stats := p.store.Stats()
 		return wireclient.JSONResponse(http.StatusOK, map[string]any{
 			"healthy":          true,
@@ -862,16 +916,37 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 			"comparison_count": stats.ComparisonCount,
 			"checked_at":       p.now().UTC(),
 		}), nil
+	}
 
+	if cleanPath == "/mobile/summary" {
+		if method != http.MethodGet {
+			return wireclient.JSONResponse(http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}), nil
+		}
+		return p.handleMobileSummary(ctx, req.Principal), nil
+	}
+
+	// All business routes enforce RBAC and tenant scoping.
+	if err := appstorekit.RequireReadAccess(req.Principal); err != nil {
+		return sandboxAuthErrorResponse(err), nil
+	}
+	tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+	if err != nil {
+		return sandboxAuthErrorResponse(err), nil
+	}
+
+	switch {
 	case cleanPath == "/config" && method == http.MethodGet:
-		return wireclient.JSONResponse(http.StatusOK, p.store.Thresholds()), nil
+		return wireclient.JSONResponse(http.StatusOK, p.store.Thresholds(tenantCtx)), nil
 
 	case cleanPath == "/config" && (method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch):
+		if err := appstorekit.RequireAdminAccess(req.Principal); err != nil {
+			return sandboxAuthErrorResponse(err), nil
+		}
 		var patch ThresholdPatch
 		if err := decodeStrictJSON(req.Body, &patch); err != nil {
 			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "配置参数格式有误"}), nil
 		}
-		updated, err := p.store.UpdateThresholds(patch)
+		updated, err := p.store.UpdateThresholds(tenantCtx, patch)
 		if err != nil {
 			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": err.Error()}), nil
 		}
@@ -879,29 +954,37 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 
 	case cleanPath == "/baselines" && method == http.MethodGet:
 		limit := parseLimitQuery(req.Query, 50)
-		items := p.store.ListBaselines(limit)
+		items := p.store.ListBaselines(tenantCtx, limit)
 		return wireclient.JSONResponse(http.StatusOK, map[string]any{
 			"count":     len(items),
 			"baselines": items,
 		}), nil
 
 	case cleanPath == "/baselines" && method == http.MethodPost:
-		return p.httpRunTool(p.handleCreateBaseline, req.Body), nil
+		if err := appstorekit.RequireWriteAccess(req.Principal); err != nil {
+			return sandboxAuthErrorResponse(err), nil
+		}
+		return p.httpRunTool(func(b json.RawMessage) (*extsdk.ToolResult, error) {
+			return p.handleCreateBaseline(tenantCtx, b)
+		}, req.Body), nil
 
 	case strings.HasPrefix(cleanPath, "/baselines/") && method == http.MethodGet:
 		id := strings.TrimPrefix(cleanPath, "/baselines/")
 		if strings.Contains(id, "/") || strings.TrimSpace(id) == "" {
 			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "未找到对应经营基线"}), nil
 		}
-		b, ok := p.store.GetBaseline(id)
+		b, ok := p.store.GetBaseline(tenantCtx, id)
 		if !ok {
 			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "未找到对应经营基线"}), nil
 		}
 		return wireclient.JSONResponse(http.StatusOK, b), nil
 
 	case strings.HasPrefix(cleanPath, "/baselines/") && method == http.MethodDelete:
+		if err := appstorekit.RequireWriteAccess(req.Principal); err != nil {
+			return sandboxAuthErrorResponse(err), nil
+		}
 		id := strings.TrimPrefix(cleanPath, "/baselines/")
-		if strings.Contains(id, "/") || strings.TrimSpace(id) == "" || !p.store.DeleteBaseline(id) {
+		if strings.Contains(id, "/") || strings.TrimSpace(id) == "" || !p.store.DeleteBaseline(tenantCtx, id) {
 			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "未找到对应经营基线"}), nil
 		}
 		return wireclient.JSONResponse(http.StatusOK, map[string]any{"deleted": true, "id": id}), nil
@@ -909,7 +992,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 	case cleanPath == "/snapshots" && method == http.MethodGet:
 		limit := parseLimitQuery(req.Query, 50)
 		baseID := parseQueryParam(req.Query, "baseline_id")
-		items := p.store.ListSnapshots(baseID, limit)
+		items := p.store.ListSnapshots(tenantCtx, baseID, limit)
 		return wireclient.JSONResponse(http.StatusOK, map[string]any{
 			"count":     len(items),
 			"snapshots": items,
@@ -920,7 +1003,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if strings.Contains(id, "/") || strings.TrimSpace(id) == "" {
 			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "未找到对应方案快照"}), nil
 		}
-		sn, ok := p.store.GetSnapshot(id)
+		sn, ok := p.store.GetSnapshot(tenantCtx, id)
 		if !ok {
 			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "未找到对应方案快照"}), nil
 		}
@@ -928,7 +1011,7 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 
 	case cleanPath == "/comparisons" && method == http.MethodGet:
 		limit := parseLimitQuery(req.Query, 20)
-		items := p.store.ListComparisons(limit)
+		items := p.store.ListComparisons(tenantCtx, limit)
 		return wireclient.JSONResponse(http.StatusOK, map[string]any{
 			"count":       len(items),
 			"comparisons": items,
@@ -939,29 +1022,42 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 		if strings.Contains(id, "/") || strings.TrimSpace(id) == "" {
 			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "未找到对应方案对比记录"}), nil
 		}
-		comp, ok := p.store.GetComparison(id)
+		comp, ok := p.store.GetComparison(tenantCtx, id)
 		if !ok {
 			return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "未找到对应方案对比记录"}), nil
 		}
 		return wireclient.JSONResponse(http.StatusOK, comp), nil
 
 	case cleanPath == "/simulate" && method == http.MethodPost:
-		return p.httpRunTool(p.handleSimulate, req.Body), nil
+		return p.httpRunTool(func(b json.RawMessage) (*extsdk.ToolResult, error) {
+			return p.handleSimulate(tenantCtx, req.Principal, b)
+		}, req.Body), nil
 
 	case cleanPath == "/compare" && method == http.MethodPost:
-		return p.httpRunTool(p.handleCompareScenarios, req.Body), nil
+		return p.httpRunTool(func(b json.RawMessage) (*extsdk.ToolResult, error) {
+			return p.handleCompareScenarios(tenantCtx, req.Principal, b)
+		}, req.Body), nil
 
 	case cleanPath == "/cashflow-stress" && method == http.MethodPost:
-		return p.httpRunTool(p.handleCashflowStress, req.Body), nil
+		return p.httpRunTool(func(b json.RawMessage) (*extsdk.ToolResult, error) {
+			return p.handleCashflowStress(tenantCtx, b)
+		}, req.Body), nil
 
 	case cleanPath == "/sensitivity" && method == http.MethodPost:
-		return p.httpRunTool(p.handleSensitivityGrid, req.Body), nil
+		return p.httpRunTool(func(b json.RawMessage) (*extsdk.ToolResult, error) {
+			return p.handleSensitivityGrid(tenantCtx, b)
+		}, req.Body), nil
 
 	case cleanPath == "/export" && method == http.MethodPost:
-		return p.httpRunTool(p.handleExportBrief, req.Body), nil
+		return p.httpRunTool(func(b json.RawMessage) (*extsdk.ToolResult, error) {
+			return p.handleExportBrief(tenantCtx, b)
+		}, req.Body), nil
 
 	case cleanPath == "/demo" && method == http.MethodPost:
-		payload, err := p.seedDemoWorkspace()
+		if err := appstorekit.RequireWriteAccess(req.Principal); err != nil {
+			return sandboxAuthErrorResponse(err), nil
+		}
+		payload, err := p.seedDemoWorkspace(tenantCtx)
 		if err != nil {
 			return wireclient.JSONResponse(http.StatusInternalServerError, map[string]string{"error": scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}), nil
 		}
@@ -975,6 +1071,9 @@ func (p *Plugin) handleWireHTTP(_ context.Context, req wireclient.HTTPInvokePara
 func (p *Plugin) httpRunTool(fn func(json.RawMessage) (*extsdk.ToolResult, error), body json.RawMessage) wireclient.HTTPInvokeResult {
 	res, rpcErr := fn(body)
 	if rpcErr != nil {
+		if errors.Is(rpcErr, appstorekit.ErrForbidden) || errors.Is(rpcErr, appstorekit.ErrPublicChannelWriteDenied) || errors.Is(rpcErr, appstorekit.ErrUnauthenticated) {
+			return sandboxAuthErrorResponse(rpcErr)
+		}
 		return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": rpcErr.Error()})
 	}
 	if res.IsError {

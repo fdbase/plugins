@@ -1,6 +1,6 @@
 {
   "schemaVersion": "fdbase.ext/v2",
-  "id": "ext-mail-archive",
+  "id": "fdbase.ext-mail-archive",
   "slug": "ext-mail-archive",
   "version": "0.1.0",
   "name": {

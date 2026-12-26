@@ -12,6 +12,7 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 func TestWebStaticAssetsServing_AndSecurityAndToneUIGates(t *testing.T) {
@@ -184,15 +185,14 @@ func TestMigrationsSQLLint_AndL2ManifestContract(t *testing.T) {
 	}
 	var allSQL strings.Builder
 	for _, m := range migrations {
-		upper := strings.ToUpper(m.SQL)
-		if strings.Contains(upper, "CREATE SCHEMA") {
-			t.Fatalf("migration %s must not contain CREATE SCHEMA", m.Name)
-		}
 		if strings.Contains(strings.ToLower(m.SQL), "public.") {
 			t.Fatalf("migration %s must not reference public schema", m.Name)
 		}
 		allSQL.WriteString(m.SQL)
 		allSQL.WriteByte('\n')
+	}
+	if err := appstorekit.AuditRLSMigrations(AppCaptureSchemaName, migrations, AppCaptureTableNames); err != nil {
+		t.Fatalf("AuditRLSMigrations failed: %v", err)
 	}
 	sqlText := allSQL.String()
 	for _, required := range []string{
@@ -263,14 +263,16 @@ func TestHTTPPrefixStripping_PatchDraft_AndInputLimit(t *testing.T) {
 	}
 
 	// 2. Oversized raw_text returns 413 Request Entity Too Large
+	pAlice := testMemberPrincipal("alice")
 	bigBody, _ := json.Marshal(IngestInput{
 		SourceType: SourceTypeEmail,
 		RawText:    strings.Repeat("A", 300),
 	})
 	bigRes := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Method: http.MethodPost,
-		Path:   "/api/v1/ext/routes/ext-ambient-capture/ingest",
-		Body:   bigBody,
+		Principal: pAlice,
+		Method:    http.MethodPost,
+		Path:      "/api/v1/ext/routes/ext-ambient-capture/ingest",
+		Body:      bigBody,
 	})
 	if bigRes.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 for oversized raw_text, got %d", bigRes.StatusCode)
@@ -283,9 +285,10 @@ func TestHTTPPrefixStripping_PatchDraft_AndInputLimit(t *testing.T) {
 		RawText:    "模糊送货单，暂时识别不到客户和商品",
 	})
 	ingRes := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Method: http.MethodPost,
-		Path:   "/api/v1/ext/routes/ext-ambient-capture/ingest",
-		Body:   incBody,
+		Principal: pAlice,
+		Method:    http.MethodPost,
+		Path:      "/api/v1/ext/routes/ext-ambient-capture/ingest",
+		Body:      incBody,
 	})
 	if ingRes.StatusCode != http.StatusCreated {
 		t.Fatalf("ingest status=%d body=%s", ingRes.StatusCode, string(ingRes.Body))
@@ -308,9 +311,10 @@ func TestHTTPPrefixStripping_PatchDraft_AndInputLimit(t *testing.T) {
 		},
 	})
 	patchRes := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Method: http.MethodPatch,
-		Path:   "/api/v1/ext/routes/ext-ambient-capture/drafts/" + ingOut.Draft.ID,
-		Body:   patchBody,
+		Principal: pAlice,
+		Method:    http.MethodPatch,
+		Path:      "/api/v1/ext/routes/ext-ambient-capture/drafts/" + ingOut.Draft.ID,
+		Body:      patchBody,
 	})
 	if patchRes.StatusCode != http.StatusOK {
 		t.Fatalf("PATCH /drafts/{id} status=%d body=%s", patchRes.StatusCode, string(patchRes.Body))
@@ -323,9 +327,10 @@ func TestHTTPPrefixStripping_PatchDraft_AndInputLimit(t *testing.T) {
 
 	// Confirm patched draft succeeds
 	confRes := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Method: http.MethodPost,
-		Path:   "/api/v1/ext/routes/ext-ambient-capture/drafts/" + ingOut.Draft.ID + "/confirm",
-		Body:   json.RawMessage(`{"confirmed_by":"alice"}`),
+		Principal: pAlice,
+		Method:    http.MethodPost,
+		Path:      "/api/v1/ext/routes/ext-ambient-capture/drafts/" + ingOut.Draft.ID + "/confirm",
+		Body:      json.RawMessage(`{"confirmed_by":"alice"}`),
 	})
 	if confRes.StatusCode != http.StatusOK {
 		t.Fatalf("confirm after PATCH expected 200, got %d: %s", confRes.StatusCode, string(confRes.Body))
@@ -333,9 +338,10 @@ func TestHTTPPrefixStripping_PatchDraft_AndInputLimit(t *testing.T) {
 
 	// PATCH on an already confirmed draft MUST fail with 409 Conflict
 	patchAgain := invokeWireHTTP(t, plug, ctx, wireclient.HTTPInvokeParams{
-		Method: http.MethodPatch,
-		Path:   "/api/v1/ext/routes/ext-ambient-capture/drafts/" + ingOut.Draft.ID,
-		Body:   patchBody,
+		Principal: pAlice,
+		Method:    http.MethodPatch,
+		Path:      "/api/v1/ext/routes/ext-ambient-capture/drafts/" + ingOut.Draft.ID,
+		Body:      patchBody,
 	})
 	if patchAgain.StatusCode != http.StatusConflict {
 		t.Fatalf("PATCH on confirmed draft expected 409 Conflict, got %d", patchAgain.StatusCode)

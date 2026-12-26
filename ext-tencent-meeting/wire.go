@@ -28,6 +28,7 @@ import (
 	"github.com/fdbase/plugins/ext-tencent-meeting/security"
 	"github.com/fdbase/plugins/ext-tencent-meeting/sink"
 	"github.com/fdbase/plugins/ext-tencent-meeting/store"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 //go:embed web/*
@@ -1192,9 +1193,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 		cleanPath = "/"
 	}
 	q, _ := url.ParseQuery(req.Query)
-
-	switch {
-	case cleanPath == "/healthz" && method == http.MethodGet:
+	if cleanPath == "/healthz" && method == http.MethodGet {
 		return wireclient.JSONResponse(http.StatusOK, map[string]any{
 			"healthy":      true,
 			"state":        "ready",
@@ -1203,17 +1202,54 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 			"schema":       store.SchemaName,
 			"storage_mode": p.store.Mode(),
 		}), nil
+	}
+	if cleanPath == "/companion/userscript.js" && method == http.MethodGet {
+		return transparentTextResponse(http.StatusOK, "text/javascript; charset=utf-8", string(embeddedUserscript), map[string]string{
+			"Cache-Control":       "no-cache",
+			"Content-Disposition": `attachment; filename="fdbase-tencent-meeting.user.js"`,
+		}), nil
+	}
+
+	if err := appstorekit.RequireReadAccess(req.Principal); err != nil {
+		return wireclient.JSONResponse(http.StatusUnauthorized, map[string]string{"error": "authentication required"}), nil
+	}
+	tenantScope := appstorekit.ExtractTenant(req.Principal)
+	if !tenantScope.IsEmpty() {
+		ctx = appstorekit.WithTenant(extsdk.WithPrincipal(ctx, req.Principal), tenantScope)
+	} else {
+		ctx = extsdk.WithPrincipal(ctx, req.Principal)
+	}
+
+	switch {
+	case cleanPath == "/mobile/summary" && method == http.MethodGet:
+		return p.handleMobileSummary(ctx, req.Principal, q), nil
 
 	case cleanPath == "/config" && method == http.MethodGet:
 		return wireclient.JSONResponse(http.StatusOK, p.getConfigResponse()), nil
 
 	case (cleanPath == "/config" && (method == http.MethodPut || method == http.MethodPost)):
+		if err := appstorekit.RequireAdminAccess(req.Principal); err != nil {
+			code := http.StatusForbidden
+			if errors.Is(err, appstorekit.ErrUnauthenticated) {
+				code = http.StatusUnauthorized
+			}
+			return wireclient.JSONResponse(code, map[string]string{"error": err.Error()}), nil
+		}
 		return p.handleUpdateConfig(ctx, req.Body), nil
 
 	case cleanPath == "/meetings" && method == http.MethodGet:
+		if tenantScope.IsEmpty() {
+			return wireclient.JSONResponse(http.StatusForbidden, map[string]string{"error": "missing tenant org_id or space_id"}), nil
+		}
+		reqSpace := strings.TrimSpace(q.Get("space_slug"))
+		if reqSpace != "" && reqSpace != tenantScope.SpaceID {
+			return wireclient.JSONResponse(http.StatusForbidden, map[string]string{"error": "cross-space access forbidden"}), nil
+		}
 		limit, _ := strconv.Atoi(q.Get("limit"))
 		recs, nextCursor, err := p.store.ListMeetingImports(ctx, store.ListMeetingsFilter{
-			SpaceSlug: q.Get("space_slug"),
+			OrgID:     tenantScope.OrgID,
+			SpaceID:   tenantScope.SpaceID,
+			SpaceSlug: tenantScope.SpaceID,
 			Cursor:    q.Get("cursor"),
 			Limit:     limit,
 			Query:     q.Get("q"),
@@ -1232,34 +1268,52 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 		}), nil
 
 	case cleanPath == "/ingest/file" && method == http.MethodPost:
+		if err := appstorekit.RequireWriteAccess(req.Principal); err != nil {
+			return wireclient.JSONResponse(http.StatusForbidden, map[string]string{"error": err.Error()}), nil
+		}
 		return p.handleIngestFile(ctx, req.Body), nil
 
 	case cleanPath == "/ingest/upload/init" && method == http.MethodPost:
+		if err := appstorekit.RequireWriteAccess(req.Principal); err != nil {
+			return wireclient.JSONResponse(http.StatusForbidden, map[string]string{"error": err.Error()}), nil
+		}
 		return p.handleUploadInit(ctx, req.Body), nil
 
 	case cleanPath == "/ingest/upload/chunk" && method == http.MethodPost:
+		if err := appstorekit.RequireWriteAccess(req.Principal); err != nil {
+			return wireclient.JSONResponse(http.StatusForbidden, map[string]string{"error": err.Error()}), nil
+		}
 		return p.handleUploadChunk(ctx, req.Body), nil
 
 	case cleanPath == "/ingest/upload/complete" && method == http.MethodPost:
+		if err := appstorekit.RequireWriteAccess(req.Principal); err != nil {
+			return wireclient.JSONResponse(http.StatusForbidden, map[string]string{"error": err.Error()}), nil
+		}
 		return p.handleUploadComplete(ctx, req.Body), nil
 
 	case cleanPath == "/ingest/browser" && method == http.MethodPost:
+		if err := appstorekit.RequireWriteAccess(req.Principal); err != nil {
+			return wireclient.JSONResponse(http.StatusForbidden, map[string]string{"error": err.Error()}), nil
+		}
 		return p.handleIngestBrowser(ctx, req.Body), nil
 
 	case cleanPath == "/ingest/share-url" && method == http.MethodPost:
+		if err := appstorekit.RequireWriteAccess(req.Principal); err != nil {
+			return wireclient.JSONResponse(http.StatusForbidden, map[string]string{"error": err.Error()}), nil
+		}
 		return p.handleIngestShareURL(ctx, req.Body), nil
 
 	case cleanPath == "/sync/trigger" && method == http.MethodPost:
+		if err := appstorekit.RequireWriteAccess(req.Principal); err != nil {
+			return wireclient.JSONResponse(http.StatusForbidden, map[string]string{"error": err.Error()}), nil
+		}
 		return p.handleSyncTrigger(ctx, req.Body), nil
 
 	case cleanPath == "/sync/status" && method == http.MethodGet:
-		return wireclient.JSONResponse(http.StatusOK, p.buildSyncStatus(ctx, q.Get("space_slug"))), nil
-
-	case cleanPath == "/companion/userscript.js" && method == http.MethodGet:
-		return transparentTextResponse(http.StatusOK, "text/javascript; charset=utf-8", string(embeddedUserscript), map[string]string{
-			"Cache-Control":       "no-cache",
-			"Content-Disposition": `attachment; filename="fdbase-tencent-meeting.user.js"`,
-		}), nil
+		if tenantScope.IsEmpty() {
+			return wireclient.JSONResponse(http.StatusForbidden, map[string]string{"error": "missing tenant org_id or space_id"}), nil
+		}
+		return wireclient.JSONResponse(http.StatusOK, p.buildSyncStatus(ctx, tenantScope.SpaceID)), nil
 
 	default:
 		return wireclient.JSONResponse(http.StatusNotFound, map[string]string{"error": "route not found"}), nil

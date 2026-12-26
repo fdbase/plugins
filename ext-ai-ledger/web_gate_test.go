@@ -12,10 +12,11 @@ import (
 	"testing"
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 func TestWebStaticAssetsServing_AndSecurityAndToneUIGates(t *testing.T) {
-	plug, err := NewPlugin(Config{Now: fixedNow})
+	plug, err := NewPlugin(Config{Now: fixedNow, DevEphemeral: true})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
 	}
@@ -173,9 +174,6 @@ func TestMigrationsSQL_IdempotentIsolatedNoFloatMoney(t *testing.T) {
 	var combined strings.Builder
 	for _, m := range migrations {
 		upper := strings.ToUpper(m.SQL)
-		if strings.Contains(upper, "CREATE SCHEMA") {
-			t.Fatalf("migration %s must not contain CREATE SCHEMA", m.Name)
-		}
 		if strings.Contains(strings.ToLower(m.SQL), "public.") {
 			t.Fatalf("migration %s must not reference public.", m.Name)
 		}
@@ -206,6 +204,9 @@ func TestMigrationsSQL_IdempotentIsolatedNoFloatMoney(t *testing.T) {
 	}
 	if !strings.Contains(allSQL, "WHERE idempotency_key <> ''") {
 		t.Fatal("migrations missing partial unique index on idempotency_key")
+	}
+	if err := appstorekit.AuditRLSMigrations(AppLedgerSchemaName, migrations, AppLedgerTableNames); err != nil {
+		t.Fatalf("AuditRLSMigrations failed: %v", err)
 	}
 }
 

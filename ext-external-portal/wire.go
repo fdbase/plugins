@@ -149,3 +149,34 @@ func splitPathSegments(cleanPath string) []string {
 	}
 	return strings.Split(trimmed, "/")
 }
+
+// stripPortalRoutePrefix normalizes incoming wire HTTP paths across host-mounted prefixes,
+// including the unauthenticated guest proxy prefix `/public/ext/ext-external-portal/*`.
+func stripPortalRoutePrefix(rawPathNoQuery string) (cleanPath string, isPublicPrefix bool) {
+	stripped := rawPathNoQuery
+	if stripped == publicPortalPrefix || strings.HasPrefix(stripped, publicPortalPrefix+"/") {
+		stripped = strings.TrimPrefix(stripped, publicPortalPrefix)
+		return normalizeHTTPPath(stripped), true
+	}
+	for _, prefix := range []string{
+		"/api/v1/ext/routes/ext-external-portal",
+		"/api/v1/ext/ext-external-portal",
+	} {
+		if stripped == prefix || strings.HasPrefix(stripped, prefix+"/") {
+			stripped = strings.TrimPrefix(stripped, prefix)
+			break
+		}
+	}
+	return normalizeHTTPPath(stripped), false
+}
+
+// isPublicGuestRoute reports whether cleanPath is an explicitly allowed guest route
+// authenticated via an HMAC-SHA256 tenant-bound portal token.
+func isPublicGuestRoute(cleanPath string) bool {
+	switch cleanPath {
+	case "/portal", "/p", "/view", "/api/portal", "/api/document", "/api/disputes", "/api/comments", "/api/signoff":
+		return true
+	default:
+		return false
+	}
+}

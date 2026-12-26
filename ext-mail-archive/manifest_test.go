@@ -118,10 +118,15 @@ func TestMigrations18TablesAndZeroPublicSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("migrations.Load: %v", err)
 	}
-	if len(files) != 1 {
-		t.Fatalf("expected 1 migration file, got %d", len(files))
+	if len(files) < 2 {
+		t.Fatalf("expected >= 2 migration files (schema + RLS), got %d", len(files))
 	}
-	sqlText := files[0].SQL
+	var allSQL strings.Builder
+	for _, f := range files {
+		allSQL.WriteString(f.SQL)
+		allSQL.WriteString("\n")
+	}
+	sqlText := allSQL.String()
 	if len(migrations.TableNames) != 18 {
 		t.Fatalf("expected 18 tables, got %d", len(migrations.TableNames))
 	}

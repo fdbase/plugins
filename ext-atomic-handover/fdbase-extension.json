@@ -59,6 +59,7 @@
   },
   "provides": [
     "cap.handover.atomic/v1",
+    "cap.wire.ontology_provider/v1",
     "http.invoke",
     "http.assets",
     "fdb.tool.provider",
@@ -151,7 +152,9 @@
         "nav_key": "ext-atomic-handover",
         "route_slugs": [
           "ext-atomic-handover"
-        ]
+        ],
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-atomic-handover/mobile/summary"
       }
     },
     {
@@ -180,7 +183,8 @@
           "web",
           "desktop"
         ],
-        "mobile_fallback": "summary_card",
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-atomic-handover/mobile/summary",
         "api_base": "/api/v1/ext/routes/ext-atomic-handover",
         "static_base": "/apps/ext-atomic-handover"
       }

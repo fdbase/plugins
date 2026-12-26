@@ -12,10 +12,12 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 //go:embed fdbase-extension.json
@@ -48,12 +50,13 @@ type Config struct {
 
 // Plugin serves the batch document matrix extractor tools, REST API, and embedded Tone UI SPA over FDBase ext/wire v2.
 type Plugin struct {
-	cfg      Config
-	manifest *extsdk.ManifestV2
-	client   *wireclient.Client
-	engine   *ExtractionEngine
-	store    MatrixStorage
-	now      func() time.Time
+	cfg        Config
+	manifest   *extsdk.ManifestV2
+	client     *wireclient.Client
+	engine     *ExtractionEngine
+	store      MatrixStorage
+	now        func() time.Time
+	settingsMu sync.RWMutex
 }
 
 // NewPlugin validates the embedded manifest and creates a configured matrix extractor plugin.
@@ -376,14 +379,59 @@ func (p *Plugin) Dispatch(ctx context.Context, method string, params json.RawMes
 	return p.client.Dispatch(ctx, method, params)
 }
 
+func resolveMatrixToolPrincipal(ctx context.Context, inv extsdk.ToolInvocation) extsdk.Principal {
+	principal := inv.Principal
+	if strings.TrimSpace(principal.UserID) == "" && !principal.IsPublicChannelPrincipal() {
+		if ctxP, ok := extsdk.PrincipalFromContext(ctx); ok {
+			principal = ctxP
+		}
+	}
+	if strings.TrimSpace(principal.SpaceSlug) == "" && strings.TrimSpace(inv.SpaceSlug) != "" {
+		principal.SpaceSlug = strings.TrimSpace(inv.SpaceSlug)
+	}
+	if strings.EqualFold(strings.TrimSpace(inv.ConversationVisibility), "public") && !principal.IsPublicChannelPrincipal() {
+		principal = extsdk.DerivePublicChannelPrincipal(principal, principal.SpaceSlug, nil)
+	}
+	return principal
+}
+
+func (p *Plugin) currentOutlierZThreshold() float64 {
+	p.settingsMu.RLock()
+	defer p.settingsMu.RUnlock()
+	return p.cfg.OutlierZThreshold
+}
+
 func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*extsdk.ToolResult, error) {
+	principal := resolveMatrixToolPrincipal(ctx, inv)
+
+	switch inv.ToolName {
+	case ToolMatrixCreateAndExtract, ToolMatrixUpdateCell:
+		if err := appstorekit.RequireWriteAccess(principal, "space:write"); err != nil {
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
+		}
+	case ToolMatrixGet, ToolMatrixCompareAndAudit, ToolMatrixExport:
+		if err := appstorekit.RequireReadAccess(principal); err != nil {
+			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
+		}
+	default:
+		return nil, &wireclient.RPCError{
+			Code:    wireclient.CodeMethodNotFound,
+			Message: fmt.Sprintf("unknown matrix tool %q", inv.ToolName),
+		}
+	}
+
+	tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, principal)
+	if err != nil {
+		return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
+	}
+
 	switch inv.ToolName {
 	case ToolMatrixCreateAndExtract:
 		var in CreateAndExtractInput
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 		}
-		task, err := p.CreateAndExtract(ctx, in)
+		task, err := p.CreateAndExtract(tenantCtx, in)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 		}
@@ -399,7 +447,7 @@ func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 		}
-		task, err := p.GetMatrix(in.MatrixID)
+		task, err := p.GetMatrix(tenantCtx, in.MatrixID)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 		}
@@ -413,7 +461,8 @@ func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 		}
-		report, err := p.CompareAndAuditMatrix(in)
+		persist := appstorekit.RequireWriteAccess(principal, "space:write") == nil
+		report, err := p.compareAndAuditMatrix(tenantCtx, in, persist)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 		}
@@ -428,7 +477,10 @@ func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 		}
-		cell, err := p.UpdateMatrixCell(in)
+		if strings.TrimSpace(in.EditedBy) == "" {
+			in.EditedBy = principal.UserID
+		}
+		cell, err := p.UpdateMatrixCell(tenantCtx, in)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 		}
@@ -441,7 +493,7 @@ func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 		if err := json.Unmarshal(inv.Arguments, &in); err != nil {
 			return nil, &wireclient.RPCError{Code: wireclient.CodeInvalidParams, Message: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token)}
 		}
-		res, err := p.ExportMatrixTask(in)
+		res, err := p.ExportMatrixTask(tenantCtx, in)
 		if err != nil {
 			return &extsdk.ToolResult{Content: scrubSecrets(err.Error(), p.cfg.DatabaseURL, p.cfg.Token), IsError: true}, nil
 		}
@@ -457,8 +509,12 @@ func (p *Plugin) executeTool(ctx context.Context, inv extsdk.ToolInvocation) (*e
 	}
 }
 
-// CreateAndExtract runs batch extraction and persists the resulting matrix task.
+// CreateAndExtract runs batch extraction and persists the resulting matrix task strictly inside ctx's tenant scope.
 func (p *Plugin) CreateAndExtract(ctx context.Context, in CreateAndExtractInput) (*MatrixTask, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	matrixID := strings.TrimSpace(in.MatrixID)
 	if matrixID == "" {
 		matrixID = generateMatrixID()
@@ -470,12 +526,14 @@ func (p *Plugin) CreateAndExtract(ctx context.Context, in CreateAndExtractInput)
 	if err != nil {
 		return nil, err
 	}
+	task.OrgID = scope.OrgID
+	task.SpaceID = scope.SpaceID
 
 	if in.AutoAudit || len(in.Rules) > 0 {
 		report := CompareAndAudit(task, CompareAndAuditInput{
 			MatrixID: matrixID,
 			Rules:    in.Rules,
-		}, p.cfg.OutlierZThreshold, p.now())
+		}, p.currentOutlierZThreshold(), p.now())
 		task.LastAudit = report
 		for _, r := range task.Rows {
 			if lvl, ok := report.RowRiskSummary[r.DocID]; ok {
@@ -484,18 +542,22 @@ func (p *Plugin) CreateAndExtract(ctx context.Context, in CreateAndExtractInput)
 		}
 	}
 
-	if err := p.store.Put(task); err != nil {
+	if err := p.store.Put(ctx, scope, task); err != nil {
 		return nil, fmt.Errorf("persist matrix task: %w", err)
 	}
 	return task.Clone(), nil
 }
 
-// GetMatrix fetches a cloned snapshot of a stored matrix task.
-func (p *Plugin) GetMatrix(matrixID string) (*MatrixTask, error) {
+// GetMatrix fetches a cloned snapshot of a stored matrix task strictly inside ctx's tenant scope.
+func (p *Plugin) GetMatrix(ctx context.Context, matrixID string) (*MatrixTask, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if err := validateMatrixID(matrixID); err != nil {
 		return nil, err
 	}
-	task, ok := p.store.Get(matrixID)
+	task, ok := p.store.Get(ctx, scope, matrixID)
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrMatrixNotFound, matrixID)
 	}
@@ -503,23 +565,37 @@ func (p *Plugin) GetMatrix(matrixID string) (*MatrixTask, error) {
 }
 
 // CompareAndAuditMatrix executes cross-document comparison and red-line checks and saves the audit.
-func (p *Plugin) CompareAndAuditMatrix(in CompareAndAuditInput) (*AuditReport, error) {
+func (p *Plugin) CompareAndAuditMatrix(ctx context.Context, in CompareAndAuditInput) (*AuditReport, error) {
+	return p.compareAndAuditMatrix(ctx, in, true)
+}
+
+func (p *Plugin) compareAndAuditMatrix(ctx context.Context, in CompareAndAuditInput, persist bool) (*AuditReport, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if err := validateMatrixID(in.MatrixID); err != nil {
 		return nil, err
 	}
-	task, ok := p.store.Get(in.MatrixID)
+	task, ok := p.store.Get(ctx, scope, in.MatrixID)
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrMatrixNotFound, in.MatrixID)
 	}
-	report := CompareAndAudit(task, in, p.cfg.OutlierZThreshold, p.now())
-	if err := p.store.SaveAudit(in.MatrixID, report); err != nil {
-		return nil, err
+	report := CompareAndAudit(task, in, p.currentOutlierZThreshold(), p.now())
+	if persist {
+		if err := p.store.SaveAudit(ctx, scope, in.MatrixID, report); err != nil {
+			return nil, err
+		}
 	}
 	return report.Clone(), nil
 }
 
-// UpdateMatrixCell updates a single extracted cell and persists the change.
-func (p *Plugin) UpdateMatrixCell(in UpdateCellInput) (*CellValue, error) {
+// UpdateMatrixCell updates a single extracted cell and persists the change strictly inside ctx's tenant scope.
+func (p *Plugin) UpdateMatrixCell(ctx context.Context, in UpdateCellInput) (*CellValue, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if err := validateMatrixID(in.MatrixID); err != nil {
 		return nil, err
 	}
@@ -529,15 +605,19 @@ func (p *Plugin) UpdateMatrixCell(in UpdateCellInput) (*CellValue, error) {
 	if strings.TrimSpace(in.ColumnKey) == "" {
 		return nil, errors.New("column_key is required")
 	}
-	return p.store.UpdateCell(in)
+	return p.store.UpdateCell(ctx, scope, in)
 }
 
-// ExportMatrixTask exports a stored matrix to CSV (UTF-8 BOM), JSON, or Markdown.
-func (p *Plugin) ExportMatrixTask(in ExportInput) (*ExportResult, error) {
+// ExportMatrixTask exports a stored matrix to CSV (UTF-8 BOM), JSON, or Markdown strictly inside ctx's tenant scope.
+func (p *Plugin) ExportMatrixTask(ctx context.Context, in ExportInput) (*ExportResult, error) {
+	scope, err := appstorekit.RequireTenantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if err := validateMatrixID(in.MatrixID); err != nil {
 		return nil, err
 	}
-	task, ok := p.store.Get(in.MatrixID)
+	task, ok := p.store.Get(ctx, scope, in.MatrixID)
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrMatrixNotFound, in.MatrixID)
 	}
@@ -552,6 +632,9 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 	rawPath := strings.TrimSpace(req.Path)
 	if rawPath == "" {
 		rawPath = "/"
+	}
+	if idx := strings.IndexByte(rawPath, '?'); idx >= 0 {
+		rawPath = rawPath[:idx]
 	}
 
 	// 1. Static embedded Tone UI SPA served at /apps/ext-matrix-extractor/*
@@ -592,18 +675,107 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 		}), nil
 	}
 
+	if cleanPath == "/mobile/summary" {
+		if method != http.MethodGet {
+			return wireclient.JSONResponse(http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}), nil
+		}
+		q, _ := url.ParseQuery(req.Query)
+		return p.handleMobileSummary(ctx, req.Principal, q), nil
+	}
+
+	if cleanPath == "/settings" {
+		if method == http.MethodGet {
+			if err := appstorekit.RequireReadAccess(req.Principal); err != nil {
+				return httpErrorResponse(err), nil
+			}
+			if _, err := appstorekit.RequireTenant(req.Principal); err != nil {
+				return httpErrorResponse(err), nil
+			}
+			p.settingsMu.RLock()
+			resp := map[string]any{
+				"max_workers":         p.cfg.MaxWorkers,
+				"max_documents":       p.cfg.MaxDocuments,
+				"max_tasks":           p.cfg.MaxTasks,
+				"outlier_z_threshold": p.cfg.OutlierZThreshold,
+			}
+			p.settingsMu.RUnlock()
+			return wireclient.JSONResponse(http.StatusOK, resp), nil
+		}
+		if method == http.MethodPut || method == http.MethodPatch {
+			if err := appstorekit.RequireAdminAccess(req.Principal, "space:admin"); err != nil {
+				return httpErrorResponse(err), nil
+			}
+			if _, err := appstorekit.RequireTenant(req.Principal); err != nil {
+				return httpErrorResponse(err), nil
+			}
+			var in struct {
+				MaxWorkers        *int     `json:"max_workers,omitempty"`
+				MaxDocuments      *int     `json:"max_documents,omitempty"`
+				OutlierZThreshold *float64 `json:"outlier_z_threshold,omitempty"`
+			}
+			if err := json.Unmarshal(req.Body, &in); err != nil {
+				return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid settings request body"}), nil
+			}
+			p.settingsMu.Lock()
+			if in.MaxWorkers != nil {
+				if *in.MaxWorkers < 1 || *in.MaxWorkers > 32 {
+					p.settingsMu.Unlock()
+					return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "max_workers must be between 1 and 32"}), nil
+				}
+				p.cfg.MaxWorkers = *in.MaxWorkers
+			}
+			if in.MaxDocuments != nil {
+				if *in.MaxDocuments < 1 || *in.MaxDocuments > 2000 {
+					p.settingsMu.Unlock()
+					return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "max_documents must be between 1 and 2000"}), nil
+				}
+				p.cfg.MaxDocuments = *in.MaxDocuments
+			}
+			if in.OutlierZThreshold != nil {
+				if *in.OutlierZThreshold < 0.5 || *in.OutlierZThreshold > 5.0 {
+					p.settingsMu.Unlock()
+					return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "outlier_z_threshold must be between 0.5 and 5.0"}), nil
+				}
+				p.cfg.OutlierZThreshold = *in.OutlierZThreshold
+			}
+			resp := map[string]any{
+				"max_workers":         p.cfg.MaxWorkers,
+				"max_documents":       p.cfg.MaxDocuments,
+				"max_tasks":           p.cfg.MaxTasks,
+				"outlier_z_threshold": p.cfg.OutlierZThreshold,
+			}
+			p.settingsMu.Unlock()
+			return wireclient.JSONResponse(http.StatusOK, resp), nil
+		}
+		return wireclient.JSONResponse(http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"}), nil
+	}
+
 	if cleanPath == "/matrices" && method == http.MethodGet {
+		if err := appstorekit.RequireReadAccess(req.Principal); err != nil {
+			return httpErrorResponse(err), nil
+		}
+		tenantCtx, scope, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
+			return httpErrorResponse(err), nil
+		}
 		return wireclient.JSONResponse(http.StatusOK, map[string]any{
-			"matrices": p.store.List(),
+			"matrices": p.store.List(tenantCtx, scope),
 		}), nil
 	}
 
 	if cleanPath == "/matrices" && method == http.MethodPost {
+		if err := appstorekit.RequireWriteAccess(req.Principal, "space:write"); err != nil {
+			return httpErrorResponse(err), nil
+		}
+		tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+		if err != nil {
+			return httpErrorResponse(err), nil
+		}
 		var in CreateAndExtractInput
 		if err := json.Unmarshal(req.Body, &in); err != nil {
 			return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid matrix extraction request body"}), nil
 		}
-		task, err := p.CreateAndExtract(ctx, in)
+		task, err := p.CreateAndExtract(tenantCtx, in)
 		if err != nil {
 			return httpErrorResponse(err), nil
 		}
@@ -620,7 +792,14 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 
 		// GET /matrices/{id}
 		if len(parts) == 1 && method == http.MethodGet {
-			task, err := p.GetMatrix(matrixID)
+			if err := appstorekit.RequireReadAccess(req.Principal); err != nil {
+				return httpErrorResponse(err), nil
+			}
+			tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+			if err != nil {
+				return httpErrorResponse(err), nil
+			}
+			task, err := p.GetMatrix(tenantCtx, matrixID)
 			if err != nil {
 				return httpErrorResponse(err), nil
 			}
@@ -629,12 +808,22 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 
 		// PATCH /matrices/{id}/cells
 		if len(parts) == 2 && parts[1] == "cells" && method == http.MethodPatch {
+			if err := appstorekit.RequireWriteAccess(req.Principal, "space:write"); err != nil {
+				return httpErrorResponse(err), nil
+			}
+			tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+			if err != nil {
+				return httpErrorResponse(err), nil
+			}
 			var in UpdateCellInput
 			if err := json.Unmarshal(req.Body, &in); err != nil {
 				return wireclient.JSONResponse(http.StatusBadRequest, map[string]string{"error": "invalid cell update request body"}), nil
 			}
 			in.MatrixID = matrixID
-			cell, err := p.UpdateMatrixCell(in)
+			if strings.TrimSpace(in.EditedBy) == "" {
+				in.EditedBy = req.Principal.UserID
+			}
+			cell, err := p.UpdateMatrixCell(tenantCtx, in)
 			if err != nil {
 				return httpErrorResponse(err), nil
 			}
@@ -644,20 +833,35 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 		// GET/POST /matrices/{id}/audit
 		if len(parts) == 2 && parts[1] == "audit" {
 			if method == http.MethodGet {
-				task, err := p.GetMatrix(matrixID)
+				if err := appstorekit.RequireReadAccess(req.Principal); err != nil {
+					return httpErrorResponse(err), nil
+				}
+				tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+				if err != nil {
+					return httpErrorResponse(err), nil
+				}
+				task, err := p.GetMatrix(tenantCtx, matrixID)
 				if err != nil {
 					return httpErrorResponse(err), nil
 				}
 				if task.LastAudit != nil {
 					return wireclient.JSONResponse(http.StatusOK, task.LastAudit), nil
 				}
-				report, err := p.CompareAndAuditMatrix(CompareAndAuditInput{MatrixID: matrixID})
+				persist := appstorekit.RequireWriteAccess(req.Principal, "space:write") == nil
+				report, err := p.compareAndAuditMatrix(tenantCtx, CompareAndAuditInput{MatrixID: matrixID}, persist)
 				if err != nil {
 					return httpErrorResponse(err), nil
 				}
 				return wireclient.JSONResponse(http.StatusOK, report), nil
 			}
 			if method == http.MethodPost {
+				if err := appstorekit.RequireWriteAccess(req.Principal, "space:write"); err != nil {
+					return httpErrorResponse(err), nil
+				}
+				tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+				if err != nil {
+					return httpErrorResponse(err), nil
+				}
 				var in CompareAndAuditInput
 				if len(req.Body) > 0 {
 					if err := json.Unmarshal(req.Body, &in); err != nil {
@@ -665,7 +869,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 					}
 				}
 				in.MatrixID = matrixID
-				report, err := p.CompareAndAuditMatrix(in)
+				report, err := p.CompareAndAuditMatrix(tenantCtx, in)
 				if err != nil {
 					return httpErrorResponse(err), nil
 				}
@@ -675,6 +879,13 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 
 		// GET /matrices/{id}/export?format=csv|json|markdown&include_provenance=true|false&include_audit=true|false
 		if len(parts) == 2 && parts[1] == "export" && method == http.MethodGet {
+			if err := appstorekit.RequireReadAccess(req.Principal); err != nil {
+				return httpErrorResponse(err), nil
+			}
+			tenantCtx, _, err := appstorekit.WithPrincipalAndTenant(ctx, req.Principal)
+			if err != nil {
+				return httpErrorResponse(err), nil
+			}
 			vals, _ := url.ParseQuery(req.Query)
 			in := ExportInput{
 				MatrixID: matrixID,
@@ -689,7 +900,7 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 				b := strings.EqualFold(rawAudit, "true") || rawAudit == "1"
 				in.IncludeAudit = &b
 			}
-			res, err := p.ExportMatrixTask(in)
+			res, err := p.ExportMatrixTask(tenantCtx, in)
 			if err != nil {
 				return httpErrorResponse(err), nil
 			}
@@ -705,7 +916,14 @@ func (p *Plugin) handleWireHTTP(ctx context.Context, req wireclient.HTTPInvokePa
 
 func httpErrorResponse(err error) wireclient.HTTPInvokeResult {
 	status := http.StatusBadRequest
-	if errors.Is(err, ErrMatrixNotFound) || errors.Is(err, ErrRowNotFound) || errors.Is(err, ErrColumnNotFound) {
+	switch {
+	case errors.Is(err, appstorekit.ErrUnauthenticated):
+		status = http.StatusUnauthorized
+	case errors.Is(err, appstorekit.ErrForbidden),
+		errors.Is(err, appstorekit.ErrPublicChannelWriteDenied),
+		errors.Is(err, appstorekit.ErrMissingTenantScope):
+		status = http.StatusForbidden
+	case errors.Is(err, ErrMatrixNotFound), errors.Is(err, ErrRowNotFound), errors.Is(err, ErrColumnNotFound):
 		status = http.StatusNotFound
 	}
 	return wireclient.JSONResponse(status, map[string]string{"error": err.Error()})

@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 const (
@@ -133,9 +136,16 @@ func normalizeHealthSignal(sig string) string {
 	}
 }
 
+func tenantSettingsID(scope appstorekit.TenantScope) string {
+	norm := scope.Normalized()
+	return norm.OrgID + ":" + norm.SpaceID
+}
+
 // AnalysisRecord is an immutable audit summary of a completed cockpit analysis.
 type AnalysisRecord struct {
 	ID           string    `json:"id"`
+	OrgID        string    `json:"org_id,omitempty"`
+	SpaceID      string    `json:"space_id,omitempty"`
 	ToolName     string    `json:"tool_name"`
 	AsOfDate     string    `json:"as_of_date,omitempty"`
 	HealthSignal string    `json:"health_signal,omitempty"`
@@ -146,6 +156,8 @@ type AnalysisRecord struct {
 // BriefSummary describes one persisted morning brief snapshot for trend switching.
 type BriefSummary struct {
 	ID           string    `json:"id"`
+	OrgID        string    `json:"org_id,omitempty"`
+	SpaceID      string    `json:"space_id,omitempty"`
 	AsOfDate     string    `json:"as_of_date"`
 	CompanyName  string    `json:"company_name"`
 	Currency     string    `json:"currency"`
@@ -154,19 +166,20 @@ type BriefSummary struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
-// CockpitStorage defines the dual-mode persistence contract (in-memory fallback and PG17 app_ceo_cockpit).
+// CockpitStorage defines the dual-mode tenant-isolated persistence contract
+// (in-memory fallback and PG17 app_ceo_cockpit with FORCE RLS).
 type CockpitStorage interface {
 	StorageMode() string
 	Close()
-	Thresholds() CockpitThresholds
-	UpdateThresholds(patch ThresholdPatch) (CockpitThresholds, error)
-	RecordAnalysis(toolName, asOfDate, healthSignal, summary string) AnalysisRecord
-	SaveLatestBrief(brief *MorningBriefResult)
-	LatestBrief() (*MorningBriefResult, bool)
-	GetBrief(id string) (*MorningBriefResult, bool)
-	ListBriefs(limit int) []BriefSummary
-	History(limit int) []AnalysisRecord
-	Stats() (int, bool)
+	Thresholds(ctx context.Context, scope appstorekit.TenantScope) (CockpitThresholds, error)
+	UpdateThresholds(ctx context.Context, scope appstorekit.TenantScope, patch ThresholdPatch) (CockpitThresholds, error)
+	RecordAnalysis(ctx context.Context, scope appstorekit.TenantScope, toolName, asOfDate, healthSignal, summary string) (AnalysisRecord, error)
+	SaveLatestBrief(ctx context.Context, scope appstorekit.TenantScope, brief *MorningBriefResult) error
+	LatestBrief(ctx context.Context, scope appstorekit.TenantScope) (*MorningBriefResult, bool, error)
+	GetBrief(ctx context.Context, scope appstorekit.TenantScope, id string) (*MorningBriefResult, bool, error)
+	ListBriefs(ctx context.Context, scope appstorekit.TenantScope, limit int) ([]BriefSummary, error)
+	History(ctx context.Context, scope appstorekit.TenantScope, limit int) ([]AnalysisRecord, error)
+	Stats(ctx context.Context, scope appstorekit.TenantScope) (int, bool, error)
 }
 
 func minInt(a, b int) int {

@@ -177,7 +177,8 @@
           "web",
           "desktop"
         ],
-        "mobile_fallback": "summary_card",
+        "mobile_fallback": "tone_ir_compact",
+        "tone_ir_endpoint": "/api/v1/ext/routes/ext-ai-exam-bench/mobile/summary",
         "api_base": "/api/v1/ext/routes/ext-ai-exam-bench",
         "static_base": "/apps/ext-ai-exam-bench"
       }

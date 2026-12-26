@@ -12,10 +12,11 @@ import (
 
 	"github.com/fdbase/fdbase/server/pkg/extsdk"
 	"github.com/fdbase/fdbase/server/pkg/extsdk/wireclient"
+	"github.com/fdbase/plugins/internal/appstorekit"
 )
 
 func TestWebStaticAssetsServing_AndSecurityAndToneUIGates(t *testing.T) {
-	plug, err := NewPlugin(Config{Now: fixedExamNow})
+	plug, err := NewPlugin(Config{Now: fixedExamNow, DevEphemeral: true})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
 	}
@@ -188,9 +189,6 @@ func TestMigrationsSQLLint_AndL2ManifestContract(t *testing.T) {
 	var allSQL strings.Builder
 	for _, m := range migrations {
 		upper := strings.ToUpper(m.SQL)
-		if strings.Contains(upper, "CREATE SCHEMA") {
-			t.Fatalf("migration %s must not contain CREATE SCHEMA", m.Name)
-		}
 		if strings.Contains(strings.ToLower(m.SQL), "public.") {
 			t.Fatalf("migration %s must not reference public schema", m.Name)
 		}
@@ -216,9 +214,12 @@ func TestMigrationsSQLLint_AndL2ManifestContract(t *testing.T) {
 			t.Fatalf("migrations SQL missing required DDL token %q", required)
 		}
 	}
+	if err := appstorekit.AuditRLSMigrations(AppExamBenchSchemaName, migrations, AppExamBenchTableNames); err != nil {
+		t.Fatalf("AuditRLSMigrations failed: %v", err)
+	}
 
 	// Verify L2 ManifestV2 contract
-	plug, err := NewPlugin(Config{Now: fixedExamNow})
+	plug, err := NewPlugin(Config{Now: fixedExamNow, DevEphemeral: true})
 	if err != nil {
 		t.Fatalf("NewPlugin: %v", err)
 	}
@@ -261,6 +262,7 @@ func TestMigrationsSQLLint_AndL2ManifestContract(t *testing.T) {
 func TestHTTPRoutes_PrefixStripping_PayloadLimit_AndSecretScrubbing(t *testing.T) {
 	plug, err := NewPlugin(Config{
 		Now:             fixedExamNow,
+		DevEphemeral:    true,
 		MaxPayloadBytes: 2048,
 		Token:           "super-secret-exam-token",
 	})
