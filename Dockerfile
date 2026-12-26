@@ -84,6 +84,26 @@ COPY --from=builder-ext-office-tools /out/fdbase-plugin /usr/local/bin/fdbase-pl
 USER 10002:10002
 ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
 
+FROM builder-base AS builder-ext-office-refinery-pro
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+ARG VERSION=0.16.0
+RUN mkdir -p /out && \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -X main.Version=${VERSION}" \
+      -o /out/fdbase-plugin ./ext-office-refinery-pro && \
+    chmod 0755 /out/fdbase-plugin
+
+FROM scratch AS ext-office-refinery-pro
+LABEL org.opencontainers.image.source="https://github.com/fdbase/plugins" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.description="FDBase official ext-office-refinery-pro Tier-3 high-precision document parsing sidecar adapter (UID 10002)"
+COPY --from=builder-ext-office-refinery-pro /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder-ext-office-refinery-pro /out/fdbase-plugin /usr/local/bin/fdbase-plugin
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/fdbase-plugin"]
+
 FROM builder-base AS builder-ext-office-wopi
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64

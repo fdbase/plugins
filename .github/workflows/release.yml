@@ -170,6 +170,12 @@ jobs:
                   "bin": "ext-office-tools",
                   "target": "ext-office-tools",
               },
+              "ext-office-refinery-pro": {
+                  "image": "ext-office-refinery-pro",
+                  "pkg": "./ext-office-refinery-pro",
+                  "bin": "ext-office-refinery-pro",
+                  "target": "ext-office-refinery-pro",
+              },
               "ext-office-wopi": {
                   "image": "ext-office-wopi",
                   "pkg": "./ext-office-wopi",
